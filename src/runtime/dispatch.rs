@@ -422,6 +422,7 @@ pub(crate) fn run_task(
         | task_tag::ShellRmTask
         | task_tag::ShellRmDirTask
         | task_tag::ShellGlobTask
+        | task_tag::ShellIOReaderUnpolledRead
         | task_tag::ShellYesTask => run_task_cold(task),
 
         // ── fetch / S3 ───────────────────────────────────────────────────
@@ -666,6 +667,12 @@ fn run_task_cold(task: Task) {
         task_tag::ShellRmTask => shell_dispatch!(ShellRmTask),
         task_tag::ShellRmDirTask => shell_dispatch!(ShellRmDirTask),
         task_tag::ShellGlobTask => shell_dispatch!(PoolTask<ShellGlobTask>),
+        task_tag::ShellIOReaderUnpolledRead => {
+            #[cfg(not(windows))]
+            shell_dispatch!(crate::shell::io_reader::UnpolledReadTask);
+            #[cfg(windows)]
+            unreachable!("posix-only tag");
+        }
         task_tag::ShellYesTask => shell_dispatch!(ShellYesTask),
 
         // Any tag the hot path mis-routed: producer bug.
@@ -677,7 +684,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 78,
+    task_tag::COUNT == 79,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1480,6 +1487,12 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::ShellCondExprStatTask => release_in!([Shell], PoolTask<ShellCondExprStatTask>),
         task_tag::ShellCpTask => release_in!([Shell], ShellCpTask),
         task_tag::ShellGlobTask => release_in!([Shell], PoolTask<ShellGlobTask>),
+        task_tag::ShellIOReaderUnpolledRead => {
+            #[cfg(not(windows))]
+            release_in!([Shell], crate::shell::io_reader::UnpolledReadTask);
+            #[cfg(windows)]
+            unreachable!("posix-only tag");
+        }
         task_tag::ShellLsTask => release_in!([Shell], PoolTask<ShellLsTask>),
         task_tag::ShellMkdirTask => release_in!([Shell], PoolTask<ShellMkdirTask>),
         task_tag::ShellMvBatchedTask => release_in!([Shell], PoolTask<ShellMvBatchedTask>),
