@@ -4,9 +4,15 @@
 
 use core::cell::{Cell, RefCell};
 
+#[cfg(not(windows))]
+use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult};
+#[cfg(not(windows))]
+use bun_ptr::CellExt as _;
 use bun_sys::{self as sys, Fd};
 
+#[cfg(not(windows))]
+use crate::shell::interpreter::is_pollable;
 use crate::shell::interpreter::{
     EventLoopHandle, Interpreter, NodeId, ShellInterpreter, ShellInterpreterPtr,
 };
@@ -29,6 +35,7 @@ pub(crate) struct ChildPtr {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ReaderTag {
     Cat,
+    Wc,
 }
 
 // PERF: an inline small-vec may be worth it — profile if hot.
@@ -58,6 +65,16 @@ pub(crate) struct IOReader {
     reached_eof: Cell<bool>,
     #[cfg(windows)]
     should_close_on_eof: Cell<bool>,
+    /// An [`UnpolledReadTask`] is queued on the event loop; `start()` must
+    /// not queue a second one.
+    #[cfg(not(windows))]
+    unpolled_read_queued: Cell<bool>,
+    /// What the last read failed with. The reader does not read an fd again
+    /// after a read of it failed (`ReaderFlags::READ_FAILED`), so
+    /// [`run_unpolled_read`](IOReader::run_unpolled_read) tells a listener
+    /// that starts later of the same failure.
+    #[cfg(not(windows))]
+    read_error: Cell<Option<sys::Error>>,
     /// Backref so async read callbacks can drive `Yield::run`. `None` for root stdin until `set_interp`.
     interp: Cell<Option<ShellInterpreterPtr>>,
 }
@@ -84,6 +101,10 @@ impl IOReader {
             reached_eof: Cell::new(false),
             #[cfg(windows)]
             should_close_on_eof: Cell::new(false),
+            #[cfg(not(windows))]
+            unpolled_read_queued: Cell::new(false),
+            #[cfg(not(windows))]
+            read_error: Cell::new(None),
             interp: Cell::new(interp),
         });
         let ptr = std::rc::Rc::as_ptr(&this);
@@ -162,16 +183,29 @@ impl IOReader {
     }
 
     #[cfg(not(windows))]
-    fn start_impl(&self) -> sys::Result<()> {
+    fn start_impl(self: &std::rc::Rc<Self>) -> sys::Result<()> {
         let r = &self.reader;
         let _ = r.unpause();
+        let fd = self.fd();
+        if !is_pollable(fd) {
+            // epoll/kqueue refuse regular files (and bun treats /dev/null
+            // and other character devices the same way), so the fd is
+            // handed over unpolled and read on the next event-loop turn.
+            // The chunks and completion then reach the builtin through the
+            // same callbacks, from the same stack depth, as a polled read.
+            // The reader is started once: a later listener only queues the read.
+            if r.get_fd() != fd {
+                let _ = r.start(self.io_evtloop(), sys::MaybeOwnedFile::Borrowed(fd), false)?;
+            }
+            self.queue_unpolled_read();
+            return Ok(());
+        }
         // After a read finishes, the one-shot poll has fired but is still registered,
         // so checking `is_registered()` would skip the read a later listener needs.
         if r.has_pending_read() {
             return Ok(());
         }
-        let file = sys::MaybeOwnedFile::Borrowed(self.fd());
-        match r.start(self.io_evtloop(), file, true)? {
+        match r.start(self.io_evtloop(), sys::MaybeOwnedFile::Borrowed(fd), true)? {
             ReadResult::Err(err) => Err(err),
             ReadResult::Pending | ReadResult::Done => Ok(()),
         }
@@ -204,6 +238,43 @@ impl IOReader {
             || interp.with_mut(|interp| readers.iter().all(|r| awaits_write(*r, interp)))
     }
 
+    /// Queue [`UnpolledReadTask`]. The task holds the reader weakly: once the
+    /// interpreter has dropped the reader, nobody waits for the read.
+    #[cfg(not(windows))]
+    fn queue_unpolled_read(self: &std::rc::Rc<Self>) {
+        if self.unpolled_read_queued.replace(true) {
+            return;
+        }
+        let task = Box::new(UnpolledReadTask {
+            reader: std::rc::Rc::downgrade(self),
+            mini_task: AnyTaskWithExtraContext::default(),
+        });
+        match self.evtloop {
+            EventLoopHandle::Js { owner } => owner.enqueue_task(bun_jsc::Task::from_boxed(task)),
+            EventLoopHandle::Mini(mini) => {
+                mini.inbox.post_intrusive(task, |this| &mut this.mini_task);
+            }
+        }
+    }
+
+    /// Reads a non-pollable fd (regular file, `/dev/null`, ...) to EOF in one
+    /// go. The chunks and then EOF or the error reach the listeners the way
+    /// a polled read delivers them.
+    #[cfg(not(windows))]
+    fn run_unpolled_read(&self) {
+        self.unpolled_read_queued.set(false);
+        let Some(interp) = self.interp.get() else {
+            return;
+        };
+        // SAFETY: the task found this reader live, and the interpreter owns it.
+        let interp = unsafe { interp.get() };
+        if let Some(err) = self.read_error.with_taken(|err| err.clone()) {
+            self.on_reader_error(interp, &err);
+            return;
+        }
+        self.read(interp, None);
+    }
+
     /// Only adds if not already present.
     pub(crate) fn add_reader(&self, reader: ChildPtr) {
         let mut readers = self.readers.borrow_mut();
@@ -232,9 +303,14 @@ impl IOReader {
         };
         // SAFETY: the interpreter owns this reader.
         let interp = unsafe { interp.get() };
+        self.read(interp, Some(event));
+    }
+
+    /// `event` is the poll event that woke the reader, if one did. The caller holds an `Rc`.
+    fn read(&self, interp: &ShellInterpreter, event: Option<IoEvent>) {
         let result = self
             .reader
-            .read_chunks(self.io_evtloop(), Some(event), |chunk, state| {
+            .read_chunks(self.io_evtloop(), event, |chunk, state| {
                 self.on_read_chunk(interp, &chunk, state)
             });
         match result {
@@ -281,6 +357,8 @@ impl IOReader {
 
     fn on_reader_error(&self, interp: &ShellInterpreter, err: &sys::Error) {
         self.set_reading(false);
+        #[cfg(not(windows))]
+        self.read_error.set(Some(err.clone()));
         for r in self.take_readers() {
             // Re-derive a fresh SystemError per callee (see
             // IOWriter.on_error note).
@@ -330,6 +408,32 @@ impl IOReader {
     }
 }
 
+/// The hop [`IOReader::queue_unpolled_read`] queues.
+#[cfg(not(windows))]
+pub(crate) struct UnpolledReadTask {
+    reader: std::rc::Weak<IOReader>,
+    mini_task: AnyTaskWithExtraContext,
+}
+
+#[cfg(not(windows))]
+impl bun_event_loop::BoxedTask for UnpolledReadTask {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellIOReaderUnpolledRead;
+    fn release_unrun(self: Box<Self>) {}
+    /// See [`ShellTask`](crate::shell::interpreter::ShellTask): a step of a shell script always runs.
+    fn context(&self) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
+#[cfg(not(windows))]
+impl MiniTask for UnpolledReadTask {
+    fn run_from_main_thread(self: Box<Self>) {
+        if let Some(reader) = self.reader.upgrade() {
+            reader.run_unpolled_read();
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Hoisted dispatch (NodeId-arena port of `IOReaderChildPtr.onReadChunk` /
 // `.onReaderDone`)
@@ -345,12 +449,16 @@ fn dispatch_read_chunk(
         ReaderTag::Cat => {
             crate::shell::builtins::cat::Cat::on_io_reader_chunk(interp, child.node, chunk, remove)
         }
+        ReaderTag::Wc => {
+            crate::shell::builtins::wc::Wc::on_io_reader_chunk(interp, child.node, chunk, remove)
+        }
     }
 }
 
 fn awaits_write(child: ChildPtr, interp: &Interpreter) -> bool {
     match child.tag {
         ReaderTag::Cat => crate::shell::builtins::cat::Cat::awaits_write(interp, child.node),
+        ReaderTag::Wc => false,
     }
 }
 
@@ -363,5 +471,6 @@ fn dispatch_reader_done(
         ReaderTag::Cat => {
             crate::shell::builtins::cat::Cat::on_io_reader_done(interp, child.node, err)
         }
+        ReaderTag::Wc => crate::shell::builtins::wc::Wc::on_io_reader_done(interp, child.node, err),
     })
 }

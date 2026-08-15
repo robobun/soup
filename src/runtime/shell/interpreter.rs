@@ -1709,7 +1709,7 @@ fn open_null_device() -> bun_sys::Result<File> {
 }
 
 /// `false` (synchronous writes) if `fstat` fails.
-fn is_pollable(fd: Fd) -> bool {
+pub(crate) fn is_pollable(fd: Fd) -> bool {
     #[cfg(windows)]
     {
         !bun_sys::windows::is_disk_file(fd)
