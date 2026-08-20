@@ -79,11 +79,75 @@ impl<'a> CondExpr<'a> {
     /// the expanded `args` and returns the resulting exit code.
     fn command_impl_start(interp: &mut Interpreter, this: NodeId, op: ast::CondExprOp) -> Yield {
         use ast::CondExprOp as Op;
+        use bun_sys::S;
         let parent = interp.as_condexpr(this).base.parent;
         match op {
-            Op::DashC => Self::do_stat(interp, this, bun_sys::S::ISCHR),
-            Op::DashD => Self::do_stat(interp, this, bun_sys::S::ISDIR),
-            Op::DashF => Self::do_stat(interp, this, bun_sys::S::ISREG),
+            Op::DashE => Self::do_stat(interp, this, false, |st, _| st.is_some()),
+            Op::DashS => Self::do_stat(interp, this, false, |st, _| {
+                st.is_some_and(|st| st.st_size > 0)
+            }),
+            Op::DashF => Self::do_stat(interp, this, false, |st, _| has_mode(st, S::ISREG)),
+            Op::DashD => Self::do_stat(interp, this, false, |st, _| has_mode(st, S::ISDIR)),
+            Op::DashC => Self::do_stat(interp, this, false, |st, _| has_mode(st, S::ISCHR)),
+            Op::DashB => Self::do_stat(interp, this, false, |st, _| has_mode(st, S::ISBLK)),
+            Op::DashP => Self::do_stat(interp, this, false, |st, _| has_mode(st, S::ISFIFO)),
+            Op::DashCapS => Self::do_stat(interp, this, false, |st, _| has_mode(st, S::ISSOCK)),
+            // `-h` and `-L` test the link itself, so they `lstat`.
+            Op::DashH | Op::DashCapL => {
+                Self::do_stat(interp, this, true, |st, _| has_mode(st, S::ISLNK))
+            }
+            Op::DashNt => Self::do_stat_pair(interp, this, |a, b| match (a, b) {
+                (Some(a), Some(b)) => bun_sys::stat_mtime(a)
+                    .order(&bun_sys::stat_mtime(b))
+                    .is_gt(),
+                (Some(_), None) => true,
+                (None, _) => false,
+            }),
+            Op::DashOt => Self::do_stat_pair(interp, this, |a, b| match (a, b) {
+                (Some(a), Some(b)) => bun_sys::stat_mtime(a)
+                    .order(&bun_sys::stat_mtime(b))
+                    .is_lt(),
+                (None, Some(_)) => true,
+                (_, None) => false,
+            }),
+            Op::DashEf => Self::do_stat_pair(interp, this, |a, b| match (a, b) {
+                (Some(a), Some(b)) => a.st_dev == b.st_dev && a.st_ino == b.st_ino,
+                _ => false,
+            }),
+            Op::DashEq | Op::DashNe | Op::DashLt | Op::DashLe | Op::DashGt | Op::DashGe => {
+                let parsed = {
+                    let me = interp.as_condexpr(this);
+                    let lhs = me.args.first().map_or(&[][..], Vec::as_slice);
+                    let rhs = me.args.get(1).map_or(&[][..], Vec::as_slice);
+                    match (parse_integer_operand(lhs), parse_integer_operand(rhs)) {
+                        (Some(lhs), Some(rhs)) => Ok((lhs, rhs)),
+                        (None, _) => Err(lhs.to_vec()),
+                        (_, None) => Err(rhs.to_vec()),
+                    }
+                };
+                let (lhs, rhs) = match parsed {
+                    Ok(operands) => operands,
+                    Err(bad) => {
+                        return Self::write_failing_error(
+                            interp,
+                            this,
+                            format_args!(
+                                "[[: {}: integer expression expected\n",
+                                bstr::BStr::new(&bad)
+                            ),
+                        );
+                    }
+                };
+                let holds = match op {
+                    Op::DashEq => lhs == rhs,
+                    Op::DashNe => lhs != rhs,
+                    Op::DashLt => lhs < rhs,
+                    Op::DashLe => lhs <= rhs,
+                    Op::DashGt => lhs > rhs,
+                    _ => lhs >= rhs,
+                };
+                interp.child_done(parent, this, if holds { 0 } else { 1 })
+            }
             Op::DashZ => {
                 let exit = {
                     let me = interp.as_condexpr(this);
@@ -160,29 +224,31 @@ impl<'a> CondExpr<'a> {
         )
     }
 
-    /// Main-thread re-entry for the
-    /// off-thread `stat`/`lstat` posted by a unary file-test operator.
+    /// Main-thread re-entry for the off-thread `stat`/`lstat` posted by a
+    /// file-test operator. `stats[1]` is only filled in for the binary
+    /// operators (`-nt`, `-ot`, `-ef`).
     fn on_stat_task_done(
         interp: &mut Interpreter,
         this: NodeId,
-        stat: &bun_sys::Result<bun_sys::Stat>,
-        path: &[u8],
-        is_wanted: fn(bun_sys::Mode) -> bool,
+        stats: &[bun_sys::Result<bun_sys::Stat>; 2],
+        paths: &[Vec<u8>; 2],
+        holds: StatTest,
     ) -> Yield {
         debug_assert!(matches!(
             interp.as_condexpr(this).state,
             CondExprState::WaitingStat
         ));
         let cwd = interp.envs[interp.as_condexpr(this).base.shell].cwd();
-        let operand = path.strip_suffix(b"\0").unwrap_or(path);
-        let embedded = match stat {
-            Err(_) => stat_embedded_shell_operand(cwd, operand),
-            Ok(_) => None,
-        };
-        let exit = match stat.as_ref().ok().or(embedded.as_ref()) {
-            Some(st) if is_wanted(st.st_mode as _) => 0,
-            _ => 1,
-        };
+        // What the disk lacks, a standalone executable may hold.
+        let embedded = [0, 1].map(|i| {
+            let operand = paths[i].strip_suffix(b"\0").unwrap_or(&paths[i]);
+            match &stats[i] {
+                Err(_) if !operand.is_empty() => stat_embedded_shell_operand(cwd, operand),
+                _ => None,
+            }
+        });
+        let [first, second] = [0, 1].map(|i| stats[i].as_ref().ok().or(embedded[i].as_ref()));
+        let exit = if holds(first, second) { 0 } else { 1 };
         let parent = interp.as_condexpr(this).base.parent;
         interp.child_done(parent, this, exit)
     }
@@ -221,30 +287,54 @@ impl<'a> CondExpr<'a> {
         Yield::Next(this)
     }
 
-    /// The result comes back on the main thread, in `on_stat_task_done`.
-    fn do_stat(
-        interp: &mut Interpreter,
-        this: NodeId,
-        is_wanted: fn(bun_sys::Mode) -> bool,
-    ) -> Yield {
+    /// A unary file test. The result comes back on the main thread, in
+    /// `on_stat_task_done`.
+    fn do_stat(interp: &mut Interpreter, this: NodeId, no_follow: bool, holds: StatTest) -> Yield {
         let me = interp.as_condexpr(this);
         // `stat_embedded_shell_operand` would take an empty path for the cwd.
         let Some(path) = me.args.first().filter(|path| !path.is_empty()) else {
             let parent = me.base.parent;
             return interp.child_done(parent, this, 1);
         };
-        let (cwd_fd, mut path) = (interp.envs[me.base.shell].cwd_fd.fd(), path.clone());
-        if path.last() != Some(&0) {
-            path.push(0);
+        let paths = [path.clone(), Vec::new()];
+        Self::schedule_stat(interp, this, paths, no_follow, holds)
+    }
+
+    /// `-nt`, `-ot` and `-ef`. A missing or empty operand is a file that does
+    /// not exist; `run_from_thread_pool` reports it as such, so `-nt`/`-ot`
+    /// keep bash's "exists vs. does not exist" answers.
+    fn do_stat_pair(interp: &mut Interpreter, this: NodeId, holds: StatTest) -> Yield {
+        let me = interp.as_condexpr(this);
+        let paths = [
+            me.args.first().cloned().unwrap_or_default(),
+            me.args.get(1).cloned().unwrap_or_default(),
+        ];
+        Self::schedule_stat(interp, this, paths, false, holds)
+    }
+
+    /// Stats every operand in one thread pool hop.
+    fn schedule_stat(
+        interp: &mut Interpreter,
+        this: NodeId,
+        mut paths: [Vec<u8>; 2],
+        no_follow: bool,
+        holds: StatTest,
+    ) -> Yield {
+        for path in &mut paths {
+            if path.last() != Some(&0) {
+                path.push(0);
+            }
         }
+        let cwd_fd = interp.envs[interp.as_condexpr(this).base.shell].cwd_fd.fd();
         interp.as_condexpr_mut(this).state = CondExprState::WaitingStat;
         let task = ShellCondExprStatTask {
             cond: this,
+            paths,
             // Overwritten by `run_from_thread_pool`.
-            stat: Err(Default::default()),
-            path,
+            stats: [Err(Default::default()), Err(Default::default())],
+            no_follow,
             cwd_fd,
-            is_wanted,
+            holds,
         };
         PoolTask::schedule(interp, task);
         Yield::suspended()
@@ -281,15 +371,69 @@ impl<'a> CondExpr<'a> {
     }
 }
 
+/// What a file test asks of the `stat` of its operands. `None` is an operand
+/// that does not exist, and the second operand of a unary test.
+pub(crate) type StatTest = fn(Option<&bun_sys::Stat>, Option<&bun_sys::Stat>) -> bool;
+
+fn has_mode(stat: Option<&bun_sys::Stat>, is_wanted: fn(bun_sys::Mode) -> bool) -> bool {
+    stat.is_some_and(|stat| is_wanted(stat.st_mode as _))
+}
+
+/// Operand of `-eq`, `-ne`, `-lt`, `-le`, `-gt` or `-ge`: an optionally signed
+/// decimal integer with optional surrounding whitespace. As in bash's `[[ ]]`,
+/// an empty operand (usually an unset variable) counts as 0.
+fn parse_integer_operand(arg: &[u8]) -> Option<i64> {
+    let arg = arg.trim_ascii();
+    let (negative, digits) = match arg.split_first() {
+        None => return Some(0),
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        Some(_) => (false, arg),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for &byte in digits {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        let digit = i64::from(byte - b'0');
+        value = value.checked_mul(10)?;
+        value = if negative {
+            value.checked_sub(digit)?
+        } else {
+            value.checked_add(digit)?
+        };
+    }
+    Some(value)
+}
+
 impl ShellWork for ShellCondExprStatTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellCondExprStatTask;
 
     fn run_from_thread_pool(&mut self, _: &ShellTask) {
-        let z = bun_core::ZStr::from_slice_with_nul(&self.path);
-        self.stat = crate::shell::interpreter::shell_statat(self.cwd_fd, z);
+        use crate::shell::interpreter::{shell_lstatat, shell_statat};
+        for (path, stat) in self.paths.iter().zip(self.stats.iter_mut()) {
+            // An empty operand names no file. Windows `stat("")` would report
+            // the cwd instead of failing.
+            if path.len() <= 1 {
+                *stat = Err(bun_sys::Error::new(
+                    bun_sys::E::ENOENT,
+                    bun_sys::Tag::fstatat,
+                ));
+                continue;
+            }
+            let z = bun_core::ZStr::from_slice_with_nul(path);
+            *stat = if self.no_follow {
+                shell_lstatat(self.cwd_fd, z)
+            } else {
+                shell_statat(self.cwd_fd, z)
+            };
+        }
     }
 
     fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield {
-        CondExpr::on_stat_task_done(interp, self.cond, &self.stat, &self.path, self.is_wanted)
+        CondExpr::on_stat_task_done(interp, self.cond, &self.stats, &self.paths, self.holds)
     }
 }
