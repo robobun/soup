@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use bun_glob::BunGlobWalker as GlobWalker;
+use bun_glob::IgnoreList;
 use bun_glob::walk;
 use bun_jsc::bindgen::{self, IntoError, JsHeap, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
@@ -8,7 +11,7 @@ use bun_jsc::{
 use bun_paths::MAX_PATH_BYTES;
 use bun_sys as syscall;
 
-use crate::generated_bindgen::glob::{GlobScanArgument, GlobScanOptions};
+use crate::generated_bindgen::glob::{GlobScanArgument, GlobScanIgnore, GlobScanOptions};
 
 /// `Bun.Glob`, declared in `Glob.bind.ts`.
 pub(crate) struct Glob {
@@ -48,6 +51,7 @@ impl<'a> IntoError<'a> for ScanError<'a> {
 struct ScanOpts {
     cwd: Option<Box<[u8]>>,
     walk: walk::Options,
+    ignore: Option<Arc<IgnoreList>>,
 }
 
 impl ScanOpts {
@@ -108,6 +112,14 @@ impl ScanOpts {
                 follow_symlinks: options.follow_symlinks,
                 error_on_broken_symlinks: options.throw_error_on_broken_symlink,
             },
+            ignore: match &options.ignore {
+                Some(GlobScanIgnore::Pattern(pattern)) => Some(IgnoreList::new([*pattern])),
+                Some(GlobScanIgnore::Patterns(patterns)) if !patterns.is_empty() => Some(
+                    IgnoreList::new(patterns.iter().map(|pattern| pattern.slice())),
+                ),
+                _ => None,
+            }
+            .map(Arc::new),
         })
     }
 }
@@ -329,12 +341,15 @@ impl Glob {
             pattern: &[u8],
             opts: &ScanOpts,
         ) -> Box<walk::GlobWalker<A, false>> {
-            let walker = match &opts.cwd {
+            let mut walker = match &opts.cwd {
                 Some(cwd) => {
                     walk::GlobWalker::<A, false>::init_with_cwd(pattern, cwd, opts.walk, None)
                 }
                 None => walk::GlobWalker::<A, false>::init(pattern, opts.walk, None),
             };
+            if let Some(ignore) = &opts.ignore {
+                walker.set_ignore(ignore.clone());
+            }
             Box::new(walker)
         }
 
