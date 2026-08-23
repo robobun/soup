@@ -3132,6 +3132,7 @@ impl TestCommand {
                 }
                 _ => {}
             }
+            vm.add_env_files_to_watcher_if_needed();
         }
 
         if let Some(found_test_files) = found_test_files
