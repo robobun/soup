@@ -119,6 +119,8 @@ pub(crate) struct TestRunner {
     pub(crate) coverage_skips_test_files: bool,
     /// Also true in a `--parallel` worker, whose records the coordinator replays into its own `JunitReporter`.
     pub(crate) reports_to_junit: bool,
+    /// As `reports_to_junit`, for `--reporter=json` and the coordinator's `JsonReporter`.
+    pub(crate) reports_to_json: bool,
     /// `--dry-run`: the tests that would run are reported, and no test or hook runs.
     pub(crate) dry_run: bool,
 
@@ -1076,11 +1078,19 @@ pub(crate) fn format_vitest_title(global: &JSGlobalObject, template: &[u8], item
     Ok(title)
 }
 
-pub(crate) fn capture_test_line_number(global_this: &JSGlobalObject) -> u32 {
+/// The 1-based `(line, column)` of the `test()`/`describe()` call, or zeros.
+/// Walking the stack costs something per registered test, so only the
+/// reporters that write positions (junit, json) pay for it.
+pub(crate) fn capture_test_location(global_this: &JSGlobalObject) -> (u32, u32) {
     if let Some(runner) = Jest::runner() {
-        if runner.reports_to_junit {
-            return bun_jsc::cpp::JSC__JSGlobalObject__getCallerLineNumber(global_this);
+        if runner.reports_to_junit || runner.reports_to_json {
+            let mut column: u32 = 0;
+            let line = bun_jsc::cpp::JSC__JSGlobalObject__getCallerLineAndColumn(
+                global_this,
+                &mut column,
+            );
+            return (line, column);
         }
     }
-    0
+    (0, 0)
 }
