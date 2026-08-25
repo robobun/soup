@@ -321,6 +321,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "BunTest.bind.ts": null,
   "ByteStream.bind.ts": null,
   "BytecodeOrderRecorder.bind.ts": null,
+  "CSVObject.bind.ts": "typeof Bun.CSV",
   "ChromeSocket.bind.ts": null,
   "Cookie.bind.ts": "typeof Bun",
   "Counters.bind.ts": null,
