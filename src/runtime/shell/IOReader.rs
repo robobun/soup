@@ -32,6 +32,8 @@ pub(crate) struct ChildPtr {
 pub(crate) enum ReaderTag {
     Cat,
     Wc,
+    Head,
+    Tail,
 }
 
 // PERF: an inline small-vec may be worth it — profile if hot.
@@ -364,7 +366,13 @@ impl IOReader {
             }
         }
 
-        let should_continue = has_more != bun_io::ReadState::Eof;
+        // With no listener left (a `head` that has what it needs unregisters
+        // mid-stream) the read loop is told to stop instead of draining the
+        // source into nothing; `start()` from a later listener re-arms it.
+        // Windows ignores the return value and keeps reading until the last
+        // `Rc` drops and closes the handle.
+        let should_continue =
+            has_more != bun_io::ReadState::Eof && !self.state().readers.is_empty();
         if should_continue && self.nobody_ready() {
             self.state().paused = true;
             self.reader.pause();
@@ -492,6 +500,12 @@ fn dispatch_read_chunk(
         ReaderTag::Wc => {
             crate::shell::builtins::wc::Wc::on_io_reader_chunk(interp, child.node, chunk, remove)
         }
+        ReaderTag::Head => crate::shell::builtins::head_tail::Head::on_io_reader_chunk(
+            interp, child.node, chunk, remove,
+        ),
+        ReaderTag::Tail => crate::shell::builtins::head_tail::Tail::on_io_reader_chunk(
+            interp, child.node, chunk, remove,
+        ),
     }
 }
 
@@ -501,7 +515,7 @@ fn awaits_write(child: ChildPtr, interp: Option<bun_ptr::ParentRef<Interpreter>>
     };
     match child.tag {
         ReaderTag::Cat => crate::shell::builtins::cat::Cat::awaits_write(interp.get(), child.node),
-        ReaderTag::Wc => false,
+        ReaderTag::Wc | ReaderTag::Head | ReaderTag::Tail => false,
     }
 }
 
@@ -519,5 +533,11 @@ fn dispatch_reader_done(
             crate::shell::builtins::cat::Cat::on_io_reader_done(interp, child.node, err)
         }
         ReaderTag::Wc => crate::shell::builtins::wc::Wc::on_io_reader_done(interp, child.node, err),
+        ReaderTag::Head => {
+            crate::shell::builtins::head_tail::Head::on_io_reader_done(interp, child.node, err)
+        }
+        ReaderTag::Tail => {
+            crate::shell::builtins::head_tail::Tail::on_io_reader_done(interp, child.node, err)
+        }
     }
 }
