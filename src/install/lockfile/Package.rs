@@ -1993,9 +1993,42 @@ impl Package<u64> {
         kind: PackageKind<'_>,
         features: Features,
     ) -> crate::Result<()> {
+        let parsed = Self::parse_json(source, log);
+        let json = parsed.root;
+        self.parse_with_json(lockfile, ctx, log, source, json, resolver, kind, features)
+    }
+
+    /// `parse` for the package.json of the project, which can say which bun it needs. Its
+    /// `engines` are read from this parse: the tree that `WorkspacePackageJSONCache` keeps
+    /// points into the text that the file had before a command edited it.
+    pub fn parse_checking_engines<R: ResolverContext>(
+        &mut self,
+        lockfile: &mut Lockfile,
+        ctx: PackageParseContext<'_>,
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        path: &[u8],
+        resolver: &mut R,
+        kind: PackageKind<'_>,
+        features: Features,
+    ) -> crate::Result<()> {
+        let parsed = Self::parse_json(source, log);
+        let json = parsed.root;
+        let bump = bun_alloc::Arena::new();
+        if let Some(range) = json
+            .get(b"engines")
+            .and_then(|engines| engines.get(b"bun"))
+            .and_then(|bun| bun.as_string(&bump))
+        {
+            crate::engines::enforce_bun_range(range, path);
+        }
+        self.parse_with_json(lockfile, ctx, log, source, json, resolver, kind, features)
+    }
+
+    fn parse_json(source: &bun_ast::Source, log: &bun_ast::Log) -> crate::bun_json::ParsedJson {
         initialize_store();
-        let parsed = match crate::bun_json::ParsedJson::parse_package_json(source, log) {
-            Ok(p) => p,
+        match crate::bun_json::ParsedJson::parse_package_json(source, log) {
+            Ok(parsed) => parsed,
             Err(err) => {
                 let _ = log.print(Output::error_writer());
                 bun_core::pretty_errorln!(
@@ -2005,10 +2038,7 @@ impl Package<u64> {
                 );
                 Global::crash();
             }
-        };
-
-        let json = parsed.root;
-        self.parse_with_json(lockfile, ctx, log, source, json, resolver, kind, features)
+        }
     }
 
     fn parse_dependency(
