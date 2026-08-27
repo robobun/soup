@@ -98,6 +98,8 @@ pub struct PackageJSON {
     pub scripts: Option<Box<ScriptsMap>>,
     // Values borrow the source buffer (lifetime-erased; owned by `source_contents`).
     pub config: Option<Box<StringArrayHashMap<&'static [u8]>>>,
+    /// `"engines"`, read for the project's own package.json only (with `scripts`).
+    pub engines: Option<Box<StringArrayHashMap<&'static [u8]>>>,
 
     pub(crate) package_manager_package_id: OptionalPackageID,
     pub dependencies: DependencyMap,
@@ -380,6 +382,7 @@ impl PackageJSON {
             version: _,
             scripts,
             config,
+            engines,
             package_manager_package_id,
             dependencies,
             installed_dependency_rows,
@@ -393,6 +396,7 @@ impl PackageJSON {
             && same_map(main_fields, &other.main_fields)
             && scripts.is_some() == other.scripts.is_some()
             && config.is_some() == other.config.is_some()
+            && engines.is_some() == other.engines.is_some()
             && *package_manager_package_id == other.package_manager_package_id
             && dependencies.map.count() == other.dependencies.map.count()
             && *installed_dependency_rows == other.installed_dependency_rows
@@ -505,6 +509,7 @@ impl PackageJSON {
             main_fields: MainFieldMap::default(),
             scripts: None,
             config: None,
+            engines: None,
             package_manager_package_id: OptionalPackageID::NONE,
             dependencies: DependencyMap::default(),
             installed_dependency_rows: Default::default(),
@@ -884,6 +889,9 @@ impl PackageJSON {
             }
             if let Some(config) = property_string_map(b"config") {
                 package_json.config = Some(config);
+            }
+            if let Some(engines) = property_string_map(b"engines") {
+                package_json.engines = Some(engines);
             }
         }
         let _ = (include_scripts, package_id);
@@ -2253,13 +2261,14 @@ mod tests {
                 is_cut_off: visitor.is_cut_off,
             })
         }
-        let changes: [fn(&mut PackageJSON); 11] = [
+        let changes: [fn(&mut PackageJSON); 12] = [
             |it| it.source = bun_ast::Source::init_path_string(b"/package.json", b""),
             |it| it.source_contents = Box::from(*b"{}"),
             |it| it.main_fields.put(b"main", Box::default()),
             |it| it.browser_map.put(b"a", Box::default()),
             |it| it.scripts = Some(Box::default()),
             |it| it.config = Some(Box::default()),
+            |it| it.engines = Some(Box::default()),
             |it| it.package_manager_package_id = PackageID::ROOT.into(),
             |it| {
                 let (name, dependency) = (SemverString::default(), Dependency::default());

@@ -179,11 +179,12 @@ pub fn install_with_manager(
                 let mut resolver: () = ();
                 let log = manager.log;
                 let (root_ctx, ctx) = manager.root_parse_context();
-                maybe_root.parse(
+                maybe_root.parse_checking_engines(
                     &mut lockfile,
                     ctx,
                     log,
                     &source_copy,
+                    root_package_json_path.as_bytes(),
                     &mut resolver,
                     PackageKind::Main(root_ctx),
                     Features::main(),
@@ -2034,11 +2035,12 @@ fn create_new_lockfile_and_enqueue(
     let mut resolver: () = ();
     let log = manager.log;
     let (lockfile, root_ctx, ctx) = manager.parse_context_split();
-    root.parse(
+    root.parse_checking_engines(
         lockfile,
         ctx,
         log,
         &source_copy,
+        root_package_json_path.as_bytes(),
         &mut resolver,
         PackageKind::Main(root_ctx),
         Features::main(),
