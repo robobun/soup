@@ -958,6 +958,7 @@ impl BlobExt for Blob {
         }
         let mut mkdirp_if_not_exists: Option<bool> = None;
         let options = (!options.is_undefined()).then(|| options.to_js());
+        let append = append_option_from_js(global_this, options)?;
         if let Some(options_object) = options {
             if options_object.is_object() {
                 if let Some(create_directory) =
@@ -991,6 +992,7 @@ impl BlobExt for Blob {
                 mkdirp_if_not_exists,
                 extra_options: options,
                 mode: None,
+                append,
             },
         );
         forget_size_of_file(self);
@@ -1113,6 +1115,7 @@ impl BlobExt for Blob {
         let file = &file.pathlike;
         let options = streams::FileSinkOptions {
             truncate: matches!(file, PathOrFileDescriptor::Path(_)),
+            append: options.append,
             mkdirp: options.mkdirp_if_not_exists.unwrap_or(true),
             mode: options.mode.unwrap_or(WRITE_PERMISSIONS),
             ..Default::default()
@@ -1150,7 +1153,15 @@ impl BlobExt for Blob {
 
         let store = validate_writable_blob(global_this, self)?.clone();
         forget_size_of_file(self);
+
+        let append = append_option_from_js(global_this, Some(options))?;
+
         if self.is_s3() {
+            if append {
+                return Err(global_this.throw_invalid_arguments(format_args!(
+                    "append is not supported for S3 files"
+                )));
+            }
             // Borrow `s3` through the
             // cloned `store: RefPtr<Store>` (independent of `self`) so the
             // content-type writes below don't conflict.
@@ -1227,7 +1238,11 @@ impl BlobExt for Blob {
         {
             return Err(global_this.throw_value(err.to_js(global_this)));
         }
-        match start_file_sink(&cx, &store.data.as_file().pathlike, Default::default()) {
+        let sink_options = streams::FileSinkOptions {
+            append,
+            ..Default::default()
+        };
+        match start_file_sink(&cx, &store.data.as_file().pathlike, sink_options) {
             Ok(sink) => Ok(sink.to_js(global_this)),
             Err(err) => Err(global_this.throw_value(err.to_js(global_this))),
         }
@@ -2893,6 +2908,7 @@ fn start_file_sink(
     let streams::FileSinkOptions {
         mode,
         truncate,
+        append,
         mkdirp,
         ..
     } = options;
@@ -2911,7 +2927,7 @@ fn start_file_sink(
         }
         file => file?,
     };
-    node::fs::note_opened_for_write(path.slice(), truncate);
+    node::fs::note_opened_for_write(path.slice(), truncate && !append);
     let sink = webcore::FileSink::init(file.fd(), event_loop);
     sink.start_writer(file.into())?;
     sink.close_with_graph(cx.context());
@@ -2981,6 +2997,10 @@ pub(crate) struct WriteFileOptions {
     pub(crate) mkdirp_if_not_exists: Option<bool>,
     pub(crate) extra_options: Option<JSValue>,
     pub(crate) mode: Option<bun_sys::Mode>,
+    /// `{ append: true }`: write after the file's current contents instead of
+    /// replacing them. A file descriptor destination is written at its own
+    /// position, as always.
+    pub(crate) append: bool,
 }
 
 /// Write an empty string to a file by truncating it.
@@ -2994,6 +3014,37 @@ fn write_file_with_empty_source_to_destination(
     let destination_store = destination_blob.store().expect("infallible: store present");
 
     match &destination_store.data {
+        store::Data::File(file) if options.append => {
+            // Nothing to append, so the file is only created when it is missing.
+            if let PathOrFileDescriptor::Path(path) = &file.pathlike {
+                let mut buf = bun_paths::Path::new();
+                let path_z = path.slice_z(&mut buf);
+                // Non-blocking, like the other main-thread opens here: a FIFO
+                // with no reader must not stall the event loop.
+                let flags = bun_sys::O::WRONLY
+                    | bun_sys::O::CREAT
+                    | bun_sys::O::APPEND
+                    | bun_sys::O::NONBLOCK
+                    | bun_sys::O::CLOEXEC;
+                let mode = options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION);
+                let mut result = bun_sys::File::open(path_z, flags, mode);
+                if let bun_sys::Result::Err(err) = &result {
+                    if err.get_errno() == bun_sys::E::ENOENT
+                        && options.mkdirp_if_not_exists.unwrap_or(true)
+                    {
+                        result = mkdirp_parent(path.slice())
+                            .and_then(|()| bun_sys::File::open(path_z, flags, mode));
+                    }
+                }
+                if let bun_sys::Result::Err(err) = result {
+                    return Ok(JSPromise::rejected_promise(
+                        cx.global(),
+                        err.with_path(path.slice()).to_js(cx.global()),
+                    )
+                    .to_js());
+                }
+            }
+        }
         store::Data::File(file) => {
             // Writing zero bytes to a caller-supplied fd is a no-op; don't truncate it.
             let PathOrFileDescriptor::Path(path) = &file.pathlike else {
@@ -3134,14 +3185,19 @@ pub(crate) fn write_file_with_source_destination(
             source_store,
             source_blob,
             options.mkdirp_if_not_exists.unwrap_or(true),
+            options.append,
             cx,
         ));
     }
     // If this is file <> file, we can just copy the file
     else if destination_type == store::DataTag::File && source_type == store::DataTag::File {
         let (offset, length) = part_to_copy(source_blob);
-        // A slice of the destination limits what is written.
-        let (_, limit) = part_of_file(destination_blob);
+        // A slice of the destination limits what is written. An append goes
+        // past the end of the file, so it has no such limit.
+        let limit = match options.append {
+            true => MAX_SIZE,
+            false => part_of_file(destination_blob).1,
+        };
         return Ok(CopyFile::create(
             destination_store,
             source_store,
@@ -3150,6 +3206,7 @@ pub(crate) fn write_file_with_source_destination(
             cx,
             options.mkdirp_if_not_exists.unwrap_or(true),
             options.mode,
+            options.append,
         ));
     } else if destination_type == store::DataTag::File && source_type == store::DataTag::S3 {
         let s3 = source_store.data.as_s3();
@@ -3396,12 +3453,21 @@ pub(crate) fn write_file_internal(
                 let len = data.get_length(cx.global())?;
                 if len < 256 * 1024 {
                     let str = data.to_bun_string(cx.global())?;
-                    short_write = write_bytes_to_file_fast(cx.global(), pathlike, &str.to_utf8());
+                    short_write = write_bytes_to_file_fast(
+                        cx.global(),
+                        pathlike,
+                        &str.to_utf8(),
+                        options.append,
+                    );
                 }
             } else if let Some(buffer_view) = data.as_array_buffer(cx.global()) {
                 if buffer_view.byte_len < 256 * 1024 {
-                    short_write =
-                        write_bytes_to_file_fast(cx.global(), pathlike, buffer_view.byte_slice());
+                    short_write = write_bytes_to_file_fast(
+                        cx.global(),
+                        pathlike,
+                        buffer_view.byte_slice(),
+                        options.append,
+                    );
                 }
             }
             match short_write {
@@ -3443,7 +3509,18 @@ pub(crate) fn write_file_internal(
     if let Some(unfinished) = unfinished
         && let Some(destination) = destination_blob.store.get().clone()
     {
-        return Ok(write_file::WriteFile::finish(destination, unfinished, cx));
+        return Ok(write_file::WriteFile::finish(
+            destination,
+            unfinished,
+            options.append,
+            cx,
+        ));
+    }
+
+    if options.append && destination_blob.is_s3() {
+        return Err(cx
+            .global()
+            .throw_invalid_arguments(format_args!("append is not supported for S3 files")));
     }
 
     // TODO: implement a writev() fast path
@@ -3608,6 +3685,7 @@ pub(crate) fn write_file_internal(
                         file_blob: core::mem::take(&mut destination_blob),
                         promise: jsc::JSPromiseStrong::init(cx.global()),
                         mkdirp_if_not_exists: options.mkdirp_if_not_exists.unwrap_or(true),
+                        append: options.append,
                     });
                     let promise = task.promise.value();
                     // SAFETY: re-borrow after the early-return paths.
@@ -3701,6 +3779,7 @@ fn write_whole_stream(
         file_blob: destination.dupe(),
         promise: jsc::JSPromiseStrong::init(cx.global()),
         mkdirp_if_not_exists: options.mkdirp_if_not_exists.unwrap_or(true),
+        append: options.append,
     });
     let promise = task.promise.value();
     bytes.collect_for(
@@ -3725,6 +3804,21 @@ fn validate_writable_blob<'a>(
         )));
     }
     Ok(store)
+}
+
+/// `options.append` of `Bun.write`, `BunFile.write`, `BunFile.writer` and the
+/// S3 write entry points. Missing or `undefined` is `false`; anything that is
+/// not a boolean throws.
+pub(crate) fn append_option_from_js(
+    global_this: &JSGlobalObject,
+    options: Option<JSValue>,
+) -> JsResult<bool> {
+    match options {
+        Some(options) if options.is_object() => Ok(options
+            .get_boolean_strict(global_this, "append")?
+            .unwrap_or(false)),
+        _ => Ok(false),
+    }
 }
 
 /// Parses the destination argument of `Bun.write` (shared by `Image.write`):
@@ -3781,6 +3875,7 @@ pub(crate) fn write(
     let mut path_or_blob = write_destination_from_js(global_this, &mut args)?;
 
     let options = (!options.is_undefined()).then(|| options.to_js());
+    let append = append_option_from_js(global_this, options)?;
     let own_options = match options {
         Some(options) if !options.is_null() => BunWriteOptions::from_js(global_this, options)?,
         _ => BunWriteOptions::default(),
@@ -3811,6 +3906,7 @@ pub(crate) fn write(
             mkdirp_if_not_exists: own_options.create_path,
             extra_options: options,
             mode,
+            append,
         },
     );
     if let Some(blob) = destination.as_class_ref::<Blob>() {
@@ -3854,12 +3950,24 @@ fn write_bytes_to_file_fast(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
+    append: bool,
 ) -> ShortWrite {
     // `write_file_with_empty_source_to_destination` is synchronous too.
     (!bytes.is_empty())
-        .then(|| write_file::WriteFile::start_small(pathlike, bytes, global_this))
+        .then(|| write_file::WriteFile::start_small(pathlike, bytes, append, global_this))
         .flatten()
         .map_or(ShortWrite::NotStarted, ShortWrite::Settled)
+}
+
+/// Open flags for the fast paths. `O_TRUNC` is deliberately left out as a perf
+/// optimization: the file is cut to the written length after the write instead.
+/// In append mode every write goes to the end and nothing is truncated.
+#[cfg(not(windows))]
+fn fast_path_open_flags(append: bool) -> i32 {
+    bun_sys::O::WRONLY
+        | bun_sys::O::CREAT
+        | bun_sys::O::NONBLOCK
+        | if append { bun_sys::O::APPEND } else { 0 }
 }
 
 #[cfg(not(windows))]
@@ -3867,6 +3975,7 @@ fn write_bytes_to_file_fast(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
+    append: bool,
 ) -> ShortWrite {
     let rejected = |err: bun_sys::Error| {
         let err_js = match pathlike {
@@ -3881,13 +3990,11 @@ fn write_bytes_to_file_fast(
             let mut file_path = bun_paths::Path::new();
             match bun_sys::File::open(
                 path.slice_z(&mut file_path),
-                // we deliberately don't use O_TRUNC here
-                // it's a perf optimization
-                bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK,
+                fast_path_open_flags(append),
                 WRITE_PERMISSIONS,
             ) {
                 Ok(file) => {
-                    node::fs::note_opened_for_write(path.slice(), true);
+                    node::fs::note_opened_for_write(path.slice(), !append);
                     JobFd::opened(file)
                 }
                 Err(err) if err.get_errno() == bun_sys::E::ENOENT => return ShortWrite::NotStarted,
@@ -3912,7 +4019,7 @@ fn write_bytes_to_file_fast(
 
     // we only truncate if it's a path
     // if it's a file descriptor, we assume they want manual control over that behavior
-    if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
+    if !append && matches!(pathlike, PathOrFileDescriptor::Path(_)) {
         let _ = bun_sys::ftruncate(file.get(), i64::try_from(written).expect("int cast"));
     }
 

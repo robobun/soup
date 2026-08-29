@@ -49,6 +49,7 @@ pub(crate) struct WriteFile {
     /// Before `range`, by the JS thread.
     written_before: usize,
     could_block: bool,
+    append: bool,
 }
 
 #[cfg(not(windows))]
@@ -59,6 +60,7 @@ impl WriteFile {
         source: RefPtr<Store>,
         source_blob: &Blob,
         mkdirp: bool,
+        append: bool,
         cx: &bun_jsc::JsThread<'_>,
     ) -> JSValue {
         let start = (source_blob.offset.get() as usize).min(source.shared_view().len());
@@ -67,6 +69,7 @@ impl WriteFile {
             written: 0,
             written_before: 0,
             could_block: false,
+            append,
             destination,
             file: DestinationFile::Closed { mkdirp },
             source,
@@ -82,6 +85,7 @@ impl WriteFile {
             written,
             rest,
         }: Unfinished,
+        append: bool,
         cx: &bun_jsc::JsThread<'_>,
     ) -> JSValue {
         let write = WriteFile {
@@ -89,6 +93,7 @@ impl WriteFile {
             written: 0,
             written_before: written,
             could_block: false,
+            append,
             destination,
             file: DestinationFile::Opened(file),
             source: Store::init(rest),
@@ -115,16 +120,19 @@ impl FdOp for WriteFile {
         let pathlike = &file.pathlike;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let is_begun = matches!(self.file, DestinationFile::Opened(_));
+        let position = if self.append {
+            sys::O::APPEND
+        } else {
+            sys::O::TRUNC
+        };
         let fd = match &mut self.file {
             DestinationFile::Opened(file) => {
                 let borrowed = JobFd::Borrowed(file.get());
                 core::mem::replace(file, borrowed)
             }
-            DestinationFile::Closed { mkdirp } => fd_job::open(
-                pathlike,
-                sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC,
-                *mkdirp,
-            )?,
+            DestinationFile::Closed { mkdirp } => {
+                fd_job::open(pathlike, sys::O::WRONLY | sys::O::CREAT | position, *mkdirp)?
+            }
         };
 
         // Only what the store knows by now: fstat() is expensive, and a path is opened with O_NONBLOCK.
@@ -132,7 +140,7 @@ impl FdOp for WriteFile {
             pathlike.is_fd() && file.seekable().is_some() && !sys::is_regular_file(file.mode());
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if !is_begun && !self.could_block && self.range.len() > 1024 {
+        if !is_begun && !self.could_block && !self.append && self.range.len() > 1024 {
             // Preallocating grows the file, and O_APPEND writes after its end.
             let appends = pathlike.is_fd()
                 && sys::get_fcntl_flags(fd.get())
@@ -179,7 +187,7 @@ impl FdOp for WriteFile {
         (mut promise, global_this): Self::Js,
     ) -> jsc::JsResult<()> {
         let result = result.map(|()| {
-            note_written(&self.destination);
+            note_written(&self.destination, !self.append);
             (self.written_before + self.written) as SizeType
         });
         drop(self);
@@ -212,11 +220,11 @@ pub(super) fn settle(
 // ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(not(windows))]
-pub(super) fn note_written(destination: &blob::Store) {
+pub(super) fn note_written(destination: &blob::Store, is_whole: bool) {
     if let blob::store::Data::File(file) = &destination.data
         && let PathOrFileDescriptor::Path(path) = &file.pathlike
     {
-        crate::node::fs::note_opened_for_write(path.slice(), true);
+        crate::node::fs::note_opened_for_write(path.slice(), is_whole);
     }
 }
 
@@ -229,6 +237,7 @@ pub(crate) struct WriteFileWaitFromLockedValueTask {
     pub global_this: bun_ptr::BackRef<JSGlobalObject>,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) mkdirp_if_not_exists: bool,
+    pub(crate) append: bool,
 }
 
 impl WriteFileWaitFromLockedValueTask {
@@ -266,6 +275,7 @@ impl WriteFileWaitFromLockedValueTask {
                     &mut this.file_blob,
                     &blob::WriteFileOptions {
                         mkdirp_if_not_exists: Some(this.mkdirp_if_not_exists),
+                        append: this.append,
                         ..Default::default()
                     },
                 ) {
