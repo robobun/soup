@@ -20,6 +20,8 @@ pub(crate) struct CopyFile {
     max_length: SizeType,
     mkdirp_if_not_exists: bool,
     destination_mode: Option<Mode>,
+    /// `CopyFileW` replaces the destination, so an append takes the read/write loop.
+    append: bool,
     result: sys::Result<SizeType>,
 }
 
@@ -76,6 +78,7 @@ impl CopyFile {
         cx: &JsThread<'_>,
         mkdirp_if_not_exists: bool,
         destination_mode: Option<Mode>,
+        append: bool,
     ) -> JSValue {
         let [source, destination] = [source_store, destination_store]
             .map(|store| Target::new(&store.data.as_file().pathlike));
@@ -87,6 +90,7 @@ impl CopyFile {
             max_length,
             mkdirp_if_not_exists,
             destination_mode,
+            append,
             result: Ok(0),
         };
         let promise = JSPromiseStrong::init(cx.global());
@@ -97,6 +101,9 @@ impl CopyFile {
 
     /// `None` if the copy needs the read/write loop.
     fn try_copy_file(&self) -> Option<sys::Result<SizeType>> {
+        if self.append {
+            return None;
+        }
         let [from, to] = [&self.source, &self.destination].map(|target| match target {
             Target::Path {
                 resolved_path: Ok(resolved_path),
@@ -209,6 +216,7 @@ impl CopyFile {
 
         let (destination, destination_can_block) = match borrowed_destination {
             Some(borrowed) => borrowed,
+            None if self.append => open_destination(O::APPEND)?,
             // The destination may be the source, so it is truncated after the copy.
             None if source_stat.is_some() => open_destination(0)?,
             None => match open_destination(O::TRUNC) {
@@ -261,6 +269,7 @@ impl CopyFile {
             destination_can_block,
             max_length: self.max_length,
             mode: self.destination_mode,
+            append: self.append,
         })
     }
 }
@@ -305,6 +314,8 @@ struct Transfer {
     is_same_file: bool,
     max_length: SizeType,
     mode: Option<Mode>,
+    /// The destination keeps what it holds, and a file appended to itself is copied once, up to the size it had.
+    append: bool,
 }
 
 impl Transfer {
@@ -314,7 +325,7 @@ impl Transfer {
     }
 
     fn run_inner(&self, blocking_io: &BlockingIo) -> sys::Result<SizeType> {
-        let copied = if self.is_same_file {
+        let copied = if self.is_same_file && !self.append {
             self.source_size.min(self.max_length)
         } else {
             self.copy(blocking_io)?
@@ -322,7 +333,7 @@ impl Transfer {
         if self.destination.is_borrowed() || self.destination_can_block {
             return Ok(copied);
         }
-        if self.destination_size > copied {
+        if !self.append && self.destination_size > copied {
             sys::ftruncate(self.destination.fd(), copied as i64)?;
         }
         if let Some(mode) = self.mode {

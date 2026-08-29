@@ -2006,6 +2006,7 @@ impl Task {
             mkdirp_if_not_exists: mkdirp,
             extra_options,
             mode,
+            append: false,
         };
         let mut destination = destination.to_blob();
         // No more of a file is copied than the destination is known to hold.
