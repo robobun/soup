@@ -16,13 +16,17 @@ use crate::webcore::blob::write_file::settle;
 use crate::webcore::blob::{Blob, SizeType, Store};
 use crate::webcore::node_types::PathOrFileDescriptor;
 
-const OPEN_FLAGS: i32 = O::TRUNC | SEQUENTIAL;
+/// `{ append: true }` opens the destination at its end and leaves what it holds.
+const fn open_flags(append: bool) -> i32 {
+    SEQUENTIAL | if append { O::APPEND } else { O::TRUNC }
+}
 
 pub(crate) struct WriteFile {
     source: RefPtr<Store>,
     /// Byte range within `source`.
     range: Range<usize>,
     mkdirp: bool,
+    append: bool,
     target: Target,
     /// Set if `target` is open already.
     file: Option<JobFile>,
@@ -40,7 +44,7 @@ impl OwnedJob for WriteFile {
 
     fn run(mut job: Running<Self>) {
         let this = job.off();
-        let open = || JobFile::open_destination(&this.target, OPEN_FLAGS, this.mkdirp);
+        let open = || JobFile::open_destination(&this.target, open_flags(this.append), this.mkdirp);
         let file = this.file.take().map_or_else(open, Ok);
         // A bad descriptor is reported by the write.
         let can_block = matches!(file.as_ref().map(JobFile::can_block), Ok(Ok(true)));
@@ -74,18 +78,20 @@ impl WriteFile {
         source: RefPtr<Store>,
         source_blob: &Blob,
         mkdirp: bool,
+        append: bool,
         cx: &JsThread<'_>,
     ) -> JSValue {
         let start = (source_blob.offset.get() as usize).min(source.shared_view().len());
         let range = start..start + source_blob.shared_view().len();
         let target = Target::new(&destination.data.as_file().pathlike);
-        Self::schedule(source, range, mkdirp, target, None, cx)
+        Self::schedule(source, range, mkdirp, append, target, None, cx)
     }
 
     fn schedule(
         source: RefPtr<Store>,
         range: Range<usize>,
         mkdirp: bool,
+        append: bool,
         target: Target,
         file: Option<JobFile>,
         cx: &JsThread<'_>,
@@ -95,6 +101,7 @@ impl WriteFile {
             source,
             range,
             mkdirp,
+            append,
             target,
             file,
             result: Ok(()),
@@ -109,6 +116,7 @@ impl WriteFile {
     pub(crate) fn start_small(
         pathlike: &PathOrFileDescriptor<'_>,
         bytes: &[u8],
+        append: bool,
         global: &JSGlobalObject,
     ) -> Option<JSValue> {
         let target = Target::new(pathlike);
@@ -124,7 +132,7 @@ impl WriteFile {
         if !is_allowed {
             return None;
         }
-        let result = match JobFile::open_destination(&target, OPEN_FLAGS, false) {
+        let result = match JobFile::open_destination(&target, open_flags(append), false) {
             Err(err) if err.get_errno() == E::ENOENT => return None,
             // Through a link. Another open would be another connection.
             Ok(file) if !file.is_borrowed() && matches!(file.can_block(), Ok(true)) => {
@@ -134,6 +142,7 @@ impl WriteFile {
                     source,
                     range,
                     false,
+                    append,
                     target,
                     Some(file),
                     &cx,

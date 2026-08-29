@@ -31,6 +31,10 @@ pub(crate) struct CopyFile {
     max_length: SizeType,
     mkdirp: bool,
     new_mode: Option<Mode>,
+    /// Open the destination `O_APPEND` and copy with a plain read/write loop:
+    /// `copy_file_range`, `sendfile` and `fcopyfile` either reject an append
+    /// descriptor or write from offset 0, and `clonefile` replaces the file.
+    append: bool,
     copied: Result<SizeType, Box<SystemError>>,
 }
 
@@ -57,7 +61,7 @@ impl jsc::JobContext for CopyFile {
             err
         });
         if copied.is_ok() {
-            note_written(&this.destination);
+            note_written(&this.destination, !this.append);
         }
         settle(promise.swap(), cx.global(), copied)
     }
@@ -73,6 +77,7 @@ impl CopyFile {
         cx: &bun_jsc::JsThread<'_>,
         mkdirp: bool,
         new_mode: Option<Mode>,
+        append: bool,
     ) -> JSValue {
         let copy = CopyFile {
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -85,6 +90,7 @@ impl CopyFile {
             max_length,
             mkdirp,
             new_mode,
+            append,
             copied: Ok(0),
         };
         let promise = jsc::JSPromiseStrong::init(cx.global());
@@ -107,7 +113,7 @@ impl CopyFile {
         #[cfg(target_os = "macos")]
         let known_stat = match (source_file, destination_file) {
             (PathOrFileDescriptor::Path(from), PathOrFileDescriptor::Path(to))
-                if self.offset == 0 =>
+                if self.offset == 0 && !self.append =>
             {
                 let from = &Path::from(from.slice());
                 let stat = bun_sys::stat(from)?;
@@ -138,9 +144,9 @@ impl CopyFile {
         if bun_sys::S::ISDIR(stat.st_mode as u32) {
             return Err(unsupported_directory_error());
         }
-        // Before the destination is truncated.
+        // Before the destination is truncated. An append truncates nothing and copies any source with a loop.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.max_length > 0 {
+        if self.max_length > 0 && !self.append {
             self.syscall_for(stat.st_mode as Mode)?;
         }
         let is_source = |other: Stat| {
@@ -160,13 +166,16 @@ impl CopyFile {
                 let open = || {
                     // The source is not to be truncated before it is read.
                     if bun_sys::stat(path).is_ok_and(is_source) {
-                        let file = File::open(path, bun_sys::O::CLOEXEC | bun_sys::O::WRONLY, 0)?;
+                        let flags = open_destination_flags(self.append)
+                            & !(bun_sys::O::CREAT | bun_sys::O::TRUNC);
+                        let file = File::open(path, flags, 0)?;
                         // The path may lead to another file by now.
                         if bun_sys::fstat(file.fd()).is_ok_and(is_source) {
                             return Ok((file, true));
                         }
                     }
-                    Ok((File::open(path, OPEN_DESTINATION_FLAGS, mode)?, false))
+                    let file = File::open(path, open_destination_flags(self.append), mode)?;
+                    Ok((file, false))
                 };
                 let (file, is_source_file) =
                     creating_parents(&mut self.mkdirp, path.as_bytes(), open)?;
@@ -281,12 +290,23 @@ impl CopyFile {
             }
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            if self.opens_destination() && max_length > PREALLOCATE_LENGTH && max_length != MAX_SIZE
+            if self.opens_destination()
+                && !self.append
+                && max_length > PREALLOCATE_LENGTH
+                && max_length != MAX_SIZE
             {
                 let _ = bun_sys::preallocate_file(dest.native(), 0, max_length as i64);
                 is_preallocated = true;
             }
         }
+
+        if self.append {
+            seek_or_skip(src, self.offset)?;
+            let mut copied = 0;
+            read_write_loop_capped(src, dest, max_length, &mut copied)?;
+            return Ok(copied);
+        }
+
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let syscall = self.syscall_for(mode)?;
@@ -507,8 +527,16 @@ fn read_write_loop_capped(
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const PREALLOCATE_LENGTH: SizeType = 2048 * 1024;
 
-const OPEN_DESTINATION_FLAGS: i32 =
-    bun_sys::O::CLOEXEC | bun_sys::O::CREAT | bun_sys::O::WRONLY | bun_sys::O::TRUNC;
+const fn open_destination_flags(append: bool) -> i32 {
+    bun_sys::O::CLOEXEC
+        | bun_sys::O::CREAT
+        | bun_sys::O::WRONLY
+        | if append {
+            bun_sys::O::APPEND
+        } else {
+            bun_sys::O::TRUNC
+        }
+}
 const OPEN_SOURCE_FLAGS: i32 = bun_sys::O::CLOEXEC | bun_sys::O::RDONLY;
 
 #[derive(Clone, Copy)]
