@@ -265,6 +265,7 @@ const moduleNamespaces = [
 
 const nativeFiles = [
   "CallSite.cpp",
+  "EventSourceBinding.cpp",
   "EventTarget.bind.ts",
   "InternalForTesting.cpp",
   "InternalModuleRegistry.cpp",
