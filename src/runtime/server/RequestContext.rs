@@ -10,6 +10,7 @@ use bun_jsc::{JsCell, JsClass as _, WrapperGuard};
 use bun_ptr::{AliasableBox, AnyRefCounted, RefPtr};
 use bun_uws::{self as uws, WebSocketUpgradeContext};
 
+use crate::server::compression::{self, Encoding};
 use crate::server::jsc::{self, JSGlobalObject, JSValue, JsResult};
 use crate::server::{NewServer, PendingRequest, RangeRequest};
 use crate::webcore::{
@@ -135,6 +136,9 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const DEBUG_MODE: bool
     pub(crate) range: RangeRequest::Raw,
     /// The request's `If-Range`, for `do_sendfile`. `None` when `range` is.
     pub(crate) if_range: Option<Box<[u8]>>,
+    /// The encoding that `compress` picked from the request's
+    /// `Accept-Encoding` when the request arrived.
+    pub(crate) encoding: Option<Encoding>,
 
     pub(crate) request_body_readable_stream_ref: JsCell<readable_stream::Strong>,
     /// Owning `+1` handle into the per-VM `Body::Value` hive pool. Shared with
@@ -167,7 +171,6 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const DEBUG_MODE: bool
     /// field before the value can dangle. `on_abort` reclaims the ref through
     /// it so an aborted request is torn down without waiting for GC.
     promise_cell: Cell<JSValue>,
-    // TODO: support builtin compression
 }
 
 impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
@@ -1289,6 +1292,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let any_req = Self::any_request(req);
         let range = RangeRequest::raw_from_request(&any_req);
         let if_range = RangeRequest::if_range_from_request(&any_req, range);
+        let compress = server.config().compress;
+        let encoding = compression::for_request(compress, &any_req);
         let root = slot.addr().as_ptr();
         // SAFETY: the first ref of the value written below. Adopting it does not read the slot.
         let base_ref = unsafe { RefPtr::from_raw(root) };
@@ -1300,6 +1305,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             server: JsCell::new(Some(PendingRequest::new(bun_ptr::BackRef::new(server)))),
             range,
             if_range,
+            encoding,
             request_weakref: JsCell::new(request::WeakRef::EMPTY),
             signal: JsCell::new(None),
             cookies: JsCell::new(None),
@@ -3578,7 +3584,22 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             get_content_type(response.get_init_headers(), blob);
         let mut has_content_disposition = false;
         let mut has_content_range = false;
-        if let Some(mut headers_) = response.swap_init_headers() {
+        let mut headers = response.swap_init_headers();
+
+        let mut negotiated =
+            self.negotiate_encoding(status, headers.as_deref_mut(), blob, &content_type.value);
+        // From here on the encoded body is the one that is sent. The original
+        // lives to the end of this function, because its file name still
+        // sets `Content-Disposition` below.
+        let original = negotiated
+            .as_mut()
+            .filter(|negotiated| negotiated.encoding.is_some())
+            .map(|negotiated| {
+                let encoded = core::mem::take(&mut negotiated.body);
+                self.blob.replace(AnyBlob::from_owned_slice(encoded))
+            });
+
+        if let Some(mut headers_) = headers {
             has_content_disposition = headers_.fast_has(jsc::HTTPHeaderName::ContentDisposition);
             has_content_range = headers_.fast_has(jsc::HTTPHeaderName::ContentRange);
             // For .slice()-driven ranges, only promote to 206 if the user
@@ -3598,6 +3619,10 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             self.do_write_status(status);
         }
 
+        if let Some(negotiated) = &negotiated {
+            self.write_negotiated_headers(negotiated);
+        }
+
         if let Some(cookies) = self.cookies.replace(None) {
             let server = self.server();
             let global_this = server.global_this();
@@ -3612,7 +3637,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             }
             // `cookies` drops here, releasing the ref taken in `set_cookies`.
         }
-        let blob = self.blob.get();
+        let blob = original.as_ref().unwrap_or_else(|| self.blob.get());
 
         if needs_content_type
             // do not insert the content type if it is the fallback value
@@ -3704,6 +3729,103 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         ctx_log!("writeHeaders");
         if let Some(resp) = self.resp.get() {
             headers.to_uws_response(uws::ResponseKind::of(resp), resp.as_ptr());
+        }
+    }
+
+    /// Applies the server's `compress` option to an in-memory body. `None`
+    /// when the body does not qualify: compression is off, the body is
+    /// smaller than the threshold, the response already has a coding or a
+    /// range, or the type does not compress. A body that qualifies varies on
+    /// `Accept-Encoding`, and is encoded when the request accepts one of the
+    /// configured codings. The `Vary` and `ETag` values that this replaces
+    /// are removed from the response headers.
+    fn negotiate_encoding(
+        &self,
+        status: u16,
+        mut headers: Option<&mut FetchHeaders>,
+        body: &AnyBlob,
+        content_type: &[u8],
+    ) -> Option<Negotiated> {
+        let config = self.compress_config()?;
+        let size = body.size();
+        if size == 0
+            || size < config.threshold
+            || status == 206
+            || HTTPStatusText::is_null_body(status)
+            || self.flags.needs_content_range()
+            || body.needs_to_read_file()
+            || !compression::is_compressible_type(content_type)
+        {
+            return None;
+        }
+
+        let mut existing_vary = None;
+        if let Some(headers) = headers.as_deref() {
+            if headers.fast_has(jsc::HTTPHeaderName::ContentEncoding)
+                || headers.fast_has(jsc::HTTPHeaderName::ContentRange)
+            {
+                return None;
+            }
+            if headers
+                .fast_get(jsc::HTTPHeaderName::CacheControl)
+                .is_some_and(|value| compression::forbids_transform(&value.to_utf8()))
+            {
+                return None;
+            }
+            existing_vary = headers
+                .fast_get(jsc::HTTPHeaderName::Vary)
+                .map(|value| value.to_utf8().into_owned());
+        }
+        let vary = compression::vary_with_accept_encoding(existing_vary.as_deref());
+
+        let encoded = self
+            .encoding
+            .and_then(|encoding| Some((encoding, compression::encode(encoding, body.slice())?)));
+
+        let mut etag = None;
+        if let Some(headers) = headers.as_deref_mut() {
+            if existing_vary.is_some() && vary.is_some() {
+                headers.fast_remove(jsc::HTTPHeaderName::Vary);
+            }
+            if encoded.is_some() {
+                etag = headers
+                    .fast_get(jsc::HTTPHeaderName::ETag)
+                    .and_then(|value| compression::weak_etag(&value.to_utf8()));
+                if etag.is_some() {
+                    headers.fast_remove(jsc::HTTPHeaderName::ETag);
+                }
+            }
+        }
+
+        let (encoding, body) = match encoded {
+            Some((encoding, body)) => (Some(encoding), body),
+            None => (None, Vec::new()),
+        };
+        Some(Negotiated {
+            vary,
+            encoding,
+            body,
+            etag,
+        })
+    }
+
+    fn compress_config(&self) -> Option<compression::Config> {
+        self.try_server()?;
+        self.server().config().compress
+    }
+
+    /// Writes the headers that `negotiate_encoding` decided on. Call it after
+    /// the status line.
+    fn write_negotiated_headers(&self, negotiated: &Negotiated) {
+        let Some(resp) = self.resp.get() else { return };
+        if let Some(encoding) = negotiated.encoding {
+            resp.write_header(b"content-encoding", encoding.token());
+        }
+        if let Some(vary) = &negotiated.vary {
+            resp.write_header(b"vary", vary);
+        }
+        if let Some(etag) = &negotiated.etag {
+            resp.write_header(b"etag", etag);
         }
     }
 
@@ -4276,6 +4398,18 @@ impl BodyFile {
 struct StreamPair<'a, const SSL: bool, const DBG: bool, const MUX: bool> {
     pub this: &'a RequestContext<SSL, DBG, MUX>,
     pub stream: WebCore::ReadableStream,
+}
+
+/// What `compress` decided for a body that qualifies.
+struct Negotiated {
+    /// The `Vary` to send, when the response's own value does not cover
+    /// `Accept-Encoding`.
+    vary: Option<Vec<u8>>,
+    /// Set when the body was encoded. `body` then holds the encoded bytes.
+    encoding: Option<Encoding>,
+    body: Vec<u8>,
+    /// The weak form of the response's `ETag`, sent in its place.
+    etag: Option<Vec<u8>>,
 }
 
 struct HeaderResponsePair<'a, const SSL: bool, const DBG: bool, const MUX: bool> {

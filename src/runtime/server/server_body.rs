@@ -1526,6 +1526,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 .with_mut(|config| config.on_error = new_config.on_error);
         }
 
+        if new_config.has_compress {
+            self.config
+                .with_mut(|config| config.compress = new_config.compress);
+        }
+
         if let Some(ws) = new_config.websocket.take() {
             self.config.with_mut(|config| config.websocket = Some(ws));
             self.write_ws_handler_slots(server_js, global);
