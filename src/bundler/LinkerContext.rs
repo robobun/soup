@@ -2637,6 +2637,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         | Loader::Base64
                         | Loader::Dataurl
                         | Loader::Text
+                        | Loader::Bytes
                         | Loader::Bunsh => {}
                     }
                 }

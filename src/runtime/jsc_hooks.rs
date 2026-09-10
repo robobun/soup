@@ -2703,6 +2703,19 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     ..Default::default()
                 });
             }
+            // `with { type: "bytes" }`: `export default <Uint8Array of the file>`.
+            if matches!(loader, L::Bytes) {
+                return Ok(ResolvedSource {
+                    jsvalue_for_export: bytes_module_value(
+                        global_object,
+                        args.virtual_source,
+                        path.text,
+                    )?,
+                    source_url: input_specifier.create_if_different(path.text),
+                    tag: ResolvedSourceTag::ExportDefaultObject,
+                    ..Default::default()
+                });
+            }
             let value = if !jsc_vm.origin.is_empty() {
                 // Rewrite `specifier` against `vm.origin` so
                 // importing an asset via the file loader yields the public URL,
@@ -2729,6 +2742,56 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 tag: ResolvedSourceTag::ExportDefaultObject,
                 ..Default::default()
             })
+        }
+    }
+}
+
+/// The default export of a `bytes` module: the file's contents in a new
+/// `Uint8Array`, which adopts the buffer they were read into.
+fn bytes_module_value(
+    global: &JSGlobalObject,
+    virtual_source: Option<&bun_ast::Source>,
+    path: &[u8],
+) -> crate::Result<JSValue> {
+    let contents = raw_module_bytes(global, virtual_source, path)?.into_owned();
+    if contents.is_empty() {
+        return Ok(bun_jsc::JSUint8Array::create_empty(global)?);
+    }
+    Ok(bun_jsc::JSUint8Array::from_bytes(
+        global,
+        contents.into_boxed_slice(),
+    )?)
+}
+
+/// The bytes of a module whose loader takes them as they are, the byte order mark included: what a plugin or a blob
+/// supplied, the body of a `data:` specifier, or else the file on disk.
+fn raw_module_bytes<'a>(
+    global: &JSGlobalObject,
+    virtual_source: Option<&'a bun_ast::Source>,
+    path: &[u8],
+) -> crate::Result<std::borrow::Cow<'a, [u8]>> {
+    use bun_resolver::data_url::DataURL;
+    use bun_sys_jsc::ErrorJsc as _;
+    if let Some(source) = virtual_source {
+        return Ok(std::borrow::Cow::Borrowed(&source.contents));
+    }
+    if let Ok(Some(url)) = DataURL::parse(path) {
+        return match url.decode_data() {
+            Ok(body) => Ok(std::borrow::Cow::Owned(body)),
+            Err(err) => Err(global
+                .throw(format_args!(
+                    "{} decoding data \"{}\"",
+                    err.name(),
+                    bstr::BStr::new(path),
+                ))
+                .into()),
+        };
+    }
+    match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
+        Ok(contents) => Ok(std::borrow::Cow::Owned(contents)),
+        Err(err) => {
+            let instance = err.with_path(path).to_js(global)?;
+            Err(global.throw_value(instance).into())
         }
     }
 }
@@ -3082,6 +3145,21 @@ export default db;
             });
         }
 
+        if file.is_bytes_module() {
+            // The default export is a `Uint8Array` holding a copy of the
+            // embedded bytes: the section is shared and a `Uint8Array` is
+            // writable. Only an allocation failure can throw here.
+            let value = bun_core::handle_oom(bun_jsc::ArrayBuffer::create_uint8_array(
+                global,
+                file.contents.as_bytes(),
+            ));
+            return Some(ResolvedSource {
+                jsvalue_for_export: value,
+                tag: bun_jsc::resolved_source::Tag::ExportDefaultObject,
+                ..ResolvedSource::default()
+            });
+        }
+
         let module_info_strings: &'static [u8] = bun_standalone_graph::Graph::get_ref()
             .map_or(&[], |graph| graph.module_info_string_table);
         return Some(ResolvedSource {
@@ -3154,6 +3232,7 @@ fn force_loader_from_api_u8(api_loader: u8) -> Option<Loader> {
         20 => Some(L::Json5),
         21 => Some(L::Md),
         22 => Some(L::Xml),
+        23 => Some(L::Bytes),
         // 254 = `_none`; everything else is open-tail.
         _ => None,
     }
@@ -3501,7 +3580,8 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Text
         | Loader::Yaml
         | Loader::Json5
-        | Loader::Xml => Loaded::Data,
+        | Loader::Xml
+        | Loader::Bytes => Loaded::Data,
     }
 }
 

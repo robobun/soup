@@ -462,7 +462,7 @@ impl ImportSuffix {
         let init = init && by_extension == Some(Loader::Wasm);
         let is_asset = matches!(
             by_extension,
-            None | Some(Loader::File | Loader::Wasm | Loader::Text)
+            None | Some(Loader::File | Loader::Wasm | Loader::Text | Loader::Bytes)
         );
         match worker {
             Some(_) if url => Some(Self::Url),
