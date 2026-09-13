@@ -432,14 +432,14 @@ impl HttpThread {
         Self::dial(&mut self.http_context, client)
     }
 
-    /// Open the connection for `client` on `ctx`: unix path, HTTP proxy, or direct.
+    /// Open the connection for `client` on `ctx`: unix path, HTTP or SOCKS5 proxy, or direct.
     fn dial<const IS_SSL: bool>(ctx: &mut NewHttpContext<IS_SSL>, client: InFlightRequest) {
         if !client.unix_socket_path.is_empty() {
             return ctx.connect_socket(client);
         }
         if let Some(url) = client.http_proxy() {
             // https://github.com/oven-sh/bun/issues/11343
-            if url.protocol.is_empty() || url.has_http_like_protocol() {
+            if url.protocol.is_empty() || url.has_http_like_protocol() || url.is_socks5() {
                 let port = url.get_port_auto();
                 return ctx.connect(client, port);
             }
