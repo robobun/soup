@@ -56,6 +56,7 @@ use crate::shell::states::pipeline::Pipeline;
 use crate::shell::states::script::Script;
 use crate::shell::states::stmt::Stmt;
 use crate::shell::states::subshell::Subshell;
+use crate::shell::subproc::ShellSubprocess;
 use crate::shell::yield_::Yield;
 use crate::shell::{EnvStr, ShellErr, ast};
 
@@ -288,6 +289,9 @@ pub(crate) struct Interpreter<'a> {
 
     /// Set by [`ShellInterpreter::take_failure`].
     failed: bool,
+    /// Set by the first [`ShellInterpreter::kill`]: the script winds down and exits
+    /// with 128 + this signal.
+    pub(crate) killed_by: Option<bun_sys::SignalCode>,
     /// Set when the root `Script` finishes.
     exit_code: Option<ExitCode>,
 
@@ -338,6 +342,8 @@ pub(crate) struct ShellInterpreter {
     global_this: Option<crate::jsc::GlobalRef>,
 
     quiet: bool,
+    /// What [`ShellInterpreter::kill`] sends when JS names no signal (`.killSignal()`).
+    default_kill_signal: bun_sys::SignalCode,
     /// Set by `run_from_js`.
     started: Cell<bool>,
     /// Set by `finish`.
@@ -494,6 +500,7 @@ impl ShellInterpreter {
                 context: None,
                 async_commands_executing: 0,
                 failed: false,
+                killed_by: None,
                 // `async_cmd_done` finishes the script only after `on_root_child_done` sets `exit_code`.
                 exit_code: None,
                 var_argv: VarArgv {
@@ -508,6 +515,7 @@ impl ShellInterpreter {
             context: Cell::new(None),
             global_this: None,
             quiet: false,
+            default_kill_signal: bun_sys::SignalCode::DEFAULT,
             started: Cell::new(false),
             exit_code: Cell::new(None),
             this_value: JsCell::new(JsRef::empty()),
@@ -810,10 +818,10 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// A sequencing state stops early: Ctrl+C cut the member short, or the script failed.
+    /// A sequencing state stops early: Ctrl+C cut the member short, or the script is winding down.
     pub(crate) fn interrupted(&self, id: NodeId) -> bool {
         self.context_stopped()
-            || self.failed()
+            || self.stopping()
             || self.node(id).base().is_some_and(|b| b.interrupted)
     }
 
@@ -977,6 +985,19 @@ impl<'a> Interpreter<'a> {
     pub(crate) fn failed(&self) -> bool {
         self.failed
     }
+
+    /// The script is winding down (`fail` or `kill`): nothing more is expanded,
+    /// spawned or sequenced, and what is in flight finishes on its own.
+    #[inline]
+    pub(crate) fn stopping(&self) -> bool {
+        self.failed || self.killed_by.is_some()
+    }
+
+    /// The exit code of a killed script, as if the shell had died of the signal.
+    pub(crate) fn killed_exit_code(&self) -> Option<ExitCode> {
+        self.killed_by
+            .map(|signal| ExitCode::from(signal.to_exit_code()))
+    }
 }
 
 impl ShellInterpreter {
@@ -1129,6 +1150,10 @@ impl ShellInterpreter {
     pub(crate) fn finish(&self, exit_code: ExitCode) -> Yield {
         use crate::jsc::JSValue;
 
+        // What ran last may have caught the signal, or have been a builtin.
+        let exit_code = self
+            .with_mut(|interp| interp.killed_exit_code())
+            .unwrap_or(exit_code);
         log!(
             "Interpreter(0x{:x}) finish {}",
             std::ptr::from_ref(self) as usize,
@@ -1199,6 +1224,93 @@ impl ShellInterpreter {
         Yield::done()
     }
 
+    /// `ShellPromise.kill()`: send `signal` to every subprocess and stop the
+    /// script. Only the first call decides the exit code; a later one (say
+    /// SIGKILL after a SIGTERM that was ignored) signals what is still running.
+    /// Before `run()` it only marks the script, which then finishes at once.
+    pub(crate) fn kill(&self, signal: bun_sys::SignalCode) {
+        let running = self.this_value.get().is_strong();
+        // The promise is already settled, by `finish` or by what `run_from_js` threw.
+        if self.started.get() && !running {
+            return;
+        }
+        let inputs = self.with_mut(|interp| {
+            // The promise is already settled, by `fail`.
+            if interp.failed {
+                return None;
+            }
+            log!(
+                "Interpreter(0x{:x}) kill {}",
+                std::ptr::from_ref(self) as usize,
+                signal.0
+            );
+            if interp.killed_by.is_none() {
+                interp.killed_by = Some(signal);
+            }
+            // Not running yet: `run_from_js` sees the mark and finishes at once.
+            if !running {
+                return None;
+            }
+            // What the builtins read from: the script's own stdin (a terminal,
+            // say, on which a builtin would wait forever) and the pipes between
+            // pipeline members, which a descendant of a killed member can keep
+            // open. Collected first, because what follows frees nodes.
+            let crate::shell::io::InKind::Fd(stdin) = &interp.root_io.stdin;
+            let mut inputs: Vec<Rc<IOReader>> = vec![Rc::clone(stdin)];
+            for node in &interp.nodes {
+                let Node::Cmd(cmd) = node else {
+                    continue;
+                };
+                cmd.kill_subprocess(signal);
+                if let Some(stdin) = cmd.builtin_stdin()
+                    && !inputs.iter().any(|r| Rc::ptr_eq(r, stdin))
+                {
+                    inputs.push(Rc::clone(stdin));
+                }
+            }
+            Some(inputs)
+        });
+        let Some(inputs) = inputs else {
+            return;
+        };
+        // From here on the script can run to its end at any step (`finish`
+        // settles the promise and drops the nodes), so every node is looked at
+        // afresh.
+        let mut next = 0;
+        while self.this_value.get().is_strong() {
+            let waiting = self.with_mut(|interp| {
+                (next..interp.nodes.len()).find(|&i| {
+                    matches!(&interp.nodes[i], Node::Cmd(cmd) if cmd.waits_for_pipes_after_exit())
+                })
+            });
+            let Some(i) = waiting else {
+                break;
+            };
+            next = i + 1;
+            ShellSubprocess::close_pipes_after_kill(self, NodeId(i as u32));
+        }
+        // To a builtin, its input ends here.
+        for input in inputs {
+            input.end_for_readers(self).run(self);
+        }
+    }
+
+    /// `ShellInterpreter.prototype.kill(signal?)`.
+    pub(crate) fn kill_from_js(
+        &self,
+        cx: &mut JsScope<'_>,
+        signal: JsLocal<'_>,
+    ) -> crate::jsc::JsResult<()> {
+        let signal = signal.to_js();
+        let signal = if signal.is_undefined_or_null() {
+            self.default_kill_signal
+        } else {
+            kill_signal_from_js(signal, cx.global())?
+        };
+        self.kill(signal);
+        Ok(())
+    }
+
     /// Node `id` threw and holds nothing in flight: kill the subprocesses and wind the tree down.
     /// The first failure fills `rejection`, which the trampoline passes to `reject` once it holds no node.
     pub(crate) fn fail(&self, id: NodeId, rejection: &mut Option<Rejection>) -> Yield {
@@ -1209,7 +1321,7 @@ impl ShellInterpreter {
             if interp.failed() {
                 for node in &interp.nodes {
                     if let Node::Cmd(cmd) = node {
-                        cmd.kill_subprocess();
+                        cmd.kill_subprocess(bun_sys::SignalCode::SIGKILL);
                     }
                 }
             }
@@ -1283,6 +1395,12 @@ impl ShellInterpreter {
 
         // `finish` drops all nodes, so only one root `Script` may run.
         if self.started.replace(true) {
+            return Ok(());
+        }
+        // `kill()` came first: nothing runs, and `finish` reports the signal.
+        if self.with_mut(|interp| interp.killed_by.is_some()) {
+            self.this_value.with_mut(|r| r.upgrade(global_this));
+            self.finish(0).run(self);
             return Ok(());
         }
         if let Err(e) = self.setup_io_before_run() {
@@ -1451,6 +1569,21 @@ pub(crate) fn throw_shell_err(
             e.throw_js(global.expect("JS event loop requires a JSGlobalObject"))
         }
     }
+}
+
+/// The signal argument of `.kill()` / `.killSignal()`: a name or a number, as
+/// for `Subprocess.kill()`, except that 0 (which only probes) is refused.
+pub(crate) fn kill_signal_from_js(
+    value: crate::jsc::JSValue,
+    global: &crate::jsc::JSGlobalObject,
+) -> crate::jsc::JsResult<bun_sys::SignalCode> {
+    let signal = bun_sys_jsc::signal_code_jsc::from_js(value, global)?;
+    if signal.0 == 0 {
+        return Err(global.throw_invalid_arguments(format_args!(
+            "Invalid signal: must be a signal name or a number from 1 to 31"
+        )));
+    }
+    Ok(signal)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -2101,6 +2234,8 @@ pub(crate) fn create_shell_interpreter<'a>(
     }
 
     let (shargs, quiet, cwd, export_env) = parsed_shell_script.take();
+    let kill_signal = parsed_shell_script.kill_signal.get();
+    let killed_by = parsed_shell_script.killed_by.get();
 
     let cwd_slice = cwd.as_ref().map(|c| c.to_utf8());
 
@@ -2124,6 +2259,8 @@ pub(crate) fn create_shell_interpreter<'a>(
     };
 
     interpreter.quiet = quiet;
+    interpreter.default_kill_signal = kill_signal;
+    interpreter.with_mut(|interp| interp.killed_by = killed_by);
     interpreter.global_this = Some(global.into());
     interpreter.estimated_size_for_gc = interpreter.memory_cost();
 

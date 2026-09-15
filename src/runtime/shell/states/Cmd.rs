@@ -6,11 +6,12 @@
 use crate::node::fs::{note_shell_redirect, open_embedded_shell_operand, refuse_shell_redirect};
 use crate::shell::ExitCode;
 use crate::shell::ast::{self, IoKind};
-use crate::shell::builtin::{Builtin, Kind as BuiltinKind};
+use crate::shell::builtin::{Builtin, BuiltinInput, Kind as BuiltinKind};
 use crate::shell::interpreter::{
     EnvId, Interpreter, Node, NodeId, OwnedFd, ShellInterpreter, StateKind, log,
 };
 use crate::shell::io::{IO, OutKind as IoOutKind};
+use crate::shell::io_reader::IOReader;
 use crate::shell::states::assigns::{AssignCtx, Assigns};
 use crate::shell::states::base::Base;
 use crate::shell::states::expansion::Expansion;
@@ -19,6 +20,7 @@ use crate::shell::util::{OutKind, Stdio};
 use crate::shell::yield_::Yield;
 use bun_core::strings::trim_suffix;
 use bun_ptr::AliasableBox;
+use std::rc::Rc;
 
 pub(crate) struct Cmd<'a> {
     pub(crate) base: Base,
@@ -65,7 +67,7 @@ pub(crate) struct SubprocExec {
 
 impl Drop for SubprocExec {
     fn drop(&mut self) {
-        self.child.kill();
+        self.child.kill(bun_sys::SignalCode::SIGKILL);
         self.child.unref();
         // Only the VM-shutdown path has stdio in flight.
         self.child.deinit_in_flight_io();
@@ -157,13 +159,13 @@ impl<'a> Cmd<'a> {
                 this,
                 <&'static str>::from(&interp.as_cmd(this).state)
             );
-            if interp.failed()
+            if interp.stopping()
                 && !matches!(
                     interp.as_cmd(this).state,
                     CmdState::WaitingWriteErr | CmdState::Done
                 )
             {
-                // The script failed: expand nothing more and do not spawn.
+                // The script failed or was killed: expand nothing more and do not spawn.
                 let me = interp.as_cmd_mut(this);
                 me.exit_code = Some(1);
                 me.state = CmdState::Done;
@@ -719,10 +721,34 @@ impl<'a> Cmd<'a> {
         self.exec = Exec::None;
     }
 
-    /// The script failed: stop the subprocess. Its exit finishes the Cmd through `on_exit`.
-    pub(crate) fn kill_subprocess(&self) {
+    /// The script failed or was killed: signal the subprocess. Its exit finishes the Cmd through `on_exit`.
+    pub(crate) fn kill_subprocess(&self, signal: bun_sys::SignalCode) {
         if let Exec::Subproc(sub) = &self.exec {
-            sub.child.kill();
+            sub.child.kill(signal);
+        }
+    }
+
+    /// The script was killed after this Cmd's process had exited, while the Cmd
+    /// still waits for its stdout or stderr: see
+    /// [`ShellSubprocess::close_pipes_after_kill`]. A process that exits after
+    /// the kill gets there from `on_process_exit`.
+    pub(crate) fn waits_for_pipes_after_exit(&self) -> bool {
+        match &self.exec {
+            Exec::Subproc(sub) => {
+                self.exit_code.is_some() && !self.has_finished() && sub.child.has_exited()
+            }
+            _ => false,
+        }
+    }
+
+    /// The `IOReader` a running builtin has for its stdin, if it is one.
+    pub(crate) fn builtin_stdin(&self) -> Option<&Rc<IOReader>> {
+        match &self.exec {
+            Exec::Builtin(builtin) => match &builtin.stdin {
+                BuiltinInput::Fd(reader) => Some(reader),
+                _ => None,
+            },
+            _ => None,
         }
     }
 

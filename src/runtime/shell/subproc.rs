@@ -118,7 +118,18 @@ impl CmdHandle {
         };
 
         let Some(code) = exit_code else { return };
-        self.resume(|interp| Cmd::on_exit(interp, self.id, code.into(), interrupted));
+        // SAFETY: the interpreter owns the subprocess.
+        let interp = unsafe { self.interp.get() };
+        let mut close_pipes = false;
+        // May free the subprocess, unless the Cmd still waits for its pipes.
+        interp.resume(|interp| {
+            let next = Cmd::on_exit(interp, self.id, code.into(), interrupted);
+            close_pipes = interp.killed_by.is_some() && !interp.as_cmd(self.id).has_finished();
+            next
+        });
+        if close_pipes {
+            ShellSubprocess::close_pipes_after_kill(interp, self.id);
+        }
     }
 }
 
@@ -145,7 +156,7 @@ jsc::impl_abort_handle_owner!(ShellSubprocess, abort_handle, |this, cause| {
         jsc::AbortCause::ContextStopped(jsc::StopReason::VmTeardown)
     ) {
         // SAFETY: trait contract — `this` is live.
-        unsafe { (*this).kill() };
+        unsafe { (*this).kill(bun_sys::SignalCode::SIGKILL) };
     }
 });
 
@@ -207,9 +218,13 @@ impl ShellSubprocess {
         [self.stdout.clone(), self.stderr.clone()]
     }
 
-    pub(crate) fn kill(&self) {
+    pub(crate) fn has_exited(&self) -> bool {
+        self.process.has_exited()
+    }
+
+    pub(crate) fn kill(&self, signal: bun_sys::SignalCode) {
         if !self.process.has_exited() {
-            let _ = self.process.kill(bun_core::SignalCode::SIGKILL as u8);
+            let _ = self.process.kill(signal.0);
         }
     }
 
@@ -237,6 +252,25 @@ impl ShellSubprocess {
         });
         if let Some(exit) = exit {
             exit.dispatch(&rusage);
+        }
+    }
+
+    /// The script was killed and the process is gone, but a descendant that the
+    /// signal did not reach can still hold the write end of its stdout or
+    /// stderr. Take what is in the pipes now and stop waiting for the rest, like
+    /// `Subprocess` after a timeout. Closing the last reader finishes the Cmd,
+    /// which frees the subprocess.
+    pub(crate) fn close_pipes_after_kill(interp: &ShellInterpreter, cmd: NodeId) {
+        // Cloned up front: the subprocess may be gone once the first reader is closed.
+        let pipes = interp.with_mut(|interp| Cmd::subprocess(interp, cmd).clone_readers());
+        // `pipe` keeps the reader alive across the callbacks both calls can dispatch.
+        for pipe in pipes.into_iter().flatten() {
+            if pipe.state.get() == PipeReaderState::Pending {
+                pipe.read(interp, None);
+            }
+            if pipe.state.get() == PipeReaderState::Pending {
+                pipe.on_read_result(interp, pipe.reader.close());
+            }
         }
     }
 

@@ -3243,6 +3243,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionInherits, (JSGlobalObject*, CallFrame* callFr
         return JSValue::encode(jsBoolean(value.inherits<JSTransformStream>()));
     case JSClassID::ArrayBuffer:
         return JSValue::encode(jsBoolean(value.inherits<JSArrayBuffer>()));
+    case JSClassID::AbortSignal:
+        return JSValue::encode(jsBoolean(value.inherits<Bun::Bindgen::Generated::JSAbortSignal>()));
     }
     RELEASE_ASSERT_NOT_REACHED();
 }

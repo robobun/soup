@@ -32,10 +32,20 @@ pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yiel
 }
 
 pub(crate) fn write(interp: &mut Interpreter, cmd: NodeId) -> Yield {
+    if interp.stopping() {
+        return stop(interp, cmd);
+    }
     match Builtin::sink_and_state(interp, cmd, IoKind::Stdout) {
         (Sink::Fd(fd), State::Yes(chunk)) => fd.enqueue(chunk),
         _ => Yield::suspended(),
     }
+}
+
+/// The script failed or was killed: `yes` has no end of its own. Between two
+/// chunks nothing of it is in flight.
+fn stop(interp: &mut Interpreter, cmd: NodeId) -> Yield {
+    let exit_code = interp.killed_exit_code().unwrap_or(1);
+    Builtin::done(interp, cmd, exit_code)
 }
 
 /// `yes` to memory, where no write completes later.
@@ -51,6 +61,9 @@ impl YesTask {
     /// Writes four chunks, then yields to the event loop.
     fn write(self: Box<Self>, interp: &mut Interpreter) -> Yield {
         let cmd = self.cmd;
+        if interp.stopping() {
+            return stop(interp, cmd);
+        }
         for _ in 0..4 {
             if let (Sink::Memory(memory), _) = Builtin::sink_and_state(interp, cmd, IoKind::Stdout)
                 && let Err(e) = memory.write(&self.chunk)
