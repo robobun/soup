@@ -7,4 +7,5 @@ export default [
   "WritableStream",
   "TransformStream",
   "ArrayBuffer",
+  "AbortSignal",
 ];
