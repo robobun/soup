@@ -18,7 +18,7 @@ use crate::npm::ManifestFormat;
 use crate::patch_install::Callback as PatchTaskCallback;
 use crate::retry_timer;
 use crate::tarball_stream::TarballStream;
-use bun_install::{DependencyID, ExtractTarball, NetworkTask, Repository};
+use bun_install::{DependencyID, ExtractTarball, NetworkTask, Repository, RepositoryExt as _};
 // Import the *module* under the `Task` name so `Task::Id` resolves as a path.
 use super::{
     FailureCause, ManifestFailure, PackageInstaller, PackageManager, ProgressStrings, RemoteTurn,
@@ -1071,15 +1071,41 @@ pub(crate) fn run_tasks(
                             manager.lockfile.unbind_refreshing(id);
                         }
                     }
-                    add_error_or_warning(
-                        manager.log,
-                        requirement,
-                        format_args!(
-                            "no commit matching \"{}\" found for \"{}\" (but repository exists)",
-                            bun_core::fmt::escape_control_chars(commit.committish.slice()),
-                            bun_core::fmt::for_terminal(bstr::BStr::new(name)),
-                        ),
-                    );
+                    if let Some(range) = crate::repository::semver_range(commit.committish.slice())
+                    {
+                        // Like a tarball that fails to download, this only fails the install
+                        // when a required dependency waits for it.
+                        if matches!(task.err, Some(crate::Error::NoMatchingVersion)) {
+                            add_error_or_warning(
+                                manager.log,
+                                requirement,
+                                format_args!(
+                                    "no version tag satisfying \"{}\" found for \"{}\" (but repository exists)",
+                                    bun_core::fmt::escape_control_chars(&range),
+                                    bun_core::fmt::for_terminal(bstr::BStr::new(name)),
+                                ),
+                            );
+                        } else {
+                            add_error_or_warning(
+                                manager.log,
+                                requirement,
+                                format_args!(
+                                    "failed to list the version tags of \"{}\"",
+                                    bun_core::fmt::for_terminal(bstr::BStr::new(name)),
+                                ),
+                            );
+                        }
+                    } else {
+                        add_error_or_warning(
+                            manager.log,
+                            requirement,
+                            format_args!(
+                                "no commit matching \"{}\" found for \"{}\" (but repository exists)",
+                                bun_core::fmt::escape_control_chars(commit.committish.slice()),
+                                bun_core::fmt::for_terminal(bstr::BStr::new(name)),
+                            ),
+                        );
+                    }
                     continue;
                 }
 
@@ -1291,6 +1317,25 @@ pub(crate) fn alloc_github_url_for_ref(
         // repo might be empty if dep is https://github.com/... style
         if !repo.is_empty() { "/" } else { "" },
         bstr::BStr::new(committish),
+    )
+    .into_bytes()
+}
+
+/// `repository` as a git remote, for the `git ls-remote` that lists its tags.
+/// `GITHUB_SERVER_URL` names the host, as on an Actions runner of GitHub Enterprise Server.
+pub(crate) fn alloc_github_remote_url(this: &PackageManager, repository: &Repository) -> Vec<u8> {
+    let mut github_server_url: &[u8] = b"https://github.com";
+    if let Some(url) = this.env().get(b"GITHUB_SERVER_URL") {
+        if !url.is_empty() {
+            github_server_url = url;
+        }
+    }
+
+    format!(
+        "{}/{}/{}.git",
+        bstr::BStr::new(strings::without_trailing_slash(github_server_url)),
+        bstr::BStr::new(this.lockfile.str(&repository.owner)),
+        bstr::BStr::new(this.lockfile.str(&repository.repo)),
     )
     .into_bytes()
 }
@@ -1677,8 +1722,17 @@ impl PackageManager {
     }
 
     pub(crate) fn alloc_github_url(&self, repository: &Repository) -> Vec<u8> {
-        let committish = self.lockfile.str(&repository.committish);
+        let mut committish = self.lockfile.str(&repository.committish);
+        // A `semver:` range is not a ref the API knows. Once the dependency is resolved,
+        // `resolved` has the commit.
+        if crate::repository::is_semver_committish(committish) && !repository.resolved.is_empty() {
+            committish = repository.resolved_commit(self.lockfile.buffers.string_bytes.as_slice());
+        }
         alloc_github_url_for_ref(self, repository, committish)
+    }
+    #[inline]
+    pub(crate) fn alloc_github_remote_url(&self, repository: &Repository) -> Vec<u8> {
+        alloc_github_remote_url(self, repository)
     }
 }
 
