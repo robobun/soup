@@ -24,7 +24,10 @@ use crate::install::{ExtractData, ExtractDataJson};
 use crate::package_manager::directories::{CacheDirectory, cache_directory_if_open};
 use crate::package_manager::{INBOX, THREAD_POOL};
 use crate::package_manager_task::{self as Task, Job};
-use crate::repository::{GitEnv, Repository, RepositoryExt as _, is_safe_resolved_tag};
+use crate::repository::{
+    GitEnv, Repository, RepositoryExt as _, is_safe_resolved_tag, is_semver_committish,
+    max_satisfying_tag, semver_range,
+};
 use crate::{Error, PackageManager};
 
 impl PackageManager {
@@ -70,6 +73,8 @@ enum Step {
     Clone { url: Vec<u8>, replaces: bool },
     /// `git log -1 <committish>` (commit task).
     Log,
+    /// `git ls-remote --tags <repository>` (commit task of a `semver:` committish).
+    Tags,
     /// `git ls-tree -r -z <resolved>` in the bare repository (checkout task). Holds the
     /// `--git-dir=<path>` argument that names that repository.
     ListTree(Vec<u8>),
@@ -805,7 +810,7 @@ impl GitSubprocess {
         }
     }
 
-    fn advance(self: &RefPtr<Self>, task: Unique<Task::Task>, next: Result<Next, Error>) {
+    fn advance(self: &RefPtr<Self>, mut task: Unique<Task::Task>, next: Result<Next, Error>) {
         match next {
             Ok(Next::Watch(process, step)) => {
                 self.running.set(Some((task, step)));
@@ -818,7 +823,10 @@ impl GitSubprocess {
             }
             Ok(Next::FinishOnPool(finalize)) => self.finish_on_pool(task, finalize),
             Ok(Next::FinishCommit(found)) => self.finish_commit(task, found),
-            Err(_) if matches!(task.job, Job::GitCommit { .. }) => self.finish_commit(task, None),
+            Err(err) if matches!(task.job, Job::GitCommit { .. }) => {
+                task.err = Some(err);
+                self.finish_commit(task, None)
+            }
             Err(err) => {
                 let staging = self.staging.take();
                 self.finish_on_pool(task, Finalize::Failed { staging, err });
@@ -996,7 +1004,24 @@ impl GitSubprocess {
 
     fn begin_commit(&self, task: &Task::Task, req: &Task::GitCommitRequest) -> Result<Next, Error> {
         let committish = req.committish.slice();
-        let git_dir = self.git_dir_arg(req.clone_id);
+        if is_semver_committish(committish) {
+            // The tags of the bare clone, or of the remote when there is no clone.
+            let repository = match &req.source {
+                Task::GitCommitSource::Clone(clone_id) => {
+                    let folder_name = bare_repo_folder_name(*clone_id);
+                    bun_paths::Path::resolve(&[&self.cache_dir.path, &folder_name])
+                        .as_bytes()
+                        .to_vec()
+                }
+                Task::GitCommitSource::Remote(url) => url.slice().to_vec(),
+            };
+            let process = self.spawn(task, &[b"ls-remote", b"--tags", b"--", &repository])?;
+            return Ok(Next::Watch(process, Step::Tags));
+        }
+        let Task::GitCommitSource::Clone(clone_id) = req.source else {
+            unreachable!("only a `semver:` committish is looked up without a clone");
+        };
+        let git_dir = self.git_dir_arg(clone_id);
         let args: &[&[u8]] = if committish.is_empty() || committish == b"HEAD" {
             // Prints the first of the two refs that resolves. The fetched `origin/HEAD` comes first
             // because a fetch never updates the clone's own `HEAD`.
@@ -1284,7 +1309,12 @@ impl GitSubprocess {
         ) && matches!(status, Status::Exited(exit) if exit.code == 1);
         // `Fetch` and `Clone` report later, because they hold on to git's output until the last URL
         // has failed.
-        if !ok && matches!(step, Step::Log | Step::ListTree(_) | Step::Checkout(_)) {
+        if !ok
+            && matches!(
+                step,
+                Step::Log | Step::Tags | Step::ListTree(_) | Step::Checkout(_)
+            )
+        {
             self.report_failure(task, status, stderr);
         }
         let name = for_terminal(BStr::new(Self::name(task)));
@@ -1352,6 +1382,20 @@ impl GitSubprocess {
                 Ok(Next::FinishCommit(
                     (ok && !commit.is_empty()).then(|| commit.to_vec()),
                 ))
+            }
+            Step::Tags => {
+                if !ok {
+                    return Ok(Next::FinishCommit(None));
+                }
+                let Job::GitCommit { request, .. } = &task.job else {
+                    unreachable!("not a commit task");
+                };
+                let range = semver_range(request.committish.slice()).unwrap_or_default();
+                match max_satisfying_tag(stdout, &range) {
+                    Some(tag) => Ok(Next::FinishCommit(Some(tag.to_vec()))),
+                    // `run_tasks` tells this from tags that could not be listed.
+                    None => Err(Error::NoMatchingVersion),
+                }
             }
             Step::ListTree(git_dir) => {
                 if ok {
