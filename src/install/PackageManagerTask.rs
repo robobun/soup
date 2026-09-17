@@ -418,8 +418,7 @@ pub(crate) struct GitCloneRequest {
 }
 
 pub(crate) struct GitCommitRequest {
-    /// The clone task whose bare repository is searched.
-    pub(crate) clone_id: Id,
+    pub(crate) source: GitCommitSource,
     pub(crate) name: StringOrTinyString,
     pub(crate) committish: StringOrTinyString,
 }
@@ -453,6 +452,15 @@ impl Subject {
     pub(crate) fn stays_unpinned(self, manager: &PackageManager) -> bool {
         matches!(self, Subject::Package { .. }) && !manager.pins_tarballs()
     }
+}
+
+/// Where a commit task looks its committish up.
+pub(crate) enum GitCommitSource {
+    /// The bare repository of this clone task.
+    Clone(Id),
+    /// The remote at this URL: a `github:` dependency is downloaded as a tarball and never
+    /// cloned. Only the tags for a `semver:` committish are read from it.
+    Remote(StringOrTinyString),
 }
 
 pub(crate) struct GitCheckoutRequest {
