@@ -402,6 +402,10 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
     this_transpiler.options.footer =
         std::borrow::Cow::Owned(ctx.bundler_options.footer.clone().into_vec());
     this_transpiler.options.output = ctx.bundler_options.output;
+    this_transpiler
+        .options
+        .global_name
+        .clone_from(&ctx.bundler_options.global_name);
     this_transpiler.options.drop = ctx.args.drop.clone().into();
     this_transpiler
         .options

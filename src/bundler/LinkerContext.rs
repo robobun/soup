@@ -433,9 +433,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
 
                 // Entry points with ES6 exports must generate an exports object when
-                // targeting CommonJS. Only its own `module.exports` observes those of an IIFE.
+                // targeting CommonJS. The exports of an IIFE are observed through its global
+                // name, or by its own `module.exports`.
                 if ast_flags.contains(AstFlags::USES_EXPORT_KEYWORD)
                     && (this.options.output_format == Format::Cjs
+                        || !this.options.global_name.is_empty()
                         || ast_flags.contains(AstFlags::USES_MODULE_REF))
                 {
                     ast_flags_list[entry_point.get() as usize].insert(AstFlags::USES_EXPORTS_REF);
@@ -1039,6 +1041,9 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) bytecode_depth: u32,
     pub(crate) optimize_bytecode: bool,
     pub(crate) output_format: Format,
+    /// `globalName`, parsed (`options::parse_global_name`): what an entry point's IIFE is
+    /// assigned to. Empty when unset.
+    pub(crate) global_name: Vec<Box<[u8]>>,
     pub(crate) ignore_dce_annotations: bool,
     pub(crate) emit_dce_annotations: bool,
     pub(crate) jsx_preserve: bool,
@@ -1092,6 +1097,13 @@ impl<'l> LinkerOptions<'l> {
             bytecode_depth: options.bytecode_depth,
             optimize_bytecode: options.optimize_bytecode,
             output_format: options.output_format,
+            // `BundleV2::init` reports a name that does not parse, and one without the iife format.
+            global_name: match crate::options::parse_global_name(&options.global_name) {
+                Some(names) if options.output_format == Format::Iife => {
+                    names.into_iter().map(Box::<[u8]>::from).collect()
+                }
+                _ => Vec::new(),
+            },
             ignore_dce_annotations: options.ignore_dce_annotations,
             emit_dce_annotations: options.emit_dce_annotations,
             jsx_preserve: options.jsx_preserve,
