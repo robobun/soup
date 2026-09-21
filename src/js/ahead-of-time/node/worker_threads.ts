@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6d899583d6b2a78b67a16e9e437f8b5350b8c67995c8f19210f59a57eedf5e41.
+// Written against that file with the SHA-256 0cf14ebc12f3818c1a7ddc6f1efabc75f6f0604123350ebf533f4adb757033a9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -1354,4 +1354,8 @@ export default {
   SHARE_ENV,
   threadId,
   threadName,
+  // The LockManager that is also navigator.locks.
+  get locks() {
+    return require("internal/web_locks").locks;
+  },
 };
