@@ -288,6 +288,7 @@ const nativeFiles = [
   "TestEnvironment.cpp",
   "Undici.cpp",
   "UtilInspect.cpp",
+  "WebLocks.cpp",
   "WebSocket.bind.ts",
   "ZigSourceProvider.cpp",
   "bindgen_test.bind.ts",
