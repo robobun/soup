@@ -3,6 +3,7 @@ use std::rc::{Rc, Weak};
 
 use super::ordered::Ordered;
 use crate::WeakDomContext;
+use crate::generated_bindgen::dom_context::cpp_DomContext as cpp;
 
 /// What goes on by itself until the context that it was made in says otherwise.
 pub trait ActiveObject {
@@ -40,6 +41,7 @@ impl ActiveObjects {
 impl Drop for ActiveObjects {
     fn drop(&mut self) {
         self.for_each(|it| it.context_destroyed());
+        cpp::stop_web_locks();
     }
 }
 
