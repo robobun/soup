@@ -8,8 +8,64 @@
 //! module; the rest carry the body inline (mostly `run_from_main_thread()` →
 //! resume the parent state via NodeId).
 
-use crate::shell::interpreter::{Interpreter, NodeId, PoolTask, ShellTask, ShellWork};
+use crate::shell::interpreter::{
+    EventLoopHandle, Interpreter, NodeId, PoolTask, ShellInterpreterPtr, ShellTask, ShellWork,
+};
 use crate::shell::yield_::Yield;
+use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
+
+/// A loop puts itself back on the event loop every so often (`LoopRounds::should_yield`).
+/// A body of builtins never waits for anything, so without this a long loop would run to its end
+/// before a timer, another promise or anything that wants to stop the script
+/// got a turn (`yes` does the same, see `YesTask`). Boxed per hop: whoever runs
+/// or releases the task frees it. The loop is suspended while one is queued, so
+/// its node is still there when the task runs.
+pub(crate) struct ShellLoopYieldTask {
+    /// Live when the task runs: the interpreter outlives its script, which cannot end while
+    /// the loop at `node` is waiting for this task.
+    interp: ShellInterpreterPtr,
+    node: NodeId,
+    mini_task: AnyTaskWithExtraContext,
+}
+
+impl ShellLoopYieldTask {
+    /// The caller returns `Yield::suspended()`; `next` of `node` continues it.
+    pub(crate) fn enqueue(interp: &Interpreter, node: NodeId) {
+        let task = Box::new(Self {
+            interp: interp.owner(),
+            node,
+            mini_task: AnyTaskWithExtraContext::default(),
+        });
+        interp.enqueue_task_after_yield(task, |this| &mut this.mini_task);
+    }
+}
+
+impl bun_event_loop::BoxedTask for ShellLoopYieldTask {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellLoopYield;
+    fn release_unrun(self: Box<Self>) {}
+    /// See [`ShellTask`]: a step of a shell script always runs.
+    fn context(&self) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
+impl MiniTask for ShellLoopYieldTask {
+    fn run_from_main_thread(self: Box<Self>) {
+        // SAFETY: the interpreter is live (see `ShellLoopYieldTask::interp`), and this runs on its thread.
+        let (interp, node) = (unsafe { self.interp.get() }, self.node);
+        drop(self);
+        // The mini loop only polls when no task is queued, and a loop always has this one
+        // queued. So the poll is here, at the top of a task: inside `enqueue` it would run the
+        // I/O callbacks, and the loops that they resume, in the middle of the loop that yields.
+        if let EventLoopHandle::Mini(mini) = interp.event_loop {
+            mini.loop_.tick_without_idle();
+        }
+        interp.resume(|interp| {
+            interp.loop_rounds.resumed();
+            interp.next_node(node)
+        });
+    }
+}
 
 /// Stat task backing shell conditional expressions (`[ -f x ]` etc.).
 pub(crate) struct ShellCondExprStatTask {
