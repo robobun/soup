@@ -11,8 +11,8 @@ use crate::shell::ExitCode;
 use crate::shell::ast;
 use crate::shell::builtins::batch::Batch;
 use crate::shell::builtins::{
-    basename, cat, cd, cp, dirname, echo, exit, export, head_tail, ls, mkdir, mv, pwd, rm, seq,
-    sort_uniq, touch, wc, which, yes,
+    basename, break_continue, cat, cd, cp, dirname, echo, exit, export, head_tail, ls, mkdir, mv,
+    pwd, rm, seq, sort_uniq, touch, wc, which, yes,
 };
 use crate::shell::interpreter::{
     EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode, shell_openat,
@@ -99,6 +99,8 @@ shell_builtins! {
     Dirname  "dirname"  dirname::start,
     Cd       "cd"       cd::start,
     Echo     "echo"     echo::start,
+    Break    "break"    |interp, cmd, args| break_continue::start(interp, cmd, args, Kind::Break),
+    Continue "continue" |interp, cmd, args| break_continue::start(interp, cmd, args, Kind::Continue),
     Export   "export"   export::start,
     Cat      "cat"      cat::start,
     Mv       "mv"       mv::start,

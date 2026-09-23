@@ -8,6 +8,7 @@ use crate::shell::io_writer;
 use crate::shell::states::base::Base;
 use crate::shell::states::cmd::Cmd;
 use crate::shell::states::cond_expr::CondExpr;
+use crate::shell::states::r#for::For;
 use crate::shell::states::r#if::If;
 use crate::shell::states::subshell::Subshell;
 use crate::shell::yield_::Yield;
@@ -214,7 +215,7 @@ impl<'a> Pipeline<'a> {
 
             // Each pipeline child gets its own duped env (var assignments
             // inside a pipeline must not leak to siblings or the parent).
-            let env = match interp.envs[shell].dupe_for_subshell() {
+            let mut env = match interp.envs[shell].dupe_for_subshell() {
                 Ok(d) => d,
                 Err(e) => {
                     drop((child_io, read_end, pipes));
@@ -228,6 +229,12 @@ impl<'a> Pipeline<'a> {
                 }
             };
 
+            // As in bash, only a simple command stays in the loops around the pipeline
+            // (`break | cat` says nothing). A compound member starts outside of them.
+            if !matches!(item, ast::PipelineItem::Cmd(_)) {
+                env.loop_depth = 0;
+            }
+
             let id = match *item {
                 ast::PipelineItem::Cmd(c) => Cmd::init(interp, shell, c, this, child_io),
                 ast::PipelineItem::Subshell(s) => {
@@ -236,6 +243,7 @@ impl<'a> Pipeline<'a> {
                     continue;
                 }
                 ast::PipelineItem::If(f) => If::init(interp, shell, f, this, child_io),
+                ast::PipelineItem::For(f) => For::init(interp, shell, f, this, child_io),
                 ast::PipelineItem::CondExpr(c) => CondExpr::init(interp, shell, c, this, child_io),
                 ast::PipelineItem::Assigns(_) => unreachable!("skipped above"),
             };

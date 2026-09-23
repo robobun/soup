@@ -52,7 +52,9 @@ impl<'a> Subshell<'a> {
         parent: NodeId,
         io: IO,
     ) -> bun_sys::Result<NodeId> {
-        let env = interp.envs[parent_shell].dupe_for_subshell()?;
+        let mut env = interp.envs[parent_shell].dupe_for_subshell()?;
+        // As in bash, `( )` starts out of any loop, so `break` there only warns.
+        env.loop_depth = 0;
         Ok(Self::init(interp, env, node, parent, io))
     }
 

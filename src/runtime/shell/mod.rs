@@ -58,6 +58,8 @@ pub(crate) mod states {
     pub(crate) mod cond_expr;
     #[path = "Expansion.rs"]
     pub(crate) mod expansion;
+    #[path = "For.rs"]
+    pub(crate) mod r#for;
     #[path = "If.rs"]
     pub(crate) mod r#if;
     #[path = "Pipeline.rs"]
@@ -78,6 +80,8 @@ pub(crate) mod builtins {
     pub(crate) mod basename;
     #[path = "batch.rs"]
     pub(crate) mod batch;
+    #[path = "break_continue.rs"]
+    pub(crate) mod break_continue;
     #[path = "cat.rs"]
     pub(crate) mod cat;
     #[path = "cd.rs"]
