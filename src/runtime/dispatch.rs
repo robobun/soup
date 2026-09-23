@@ -417,6 +417,7 @@ pub(crate) fn run_task(
         | task_tag::ShellTouchTask
         | task_tag::ShellMkdirTask
         | task_tag::ShellLsTask
+        | task_tag::ShellLoopYield
         | task_tag::ShellMvBatchedTask
         | task_tag::ShellMvCheckTargetTask
         | task_tag::ShellRmTask
@@ -662,6 +663,9 @@ fn run_task_cold(task: Task) {
         task_tag::ShellTouchTask => shell_dispatch!(PoolTask<ShellTouchTask>),
         task_tag::ShellMkdirTask => shell_dispatch!(PoolTask<ShellMkdirTask>),
         task_tag::ShellLsTask => shell_dispatch!(PoolTask<ShellLsTask>),
+        task_tag::ShellLoopYield => {
+            shell_dispatch!(crate::shell::dispatch_tasks::ShellLoopYieldTask)
+        }
         task_tag::ShellMvBatchedTask => shell_dispatch!(PoolTask<ShellMvBatchedTask>),
         task_tag::ShellMvCheckTargetTask => shell_dispatch!(PoolTask<ShellMvCheckTargetTask>),
         task_tag::ShellRmTask => shell_dispatch!(ShellRmTask),
@@ -684,7 +688,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 79,
+    task_tag::COUNT == 80,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1494,6 +1498,9 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
             unreachable!("posix-only tag");
         }
         task_tag::ShellLsTask => release_in!([Shell], PoolTask<ShellLsTask>),
+        task_tag::ShellLoopYield => {
+            release_in!([Shell], crate::shell::dispatch_tasks::ShellLoopYieldTask)
+        }
         task_tag::ShellMkdirTask => release_in!([Shell], PoolTask<ShellMkdirTask>),
         task_tag::ShellMvBatchedTask => release_in!([Shell], PoolTask<ShellMvBatchedTask>),
         task_tag::ShellMvCheckTargetTask => release_in!([Shell], PoolTask<ShellMvCheckTargetTask>),

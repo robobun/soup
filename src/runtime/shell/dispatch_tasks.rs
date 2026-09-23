@@ -10,6 +10,63 @@
 
 use crate::shell::interpreter::{Interpreter, NodeId, PoolTask, ShellTask, ShellWork};
 use crate::shell::yield_::Yield;
+use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
+
+/// A loop puts itself back on the event loop every so often (`Interpreter::loop_round_should_yield`).
+/// A body of builtins never waits for anything, so without this a long loop would run to its end
+/// before a timer, another promise or anything that wants to stop the script
+/// got a turn (`yes` does the same, see `YesTask`). Boxed per hop: whoever runs
+/// or releases the task frees it. The loop is suspended while one is queued, so
+/// its node is still there when the task runs.
+pub(crate) struct ShellLoopYieldTask {
+    interp: *mut Interpreter,
+    node: NodeId,
+    mini_task: AnyTaskWithExtraContext,
+}
+
+impl ShellLoopYieldTask {
+    /// The caller returns `Yield::suspended()`; `next` of `node` continues it.
+    pub(crate) fn enqueue(interp: &Interpreter, node: NodeId) {
+        use crate::shell::interpreter::EventLoopHandle;
+        let task = Box::new(Self {
+            interp: interp.as_ctx_ptr(),
+            node,
+            mini_task: AnyTaskWithExtraContext::default(),
+        });
+        match interp.event_loop {
+            // Next loop iteration, after I/O and timers have had a turn.
+            EventLoopHandle::Js { owner } => {
+                owner.enqueue_task_after_yield(bun_jsc::Task::from_boxed(task));
+            }
+            EventLoopHandle::Mini(mini) => {
+                // The mini loop only polls when no task is queued, and this one always is.
+                mini.loop_.tick_without_idle();
+                mini.inbox.post_intrusive(task, |this| &mut this.mini_task);
+            }
+        }
+    }
+}
+
+impl bun_event_loop::BoxedTask for ShellLoopYieldTask {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellLoopYield;
+    fn release_unrun(self: Box<Self>) {}
+    /// See [`ShellTask`]: a step of a shell script always runs.
+    fn context(&self) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
+impl MiniTask for ShellLoopYieldTask {
+    fn run_from_main_thread(self: Box<Self>) {
+        // SAFETY: the interpreter outlives its script, which cannot end while
+        // the loop at `node` is waiting for this task.
+        let interp = unsafe { &*self.interp };
+        let node = self.node;
+        drop(self);
+        interp.loop_round_resumed();
+        interp.next_node(node).run(interp);
+    }
+}
 
 /// Stat task backing shell conditional expressions (`[ -f x ]` etc.).
 pub(crate) struct ShellCondExprStatTask {
