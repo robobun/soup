@@ -34,6 +34,9 @@ pub(crate) struct PathWatcher {
     owner: *mut c_void,
     target: Target,
     recursive: bool,
+    /// [`Arguments::every_event`](crate::node::node_fs_watcher::Arguments):
+    /// no event is a duplicate of the one before it.
+    every_event: bool,
     /// Owns the only directory handle, which blocks renaming its parents while it is open.
     pending_read: Cell<Option<Request>>,
     spare_buffer: Cell<Vec<u8>>,
@@ -163,7 +166,7 @@ impl PathWatcher {
                 continue;
             };
             let event = (event_type, name);
-            if last_event.as_ref() != Some(&event) {
+            if self.every_event || last_event.as_ref() != Some(&event) {
                 self.emit(&event.1, event_type);
                 last_event = Some(event);
             }
@@ -223,6 +226,7 @@ pub(crate) fn watch(
     vm: &jsc::VirtualMachineRef,
     path: &ZStr,
     recursive: bool,
+    every_event: bool,
     owner: *mut c_void,
 ) -> sys::Result<Handle> {
     let mut outbuf = bun_paths::path_buffer_pool::get();
@@ -248,6 +252,7 @@ pub(crate) fn watch(
     let this = Rc::new(PathWatcher {
         owner,
         recursive: recursive && matches!(target, Target::Directory(_)),
+        every_event,
         target,
         pending_read: Cell::new(None),
         spare_buffer: Cell::default(),

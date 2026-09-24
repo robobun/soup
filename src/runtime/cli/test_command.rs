@@ -3251,12 +3251,22 @@ impl TestCommand {
 
             match vm.hot_reload.get() {
                 jsc::virtual_machine::HotReload::Hot => {
-                    jsc::hot_reloader::enable_hot_module_reloading(vm, None, None);
+                    jsc::hot_reloader::enable_hot_module_reloading(
+                        vm,
+                        None,
+                        None,
+                        &ctx.debug.watch_excludes,
+                    );
                 }
                 jsc::virtual_machine::HotReload::Watch => {
                     let trigger_file = (ctx.test_options.changed.as_ref())
                         .and_then(|_| ChangedFilesFilter::init_watch_trigger());
-                    jsc::hot_reloader::enable_hot_module_reloading(vm, None, trigger_file);
+                    jsc::hot_reloader::enable_hot_module_reloading(
+                        vm,
+                        None,
+                        trigger_file,
+                        &ctx.debug.watch_excludes,
+                    );
                     run_compiled::watch_files_of_check(vm);
                 }
                 _ => {}
@@ -3301,6 +3311,8 @@ impl TestCommand {
 
         let mut coverage_options: CodeCoverageOptions = ctx.test_options.coverage.clone();
         let mut ran_parallel = false;
+
+        crate::cli::watch_path::start(vm, &ctx.debug.watch_paths);
 
         if !test_files.is_empty() {
             // Randomize the order of test files if --randomize flag is set
@@ -3843,6 +3855,7 @@ impl TestCommand {
                                 .reset_preload_for_test_isolation();
                             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
                             crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
+                            crate::cli::watch_path::restart(vm);
                         }
                     }
                 }
