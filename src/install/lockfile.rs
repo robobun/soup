@@ -60,6 +60,8 @@ pub mod bun_lockb;
 pub mod catalog_map;
 #[path = "lockfile/lockfile_json_stringify_for_debugging.rs"]
 pub mod lockfile_json_stringify_for_debugging;
+#[path = "lockfile/merge_conflict.rs"]
+pub mod merge_conflict;
 #[path = "lockfile/OverrideMap.rs"]
 pub mod override_map;
 #[path = "lockfile/override_selector.rs"]
@@ -457,6 +459,9 @@ pub struct LoadResultOk {
     pub(crate) migrated: Migrated,
     pub serializer_result: Serializer::SerializerLoadResult,
     pub(crate) format: LockfileFormat,
+    /// `bun.lock` held git conflict markers and what was loaded is the merge
+    /// of both sides, so the file on disk has to be written again.
+    pub merged_conflict: bool,
 }
 
 /// How a load went. On `Ok`, what was loaded is in the `Lockfile` that the load was called on.
@@ -577,7 +582,22 @@ impl Lockfile {
         options: Option<&PackageManagerOptions>,
         log: &bun_ast::Log,
     ) -> LoadResult {
-        let result = self.read_from_dir(dir, options, log);
+        self.load_from_dir_merging(dir, options, log, None)
+    }
+
+    /// `load_from_dir` that, with a `merge`, also loads a `bun.lock` with git conflict markers
+    /// as the merge of both sides. `Purpose::Install` is for `install_with_manager`, which
+    /// compares the lockfile with package.json and resolves: the merge then loads with the
+    /// packages that lost their path, and also when a dependency has a package on neither
+    /// side (`merge_conflict::open_edges_of` lists what to resolve).
+    pub(crate) fn load_from_dir_merging(
+        &mut self,
+        dir: Fd,
+        options: Option<&PackageManagerOptions>,
+        log: &bun_ast::Log,
+        merge: Option<merge_conflict::Purpose>,
+    ) -> LoadResult {
+        let result = self.read_from_dir(dir, options, log, merge);
         self.finish_load(dir, result)
     }
 
@@ -594,6 +614,7 @@ impl Lockfile {
         dir: Fd,
         options: Option<&PackageManagerOptions>,
         log: &bun_ast::Log,
+        merge: Option<merge_conflict::Purpose>,
     ) -> LoadResult {
         debug_assert!(Fs::INSTANCE_LOADED.load(core::sync::atomic::Ordering::Relaxed));
 
@@ -622,14 +643,37 @@ impl Lockfile {
         if lockfile_format == LockfileFormat::Text {
             let source = bun_ast::Source::init_path_string(b"bun.lock", buf.as_slice());
             initialize_store();
+            let log_mark = log.msgs.len();
             let parsed = match JSON::ParsedJson::parse_package_json(&source, log) {
                 Ok(j) => j,
-                Err(e) => return LoadResultErr::of(LoadStep::ParseFile, e.into(), lockfile_format),
+                Err(e) => {
+                    // A line of conflict markers never parses, so a lockfile
+                    // that parses pays nothing for the merge.
+                    if let Some(purpose) = merge
+                        && let Some(options) = options
+                        && merge_conflict::has_marker(&buf)
+                        && merge_conflict::load_conflicted(self, &buf, options, purpose)
+                    {
+                        merge_conflict::forget_parse_error(log, log_mark);
+                        return LoadResult::Ok(LoadResultOk {
+                            serializer_result: Serializer::SerializerLoadResult::default(),
+                            migrated: Migrated::None,
+                            format: lockfile_format,
+                            merged_conflict: true,
+                        });
+                    }
+                    return LoadResultErr::of(LoadStep::ParseFile, e.into(), lockfile_format);
+                }
             };
 
-            if let Err(e) =
-                TextLockfile::parse_into_binary_lockfile(self, parsed.root, &source, log, options)
-            {
+            if let Err(e) = TextLockfile::parse_into_binary_lockfile(
+                self,
+                parsed.root,
+                &source,
+                log,
+                options,
+                TextLockfile::LoadMode::Strict,
+            ) {
                 if matches!(e, TextLockfile::ParseError::OutOfMemory) {
                     bun_core::out_of_memory();
                 }
@@ -642,6 +686,7 @@ impl Lockfile {
                 serializer_result: Serializer::SerializerLoadResult::default(),
                 migrated: Migrated::None,
                 format: lockfile_format,
+                merged_conflict: false,
             });
         }
 
@@ -679,6 +724,7 @@ impl Lockfile {
             serializer_result: load_result,
             migrated: Migrated::None,
             format: LockfileFormat::Binary,
+            merged_conflict: false,
         })
     }
 

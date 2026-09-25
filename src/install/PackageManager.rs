@@ -1021,7 +1021,31 @@ impl PackageManager {
         log: &bun_ast::Log,
         migrate: Option<ManifestSource>,
     ) -> lockfile::LoadResult {
-        let result = self.lockfile.load_from_dir(dir, Some(&self.options), log);
+        let purpose = lockfile::merge_conflict::Purpose::Read;
+        self.load_lockfile_from_dir_for(dir, dir_path, log, migrate, purpose)
+    }
+
+    /// [`load_lockfile_from_cwd`](Self::load_lockfile_from_cwd) for `install_with_manager`:
+    /// see `Lockfile::load_from_dir_merging`.
+    pub fn load_lockfile_from_cwd_for_install(&mut self) -> lockfile::LoadResult {
+        self.clear_cached_items_depending_on_lockfile_buffer();
+        let cwd = FileSystem::get().top_level_dir();
+        let migrate = Some(ManifestSource::Registry);
+        let purpose = lockfile::merge_conflict::Purpose::Install;
+        self.load_lockfile_from_dir_for(bun_sys::Fd::cwd(), cwd, self.log, migrate, purpose)
+    }
+
+    /// A load that migrates also reads a `bun.lock` with git conflict markers, merged for `purpose`.
+    fn load_lockfile_from_dir_for(
+        &mut self,
+        dir: bun_sys::Fd,
+        dir_path: &[u8],
+        log: &bun_ast::Log,
+        migrate: Option<ManifestSource>,
+        purpose: lockfile::merge_conflict::Purpose,
+    ) -> lockfile::LoadResult {
+        let merge = migrate.is_some().then_some(purpose);
+        let result = (self.lockfile).load_from_dir_merging(dir, Some(&self.options), log, merge);
         if let (lockfile::LoadResult::NotFound, Some(manifest_source)) = (&result, migrate) {
             let result = detect_and_load_other_lockfile(self, dir, dir_path, log, manifest_source);
             return self.lockfile.finish_load(dir, result);
@@ -1030,10 +1054,11 @@ impl PackageManager {
     }
 
     /// `nothing` is the end of the error message for a missing lockfile, e.g. "nothing to update".
-    pub fn load_lockfile_from_cwd_or_exit(&mut self, nothing: &str) {
+    /// `true`: `bun.lock` held git conflict markers, and what is loaded is the merge of both sides.
+    pub fn load_lockfile_from_cwd_or_exit(&mut self, nothing: &str) -> bool {
         let silent = self.options.log_level == package_manager_options::LogLevel::Silent;
         match self.load_lockfile_from_cwd::<true>() {
-            lockfile::LoadResult::Ok(_) => return,
+            lockfile::LoadResult::Ok(loaded) => return loaded.merged_conflict,
             lockfile::LoadResult::NotFound if !silent => {
                 Output::err_generic("missing lockfile, {s}", (nothing,));
                 bun_core::note!("run 'bun install' first");
