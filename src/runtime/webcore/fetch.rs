@@ -1330,6 +1330,7 @@ fn fetch_impl(
                         None,
                         None,
                         false,
+                        None,
                         global_this,
                     )?;
                 }
@@ -1378,6 +1379,7 @@ fn fetch_impl(
                 headers.as_ref().and_then(|h| h.get_content_encoding()),
                 proxy_url,
                 credentials_with_options.request_payer,
+                credentials_with_options.metadata.take(),
                 Some(Box::new(move |result| {
                     let _ = s3_stream.resolve(result);
                 })),
@@ -1397,10 +1399,16 @@ fn fetch_impl(
         };
         method = sign_method.into();
 
+        // Only an upload has metadata to send.
+        let metadata = credentials_with_options
+            .metadata
+            .as_ref()
+            .filter(|_| sign_method == Method::PUT);
         let mut result = match credentials_with_options.credentials.sign_request::<false>(
             &SignOptions {
                 path: url.s3_path(),
                 method: sign_method,
+                metadata,
                 ..Default::default()
             },
             None,
