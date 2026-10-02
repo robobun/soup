@@ -151,6 +151,15 @@ pub(crate) fn append_to_file(path: &[u8], bytes: &[u8]) -> bool {
     }
 }
 
+/// `--localstorage-file=<path>` value; `Dead` when unset.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__Node__getLocalStorageFile() -> bun_core::String {
+    match crate::cli::Bun__Node__LocalStorageFile.get() {
+        Some(path) => bun_core::String::clone_utf8(path),
+        None => bun_core::String::DEAD,
+    }
+}
+
 // HOST_EXPORT(Bun__Node__getDisabledWarnings, c)
 pub(crate) fn disabled_warnings(global: &JSGlobalObject) -> JsResult<JSValue> {
     let Some(disabled) = crate::cli::Bun__Node__DisabledWarnings.get() else {
