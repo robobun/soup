@@ -16,7 +16,7 @@ use bun_core::MutableString;
 use bun_core::String as BunString;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, StringJsc as _};
+use bun_jsc::{self as jsc, JSArray, JSGlobalObject, JSValue, JsError, JsResult, StringJsc as _};
 use bun_options_types::aot_options::AotOptions;
 use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::schema::api; // bun.schema.api
@@ -1882,10 +1882,33 @@ pub(crate) mod js_bundler {
         pub(crate) keep_names: bool,
     }
 
+    bun_jsc::jsc_abi_extern! {
+        /// `BundlerWatch.cpp`: the `BuildWatcher` that `internal/build_watcher` makes for `config`.
+        safe fn Bun__watchBuild(global_this: &JSGlobalObject, config: JSValue) -> JSValue;
+    }
+
     /// `Bun.build(config)`
     pub(crate) fn build(cx: &mut JsScope<'_>, config: JsLocal<'_>) -> JsResult<JSValue> {
-        let global_this = cx.global();
-        let config = config.to_js();
+        build_impl(cx.global(), config.to_js(), None)
+    }
+
+    /// `internal/build_watcher`: `(config, inputs)`, one build of a `Bun.build({ watch: true })`.
+    pub(crate) fn build_for_watch<'a>(
+        cx: &mut JsScope<'a>,
+        config: JsLocal<'a>,
+        inputs: JsLocal<'a, JSArray>,
+    ) -> JsResult<JSValue> {
+        build_impl(cx.global(), config.to_js(), Some(inputs.to_js()))
+    }
+
+    /// `Bun.build(config)`, or with `watch_inputs` one build of a `Bun.build({ watch: true })`
+    /// for `internal/build_watcher`: `watch_inputs` is the array that gets the files the build
+    /// read, and a failed build resolves with `success: false` whatever `throw` says.
+    fn build_impl(
+        global_this: &JSGlobalObject,
+        config: JSValue,
+        watch_inputs: Option<JSValue>,
+    ) -> JsResult<JSValue> {
         if !config.is_object() {
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Expected a config object to be passed to Bun.build"
@@ -1901,13 +1924,30 @@ pub(crate) mod js_bundler {
                  const result = Bun.spawnSync([\"bun\", \"build\", entrypoint, \"--format=esm\"]);")));
         }
 
+        // With `watch: true` the builds are the watcher's, so its plugins are not set up here.
+        if watch_inputs.is_none() && config.get_boolean_strict(global_this, "watch")? == Some(true)
+        {
+            return bun_jsc::from_js_host_call(global_this, || {
+                Bun__watchBuild(global_this, config)
+            });
+        }
+
         let target = (config.get(global_this, "target")?).unwrap_or(JSValue::UNDEFINED);
         match config.get_array(global_this, "plugins")? {
             Some(array) => {
                 let iter = array.array_iterator(global_this)?;
-                continue_build(config, target, array, iter, JSValue::UNDEFINED, None, None)
+                continue_build(
+                    config,
+                    target,
+                    array,
+                    iter,
+                    JSValue::UNDEFINED,
+                    None,
+                    None,
+                    watch_inputs,
+                )
             }
-            None => start_build(global_this, config, target, None, None),
+            None => start_build(global_this, config, target, None, None, watch_inputs),
         }
     }
 
@@ -1958,6 +1998,7 @@ pub(crate) mod js_bundler {
         onstart_promise_array: JSValue,
         mut plugins: Option<OwnedPlugin>,
         returned: Option<Returned>,
+        watch_inputs: Option<JSValue>,
     ) -> JsResult<JSValue> {
         let global = iter.global;
         let context = global.bun_vm().context_of_caller();
@@ -1968,7 +2009,7 @@ pub(crate) mod js_bundler {
             &mut plugins,
         )?
         else {
-            return start_build(global, config, target, plugins, returned);
+            return start_build(global, config, target, plugins, returned, watch_inputs);
         };
 
         let (parked, promise) = returned.unwrap_or_else(|| {
@@ -1983,6 +2024,7 @@ pub(crate) mod js_bundler {
             JSValue::js_number(iter.i.into()),
             JSValue::js_number(iter.len.into()),
             plugins.unwrap().into_js(),
+            watch_inputs.unwrap_or(JSValue::UNDEFINED),
         ];
         let pending = JSValue::create_array_from_slice(global, &pending)?;
         setup.then_with_value(
@@ -2009,6 +2051,7 @@ pub(crate) mod js_bundler {
         let (i, len) = (get(4)?.as_number() as u32, get(5)?.as_number() as u32);
         // SAFETY: `continue_build` put it there.
         let plugins = Some(unsafe { OwnedPlugin::from_js(get(6)?) });
+        let watch_inputs = Some(get(7)?).filter(|inputs| !inputs.is_undefined());
         let iter = jsc::JSArrayIterator::resume(array, global, i, len);
         let onstart_promise_array = onstart_promise_array.to_js();
         let err = match continue_build(
@@ -2019,6 +2062,7 @@ pub(crate) mod js_bundler {
             onstart_promise_array,
             plugins,
             Some((parked, promise)),
+            watch_inputs,
         ) {
             Ok(_) => return Ok(()),
             Err(err @ jsc::JsError::Thrown) if !global.has_pending_termination_exception() => {
@@ -2047,9 +2091,21 @@ pub(crate) mod js_bundler {
         target: JSValue,
         plugins: Option<OwnedPlugin>,
         returned: Option<Returned>,
+        watch_inputs: Option<JSValue>,
     ) -> JsResult<JSValue> {
         let context = global_this.bun_vm().context_of_caller().id();
-        let config = Config::from_js(global_this, config, target)?;
+        let mut config = Config::from_js(global_this, config, target)?;
+        if watch_inputs.is_some() {
+            // Such a build does not say which files it read, and the watcher would have nothing to watch.
+            let is_compiled_ahead_of_time =
+                (config.compile.as_ref()).is_some_and(|compile| compile.aot.is_some());
+            if is_compiled_ahead_of_time {
+                return Err(global_this.throw_invalid_arguments(format_args!(
+                    "watch cannot be used with compile.aot"
+                )));
+            }
+            config.throw_on_error = false;
+        }
 
         let (call, strong) = match returned {
             Some((parked, promise)) => {
@@ -2063,6 +2119,7 @@ pub(crate) mod js_bundler {
         let owner = BuildOwner::Promise {
             promise: strong,
             plugins,
+            watch_inputs: watch_inputs.map(|inputs| jsc::Strong::create(inputs, global_this)),
         };
         JSBundleCompletionTask::schedule(config, global_this, context, owner, call);
         Ok(promise)
