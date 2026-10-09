@@ -72,6 +72,10 @@ pub struct BundleV2<'a> {
     pub(crate) line_offset_wait_group: WaitGroup,
     pub(crate) quoted_contents_wait_group: WaitGroup,
     pub bun_watcher: Option<std::sync::Arc<bun_watcher::Watcher>>,
+    /// For a build of `Bun.build({ watch: true })`, which is one of many in its process: an
+    /// import that does not resolve is looked for once more past the resolver's directory
+    /// cache, as under `bun_watcher`, before it is an error.
+    pub recheck_unresolved_imports: bool,
     pub plugins: Option<NonNull<JSBundlerPlugin>>,
     pub completion: Option<dispatch::CompletionHandle<'a>>,
     /// When this bundle's owning loop is a JS event loop (bake / dev server):
@@ -2914,6 +2918,7 @@ pub mod bv2_impl {
                 line_offset_wait_group: Default::default(),
                 quoted_contents_wait_group: Default::default(),
                 bun_watcher: None,
+                recheck_unresolved_imports: false,
                 plugins: None,
                 completion: None,
                 js_poster: event_loop.js_poster(),
@@ -6375,9 +6380,10 @@ pub mod bv2_impl {
                                 ))
                             };
 
-                            // Only perform directory busting when hot-reloading is enabled
+                            // Only perform directory busting when hot-reloading is enabled,
+                            // or when the build is one of a `Bun.build({ watch: true })`.
                             if err == _resolver::Error::ModuleNotFound {
-                                if self.bun_watcher.is_some() {
+                                if self.bun_watcher.is_some() || self.recheck_unresolved_imports {
                                     let specifier = import_record.path.text;
                                     // The directory of the source is not where a plugin has it resolve.
                                     let in_plugin_dir = plugin_resolve_dir
