@@ -46,6 +46,7 @@ src/lint/oxlint_messages.txt text eol=lf
 src/lint/plugins/n/data_names.txt text eol=lf
 src/lint/plugins/n/es_syntax_names.txt text eol=lf
 src/sema/messages.txt text eol=lf
+src/runtime/cli/spdx-license-ids.txt text eol=lf
 
 *.lockb binary diff=lockb
 
