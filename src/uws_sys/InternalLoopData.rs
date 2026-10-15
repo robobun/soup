@@ -70,6 +70,10 @@ pub struct InternalLoopData {
     accept_retry_ns: Cell<i64>,
     num_lingering: Cell<usize>,
     connect_next_tick_ns: Cell<i64>,
+    /// These belong to `us_loop_idle_time` and the loop's tick.
+    idle_time_state: Cell<c_char>,
+    idle_time_origin_ns: Cell<u64>,
+    idle_time_ns: Cell<u64>,
 }
 
 impl InternalLoopData {
