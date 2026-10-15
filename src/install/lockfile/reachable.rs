@@ -199,6 +199,19 @@ pub(crate) fn required_without(
     required
 }
 
+// The edges of `parent` that a walk with `options` follows, before `admit` filters their targets.
+pub fn edges_from(
+    lockfile: &Lockfile,
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
+    parent: PackageID,
+    skip: Skip<'_>,
+    options: Options,
+) -> Vec<(OptionalPackageID, Behavior)> {
+    Walk::new(lockfile, resolutions, skip, options)
+        .edges(parent)
+        .collect()
+}
+
 /// What decides who gets a peer dependency from above, read out of the lockfile once for any number
 /// of names.
 pub(crate) struct PeerProviders {
