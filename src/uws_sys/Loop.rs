@@ -307,6 +307,15 @@ impl Loop {
         unsafe { c::us_loop_run_bun_tick(self, timespec, now_ns) };
     }
 
+    /// For `node:perf_hooks`. `(counted, idle)` in nanoseconds: how long the loop has counted and how
+    /// much of that it was parked in its event provider. The first call asks the loop to count,
+    /// which it does from its next iteration on. `None` until then.
+    pub fn idle_time(&self) -> Option<(u64, u64)> {
+        let (mut counted_ns, mut idle_ns) = (0, 0);
+        let counting = c::us_loop_idle_time(self, &mut counted_ns, &mut idle_ns) != 0;
+        counting.then_some((counted_ns, idle_ns))
+    }
+
     /// `us_socket_group_close_all()` on every group currently linked to this
     /// loop — covers Listener/App-owned groups that `RareData`'s static field
     /// list doesn't enumerate. Returns whether any group was linked.
@@ -383,6 +392,11 @@ mod c {
         pub(super) fn us_loop_free(loop_: *mut Loop);
         pub(super) fn us_quic_loop_flush_if_pending(loop_: &Loop);
         pub fn us_wakeup_loop(loop_: *const Loop);
+        pub(super) safe fn us_loop_idle_time(
+            loop_: &Loop,
+            counted_ns: &mut u64,
+            idle_ns: &mut u64,
+        ) -> c_int;
         pub(super) fn us_loop_run_bun_tick(
             loop_: &Loop,
             timeout_ms: Option<&Timespec>,
