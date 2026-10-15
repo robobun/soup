@@ -126,6 +126,9 @@ pub(crate) mod mime_type;
 #[path = "node/StringDecoder.rs"]
 pub(crate) mod string_decoder;
 
+#[path = "node/node_perf_hooks_binding.rs"]
+pub(crate) mod node_perf_hooks_binding;
+
 #[path = "node/node_url_binding.rs"]
 pub(crate) mod node_url_binding;
 

@@ -694,6 +694,13 @@ extern bool Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull release
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
+    /* us_loop_idle_time() was asked since the last tick. The count begins here and not in the middle of the turn
+     * that asked: Node.js counts from the start of its loop, which comes after the script that usually asks first. */
+    if (UNLIKELY(loop->data.idle_time_state == US_IDLE_TIME_REQUESTED)) {
+        loop->data.idle_time_origin_ns = us_internal_monotonic_ns();
+        loop->data.idle_time_state = US_IDLE_TIME_COUNTING;
+    }
+
     if (!us_internal_loop_has_polls(loop))
         return;
 
@@ -738,8 +745,15 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         }
     }
 
+    /* Only a wait that can block is idle, as for libuv's UV_METRICS_IDLE_TIME (uv__io_poll skips it for a zero timeout). */
+    const uint64_t idle_start_ns = UNLIKELY(loop->data.idle_time_state == US_IDLE_TIME_COUNTING) && will_idle_inside_event_loop
+        ? us_internal_monotonic_ns() : 0;
+
     const struct timespec wait_ts = {(time_t) (wait_ns / 1000000000LL), (long) (wait_ns % 1000000000LL)};
     us_internal_loop_wait(loop, wait_ns < 0 ? NULL : &wait_ts, now_ns, will_idle_inside_event_loop);
+
+    if (idle_start_ns)
+        loop->data.idle_time_ns += us_internal_monotonic_ns() - idle_start_ns;
 
     /* Before anything can allocate again. */
     if (handed_off)
@@ -756,6 +770,16 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
 
     /* Emit post callback */
     us_internal_loop_post(loop);
+}
+
+int us_loop_idle_time(struct us_loop_t *loop, uint64_t *counted_ns, uint64_t *idle_ns) {
+    if (loop->data.idle_time_state != US_IDLE_TIME_COUNTING) {
+        loop->data.idle_time_state = US_IDLE_TIME_REQUESTED;
+        return 0;
+    }
+    *counted_ns = us_internal_monotonic_ns() - loop->data.idle_time_origin_ns;
+    *idle_ns = loop->data.idle_time_ns;
+    return 1;
 }
 
 /* The peer's FIN is the end of a socket whose TLS spill still goes out: from here on it only writes, and its writable event closes it. */
