@@ -124,6 +124,9 @@ pub(crate) mod node_http_parser;
 #[path = "node/MIMEType.rs"]
 pub(crate) mod mime_type;
 
+#[path = "node/node_perf_hooks_binding.rs"]
+pub(crate) mod node_perf_hooks_binding;
+
 #[path = "node/node_url_binding.rs"]
 pub(crate) mod node_url_binding;
 
