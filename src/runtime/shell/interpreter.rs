@@ -57,6 +57,7 @@ use crate::shell::states::pipeline::Pipeline;
 use crate::shell::states::script::Script;
 use crate::shell::states::stmt::Stmt;
 use crate::shell::states::subshell::Subshell;
+use crate::shell::states::r#while::While;
 use crate::shell::subproc::ShellSubprocess;
 use crate::shell::yield_::Yield;
 use crate::shell::{EnvStr, ShellErr, ast};
@@ -123,6 +124,7 @@ pub(crate) enum Node<'a> {
     Expansion(Expansion<'a>),
     If(If<'a>),
     For(For<'a>),
+    While(While<'a>),
     CondExpr(CondExpr<'a>),
     Async(Async<'a>),
     Subshell(Subshell<'a>),
@@ -141,6 +143,7 @@ impl Node<'_> {
             Node::Expansion(_) => StateKind::Expansion,
             Node::If(_) => StateKind::IfClause,
             Node::For(_) => StateKind::ForClause,
+            Node::While(_) => StateKind::WhileClause,
             Node::CondExpr(_) => StateKind::Condexpr,
             Node::Async(_) => StateKind::Async,
             Node::Subshell(_) => StateKind::Subshell,
@@ -161,6 +164,7 @@ impl Node<'_> {
             Node::Expansion(s) => Some(&s.base),
             Node::If(s) => Some(&s.base),
             Node::For(s) => Some(&s.base),
+            Node::While(s) => Some(&s.base),
             Node::CondExpr(s) => Some(&s.base),
             Node::Async(s) => Some(&s.base),
             Node::Subshell(s) => Some(&s.base),
@@ -179,6 +183,7 @@ impl Node<'_> {
             Node::Expansion(s) => Some(&mut s.base),
             Node::If(s) => Some(&mut s.base),
             Node::For(s) => Some(&mut s.base),
+            Node::While(s) => Some(&mut s.base),
             Node::CondExpr(s) => Some(&mut s.base),
             Node::Async(s) => Some(&mut s.base),
             Node::Subshell(s) => Some(&mut s.base),
@@ -239,6 +244,7 @@ node_accessors! {
     Expansion => Expansion, as_expansion, as_expansion_mut;
     If        => If,        as_if,        as_if_mut;
     For       => For,       as_for,       as_for_mut;
+    While     => While,     as_while,     as_while_mut;
     CondExpr  => CondExpr,  as_condexpr,  as_condexpr_mut;
     Async     => Async,     as_async,     as_async_mut;
     Subshell  => Subshell,  as_subshell,  as_subshell_mut;
@@ -263,6 +269,7 @@ pub enum StateKind {
     Expansion,
     IfClause,
     ForClause,
+    WhileClause,
     Condexpr,
     Async,
     Subshell,
@@ -873,6 +880,7 @@ impl<'a> Interpreter<'a> {
             Node::Binary(s) => s.base.shell,
             Node::If(s) => s.base.shell,
             Node::For(s) => s.base.shell,
+            Node::While(s) => s.base.shell,
             // These run no list of commands, so they never ask.
             Node::Free
             | Node::Pipeline(_)
@@ -942,6 +950,7 @@ impl<'a> Interpreter<'a> {
         Expansion,
         IfClause => If,
         ForClause => For,
+        WhileClause => While,
         Condexpr => CondExpr,
         Async,
         Subshell,
@@ -966,6 +975,7 @@ impl<'a> Interpreter<'a> {
             ast::Expr::Assign(a) => Assigns::init(self, shell, *a, parent, AssignCtx::Shell),
             ast::Expr::If(i) => If::init(self, shell, *i, parent, io),
             ast::Expr::For(f) => For::init(self, shell, *f, parent, io),
+            ast::Expr::While(w) => While::init(self, shell, *w, parent, io),
             ast::Expr::CondExpr(c) => CondExpr::init(self, shell, *c, parent, io),
             ast::Expr::Subshell(s) => {
                 // Stmt/Binary callers dupe
@@ -1009,6 +1019,7 @@ impl<'a> Interpreter<'a> {
             | StateKind::Assign
             | StateKind::IfClause
             | StateKind::ForClause
+            | StateKind::WhileClause
             | StateKind::Condexpr
             | StateKind::Subshell => {}
             StateKind::Free => return,
@@ -1664,8 +1675,9 @@ pub(crate) struct ShellExecEnv<'a> {
     __prev_cwd: RefPtr<RefCountedStr>,
     __cwd: RefPtr<RefCountedStr>,
     pub(crate) cwd_fd: OwnedFd,
-    /// Loops whose body is running in this env. `break` and `continue` mean
-    /// something only when it is not zero.
+    /// Loops that are running in this env: a `for` from its body on, a `while` or
+    /// `until` from its condition on. `break` and `continue` mean something only
+    /// when it is not zero.
     pub(crate) loop_depth: u32,
     /// A `break` or `continue` ran and the loop it names has not seen it yet.
     /// The sequencing states between the two finish early on it (see

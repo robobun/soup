@@ -161,6 +161,12 @@ impl IOWriter {
         self.flags.get().is_socket
     }
 
+    /// A write failed with EPIPE: nothing reads from the other end any more.
+    #[inline]
+    pub(crate) fn is_broken_pipe(&self) -> bool {
+        self.flags.get().broken_pipe
+    }
+
     /// `interp` must outlive this writer (it owns the IO struct that holds this `Rc`).
     pub(crate) fn init(
         file: sys::File,

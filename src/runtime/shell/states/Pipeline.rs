@@ -11,6 +11,7 @@ use crate::shell::states::cond_expr::CondExpr;
 use crate::shell::states::r#for::For;
 use crate::shell::states::r#if::If;
 use crate::shell::states::subshell::Subshell;
+use crate::shell::states::r#while::While;
 use crate::shell::yield_::Yield;
 
 pub(crate) struct Pipeline<'a> {
@@ -244,6 +245,7 @@ impl<'a> Pipeline<'a> {
                 }
                 ast::PipelineItem::If(f) => If::init(interp, shell, f, this, child_io),
                 ast::PipelineItem::For(f) => For::init(interp, shell, f, this, child_io),
+                ast::PipelineItem::While(w) => While::init(interp, shell, w, this, child_io),
                 ast::PipelineItem::CondExpr(c) => CondExpr::init(interp, shell, c, this, child_io),
                 ast::PipelineItem::Assigns(_) => unreachable!("skipped above"),
             };
