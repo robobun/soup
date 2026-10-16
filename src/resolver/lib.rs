@@ -1504,7 +1504,7 @@ pub mod dir_entry_accessor {
         #[inline]
         fn next(&mut self) -> Maybe<Option<walk::AccessorDirEntry<'_>>> {
             if let Some(value) = &mut self.value {
-                let Some((key, entry)) = value.next() else {
+                let Some((_, entry)) = value.next() else {
                     return Ok(None);
                 };
                 // This iterator holds a
@@ -1523,7 +1523,7 @@ pub mod dir_entry_accessor {
                 // cached realpath is what records the entry as a symlink.
                 let symlink_target = entry.cache().symlink.as_bytes();
                 Ok(Some(walk::AccessorDirEntry {
-                    name: key,
+                    name: entry.base(),
                     kind: fskind,
                     symlink_target: (!symlink_target.is_empty()).then_some(symlink_target),
                 }))
