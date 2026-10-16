@@ -72,6 +72,8 @@ pub(crate) mod states {
     pub(crate) mod stmt;
     #[path = "Subshell.rs"]
     pub(crate) mod subshell;
+    #[path = "While.rs"]
+    pub(crate) mod r#while;
 }
 
 #[path = "builtin"]
