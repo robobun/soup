@@ -36,6 +36,9 @@ pub(crate) use process as node_process;
 #[path = "node/node_process_windows.rs"]
 mod process_windows;
 
+#[path = "node/node_sea.rs"]
+pub(crate) mod sea;
+
 #[path = "node/node_crypto_binding.rs"]
 pub(crate) mod crypto;
 

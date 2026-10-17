@@ -4186,6 +4186,7 @@ test("ModuleGraph isolation: every node: builtin module is classified", () => {
     diagnostics_channel: "host",
     inspector: "host",
     "inspector/promises": "host",
+    "node:sea": "host", // the files in the executable, as Bun.embeddedFiles
     process: "host",
     readline: "host", // process.stdin
     "readline/promises": "host",

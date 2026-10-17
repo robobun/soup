@@ -376,5 +376,7 @@ const errors: ErrorCodeMapping = [
   ["ERR_ZIP_INVALID_ARCHIVE", Error],
   ["ERR_ZIP_NOT_WRITABLE", TypeError],
   ["ERR_ZIP_UNSUPPORTED_FEATURE", Error],
+  ["ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION", Error],
+  ["ERR_SINGLE_EXECUTABLE_APPLICATION_ASSET_NOT_FOUND", Error],
 ];
 export default errors;
