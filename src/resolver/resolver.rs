@@ -2743,6 +2743,28 @@ impl<'a> Resolver<'a> {
         a || b
     }
 
+    /// Ends [`Self::load_node_modules`] for a dependency that `package_json` lists with a `jsr:`
+    /// specifier that names no JSR package. Without this the import would install `latest` of
+    /// the package that the dependency is named after, which is another package.
+    fn unusable_jsr_dependency(
+        &mut self,
+        name: &[u8],
+        package_json: &PackageJSON,
+        err: bun_install_types::jsr::Error,
+    ) -> MatchStatus {
+        self.log.add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!(
+                "\"{}\" in \"{}\": {}",
+                bstr::BStr::new(name),
+                bstr::BStr::new(package_json.source.path.text),
+                err.message(),
+            ),
+        );
+        MatchStatus::NotFound
+    }
+
     pub(crate) fn load_node_modules(
         &mut self,
         import_path: &[u8],
@@ -3107,6 +3129,13 @@ impl<'a> Resolver<'a> {
                                     .get();
                             }
 
+                            if let Err(err) = bun_install_types::jsr::stored(
+                                esm.name,
+                                dependency_version.literal.slice(string_buf),
+                            ) {
+                                return this.unusable_jsr_dependency(esm.name, package_json, err);
+                            }
+
                             if !package_json.source.path.is_node_module() {
                                 package_json_dir =
                                     bun_paths::dirname(package_json.source.path.text);
@@ -3116,7 +3145,18 @@ impl<'a> Resolver<'a> {
 
                         let installed = package_json.installed_dependency_versions(esm.name);
                         for (range, behavior) in installed.filter(|_| id_in_lockfile.is_none()) {
-                            let buf = [esm.name, range].concat();
+                            // A `jsr:` range is the `npm:` alias it stands for.
+                            let range = match bun_install_types::jsr::stored(esm.name, range) {
+                                Ok(range) => range,
+                                Err(err) => {
+                                    return this.unusable_jsr_dependency(
+                                        esm.name,
+                                        package_json,
+                                        err,
+                                    );
+                                }
+                            };
+                            let buf = [esm.name, &range].concat();
                             let (name, range) = buf.split_at(esm.name.len());
                             let version = bun_removable_features::call_removable!(
                                 Install,

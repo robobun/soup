@@ -650,10 +650,30 @@ impl Package<u64> {
                         }
                     }
 
+                    // Not verbose only, unlike the unnamed dependency above: a client that reads
+                    // `jsr:` would have installed a package here.
+                    let Ok(stored) = crate::jsr::stored(key.slice(&manifest.string_buf), declared)
+                    else {
+                        log.add_warning_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!(
+                                "skipping invalid JSR dependency of {}@{} (\"{}\": \"{}\" in \"{}\")",
+                                bun_core::fmt::escape_control_chars(manifest.name()),
+                                version.fmt(&manifest.string_buf),
+                                bun_core::fmt::escape_control_chars(
+                                    key.slice(&manifest.string_buf)
+                                ),
+                                bun_core::fmt::escape_control_chars(declared),
+                                bstr::BStr::new(group.prop()),
+                            ),
+                        );
+                        continue 'list;
+                    };
+
                     let name: ExternalString =
                         string_builder.append::<ExternalString>(key.slice(&manifest.string_buf));
-                    let dep_version = string_builder
-                        .append::<String>(version_string_.slice(&manifest.string_buf));
+                    let dep_version = string_builder.append::<String>(&stored);
                     let sliced = dep_version.sliced(string_builder.string_bytes.as_slice());
 
                     let mut behavior = group.behavior();
@@ -1907,6 +1927,7 @@ impl Diff {
 /// The fields of `PackageManager` that parsing a package.json uses.
 pub struct PackageParseContext<'a> {
     link_workspace_packages: bool,
+    runtime_auto_install: bool,
     known_npm_aliases: &'a mut NpmAliasMap,
     workspace_root_name_hash: &'a mut PackageNameHash,
     workspace_root_version: &'a mut Box<[u8]>,
@@ -1940,6 +1961,7 @@ impl PackageManager {
     ) -> (&mut Lockfile, RootParseContext<'_>, PackageParseContext<'_>) {
         let ctx = PackageParseContext {
             link_workspace_packages: self.options.link_workspace_packages,
+            runtime_auto_install: self.options.runtime_auto_install,
             known_npm_aliases: &mut self.known_npm_aliases,
             workspace_root_name_hash: &mut self.workspace_root_name_hash,
             workspace_root_version: &mut self.workspace_root_version,
@@ -3142,7 +3164,34 @@ impl Package<u64> {
                         .expect("validated above: a dependency group is an object");
                     for (key, version, key_loc) in rows {
                         let external_name = string_builder.append::<ExternalString>(key);
-                        let version = version.unwrap_or(b"");
+                        let version = match crate::jsr::stored(key, version.unwrap_or(b"")) {
+                            Ok(version) => version,
+                            // The resolver reports it when something imports the dependency. The
+                            // rest of the package.json is what the program runs with.
+                            Err(_) if ctx.runtime_auto_install => continue,
+                            // Packages that others publish do have these, and that is not this project's error.
+                            Err(err) if !kind.is_project() => {
+                                log.add_warning_fmt_no_excerpt(
+                                    source,
+                                    key_loc,
+                                    format_args!(
+                                        "skipping dependency \"{}\": {}",
+                                        bun_core::fmt::escape_control_chars(key),
+                                        err.message(),
+                                    ),
+                                );
+                                continue;
+                            }
+                            Err(err) => {
+                                log.add_error_fmt(
+                                    source,
+                                    value_loc_of(source, key_loc),
+                                    format_args!("{}", err.message()),
+                                );
+                                return Err(crate::Error::InstallFailed);
+                            }
+                        };
+                        let version: &[u8] = &version;
 
                         if let Some(dep_) = Self::parse_dependency(
                             &mut lockfile.workspace_paths,

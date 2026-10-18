@@ -9,6 +9,7 @@ use bun_semver::{SlicedString, String as SemverString, string::Builder as String
 
 use super::NpmAliasMap;
 use bun_install::dependency::{self, DependencyExt as _};
+use bun_install::jsr;
 use bun_install::{Dependency, Lockfile, PackageID, PackageManager, PackageNameHash};
 // `lockfile.packages.items_name()` is provided by an extension trait on
 // `MultiArrayList<Package>`.
@@ -19,6 +20,10 @@ pub struct UpdateRequest {
     pub(crate) name_hash: PackageNameHash,
     pub version: dependency::Version,
     pub(crate) source: VersionSource<'static>,
+    /// Asked for as `jsr:`. `version` is the `npm:` alias it stands for; package.json gets `jsr:`.
+    pub(crate) is_jsr: bool,
+    /// `bun add jsr:@scope/name`: the `latest` in `version` was not typed.
+    pub(crate) version_implied: bool,
     pub failed: bool,
     /// This must be cloned to handle when the AST store resets.
     /// ARENA-owned (AST `Expr.Data` store);
@@ -42,6 +47,8 @@ impl Default for UpdateRequest {
             name_hash: 0,
             version: dependency::Version::default(),
             source: VersionSource::Cli(b""),
+            is_jsr: false,
+            version_implied: false,
             failed: false,
             e_string: None,
         }
@@ -59,6 +66,74 @@ pub struct UpdateRequestIndex(
         bun_collections::IdentityContext<PackageNameHash>,
     >,
 );
+
+/// What a `jsr:` positional is read as.
+struct JsrPositional {
+    /// `<name>@npm:@jsr/<scope>__<name>[@version]`, or only `<name>`.
+    input: Vec<u8>,
+    /// `input` has the alias.
+    is_alias: bool,
+    /// `input` ends in an `@latest` that was not typed.
+    version_implied: bool,
+}
+
+/// `jsr:@scope/name[@version]` and `<name>@jsr:...`. Without a name in front, the package goes
+/// under its own. `adds`: the command is `bun add`.
+fn jsr_positional(
+    input: &[u8],
+    subcommand: Subcommand,
+    adds: bool,
+) -> Result<Option<JsrPositional>, jsr::Error> {
+    let (name, literal, named) = match jsr::specifier(input) {
+        Some(specifier) => (
+            specifier.name.ok_or(jsr::Error::MissingScope)?,
+            input,
+            false,
+        ),
+        None => {
+            let Some(at) = input
+                .get(1..)
+                .and_then(|rest| strings::index_of_char_usize(rest, b'@'))
+            else {
+                return Ok(None);
+            };
+            let (name, literal) = (&input[..at + 1], &input[at + 2..]);
+            // `git@jsr:owner/repo.git` is a git remote, and so is every `<user>@jsr:<path>`.
+            if !strings::is_npm_package_name(name) || !jsr::is_jsr(literal) {
+                return Ok(None);
+            }
+            (name, literal, true)
+        }
+    };
+    let Some(mut alias) = jsr::to_npm_alias(name, literal)? else {
+        return Ok(None);
+    };
+    let mut version_implied = false;
+    if !strings::contains_char(&alias[b"npm:@".len()..], b'@') {
+        match subcommand {
+            // `bun update jsr:@scope/name` is `bun update @scope/name`: the entry keeps its range.
+            Subcommand::Update | Subcommand::Remove if !named => {
+                return Ok(Some(JsrPositional {
+                    input: name.to_vec(),
+                    is_alias: false,
+                    version_implied: false,
+                }));
+            }
+            // `bun add jsr:@scope/name` is the version that `latest` names, as for `bun add <name>`.
+            // A bare `<name>@npm:<package>` is not: it keeps the version the lockfile has.
+            Subcommand::Add if adds => {
+                alias.extend_from_slice(b"@latest");
+                version_implied = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(JsrPositional {
+        input: [name, b"@", &alias].concat(),
+        is_alias: true,
+        version_implied,
+    }))
+}
 
 /// Leaks `b`.
 fn anchor_cli_bytes(b: Box<[u8]>) -> &'static [u8] {
@@ -175,6 +250,7 @@ impl UpdateRequest {
             input = strings::replace_owned(&input, b"\\\\", b"/");
         }
         bun_paths::to_portable_in_place(&mut input);
+        let (mut is_jsr, mut version_implied) = (false, false);
         match subcommand {
             Subcommand::Link | Subcommand::Unlink => {
                 if !input.starts_with(b"link:") {
@@ -183,7 +259,16 @@ impl UpdateRequest {
                     input = buf;
                 }
             }
-            _ => {}
+            // `bunx` parses its package as `bun add` does, without the aliases of a manager.
+            _ => match jsr_positional(&input, subcommand, aliases.is_some()) {
+                Ok(Some(jsr)) => {
+                    input = jsr.input;
+                    is_jsr = jsr.is_alias;
+                    version_implied = jsr.version_implied;
+                }
+                Ok(None) => {}
+                Err(err) => exit_with_invalid_jsr(positional, err),
+            },
         }
 
         let input: &'static [u8] = anchor_cli_bytes(input.into_boxed_slice());
@@ -254,6 +339,8 @@ impl UpdateRequest {
         let mut request = UpdateRequest {
             version,
             source: VersionSource::Cli(input),
+            is_jsr,
+            version_implied,
             ..UpdateRequest::default()
         };
         if let Some(name) = alias {
@@ -264,6 +351,13 @@ impl UpdateRequest {
         }
         (request, input)
     }
+}
+
+#[cold]
+fn exit_with_invalid_jsr(positional: &[u8], err: jsr::Error) -> ! {
+    let positional = bun_core::fmt::for_terminal(bstr::BStr::new(positional));
+    Output::err_generic("{}: {}", (err.message(), positional));
+    Global::crash();
 }
 
 #[cold]
