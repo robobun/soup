@@ -30,7 +30,7 @@ use bun_jsc::url::Parsed;
 use bun_valkey::client::{
     Acked, Attempt, Awaited, Client, Close, Config, Event, Lost, Reason, Sent,
 };
-use bun_valkey::command::Reply;
+use bun_valkey::command::{Reply, Transaction};
 use bun_valkey::listeners::{Name, Undo};
 use bun_valkey::valkey_protocol::{RESPValue, RedisError};
 
@@ -236,6 +236,38 @@ impl JSValkeyClient {
     }
 }
 
+/// What `exec()` resolves with. `Ok(Err(error))`: a command failed; `error` has `replies` and `errorIndexes`.
+fn transaction_replies_to_js(
+    global: &JSGlobalObject,
+    values: &mut [RESPValue],
+    replies: &[Reply],
+) -> JsResult<Result<JSValue, JSValue>> {
+    let mut failed: Vec<u32> = Vec::new();
+    let each = values.iter_mut().zip(replies).enumerate();
+    let array = JSValue::create_array_from_iter(global, each, |(index, (value, reply))| {
+        if matches!(value, RESPValue::Error(_)) {
+            failed.push(index as u32);
+        }
+        if reply.refuses(value) {
+            return binary_key_error(value, global, *reply);
+        }
+        reply_to_js(value, global, *reply)
+    })?;
+
+    let first = failed.first().map(|first| &values[*first as usize]);
+    let Some(RESPValue::Error(message)) = first else {
+        return Ok(Ok(array));
+    };
+    // A second object: `error.replies` must not hold `error`.
+    let error = valkey_error_to_js(global, message, RedisError::ServerError);
+    let error_indexes = JSValue::create_array_from_iter(global, failed.iter(), |index| {
+        Ok(JSValue::js_number(f64::from(*index)))
+    })?;
+    error.put(global, b"replies", array);
+    error.put(global, b"errorIndexes", error_indexes);
+    Ok(Err(error))
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // JSValkeyClient
 // ───────────────────────────────────────────────────────────────────────────
@@ -245,6 +277,10 @@ impl JSValkeyClient {
 pub(crate) struct JSValkeyClient {
     /// Borrowed mutably for one method of its own at a time, and none of them can reach script.
     client: JsCell<Client<JSPromiseStrong>>,
+    /// What `multi()` returns: it never dials, and `exec()` sends its commands through the client it came from.
+    is_transaction: bool,
+    /// The commands of a transaction, until `exec()` takes them.
+    transaction: JsCell<Option<Box<Transaction>>>,
     socket: uws::AnySocketCell,
     // TODO(markovejnovic): a connected client that nothing refers to stays alive until it is closed.
     dial: SocketDial,
@@ -373,10 +409,13 @@ impl JSValkeyClient {
         config: Config,
         address: valkey::Address,
         tls: valkey::TLS,
+        transaction: Option<Box<Transaction>>,
     ) -> RefPtr<Self> {
         RefPtr::new(JSValkeyClient {
             ref_count: bun_ptr::RefCount::init(),
             client: JsCell::new(Client::new(config)),
+            is_transaction: transaction.is_some(),
+            transaction: JsCell::new(transaction),
             socket: Default::default(),
             dial: SocketDial::default(),
             address,
@@ -599,12 +638,43 @@ impl JSValkeyClient {
             valkey::TLS::None if uri.is_tls() => valkey::TLS::Enabled,
             tls => tls,
         };
-        Ok((Self::new(cx, config, address, tls), check_server_identity))
+        Ok((
+            Self::new(cx, config, address, tls, None),
+            check_server_identity,
+        ))
     }
 
     pub(crate) fn clone_without_connecting(&self, cx: &bun_jsc::JsThread<'_>) -> RefPtr<Self> {
         let config = self.client.get().config().clone();
-        Self::new(cx, config, self.address.clone(), self.tls.clone())
+        Self::new(cx, config, self.address.clone(), self.tls.clone(), None)
+    }
+
+    /// What `multi()` returns, before it has an object: a client with no address.
+    pub(crate) fn new_transaction(cx: &bun_jsc::JsThread<'_>) -> RefPtr<Self> {
+        let address = valkey::Address::Host {
+            host: Box::default(),
+            port: 0,
+            origin: valkey::Origin::Given,
+        };
+        let (config, tls) = (Config::default(), valkey::TLS::None);
+        Self::new(cx, config, address, tls, Some(Box::default()))
+    }
+
+    /// For the methods that need a connection, which a transaction does not have.
+    pub(crate) fn require_not_transaction(&self, function_name: &str) -> JsResult<()> {
+        if self.is_transaction {
+            bun_core::hint::cold();
+            return Err(self
+                .global_object
+                .err(
+                    jsc::ErrorCode::REDIS_INVALID_STATE,
+                    format_args!(
+                        "RedisClient.prototype.{function_name} cannot be called on a transaction."
+                    ),
+                )
+                .throw());
+        }
+        Ok(())
     }
 
     pub(crate) fn is_subscriber(&self) -> bool {
@@ -657,6 +727,7 @@ impl JSValkeyClient {
         this_value: JsWrapper<'_, Self>,
         cx: &mut JsScope<'_>,
     ) -> JsResult<JSValue> {
+        self.require_not_transaction("connect")?;
         Ok(self.do_connect(cx.global(), this_value.into()))
     }
 
@@ -665,6 +736,8 @@ impl JSValkeyClient {
         this: JsWrapper<'_, Self>,
         _: &mut JsScope<'_>,
     ) -> JsResult<()> {
+        self.require_not_transaction("close")?;
+
         if self.client.get().is_dialing() {
             // From `checkServerIdentity`: TLS 1.3 has not sent the client certificate yet.
             self.socket.get().release_held_flight();
@@ -902,6 +975,7 @@ impl JSValkeyClient {
         Some(valkey_error_to_js(global, message.as_bytes(), error))
     }
 
+    /// The promise of the reply. A transaction answers itself: the command waits for `exec()`.
     #[inline(never)]
     pub(crate) fn send<A: AsRef<[u8]>>(
         self: &RefPtr<Self>,
@@ -910,10 +984,16 @@ impl JSValkeyClient {
         name: &[u8],
         args: &[A],
         reply: Reply,
-    ) -> JSValue {
-        self.send_with(this, global, |client, promise| {
+    ) -> JsResult<JSValue> {
+        let object = Object::from(this);
+        // A transaction never dials.
+        if self.is_transaction {
+            bun_core::hint::cold();
+            return self.queue_in_transaction(object, global, name, args, reply);
+        }
+        Ok(self.send_with(object, global, |client, promise| {
             client.send(name, args, reply, promise)
-        })
+        }))
     }
 
     pub(crate) fn send_subscribe(
@@ -922,18 +1002,30 @@ impl JSValkeyClient {
         global: &JSGlobalObject,
         channels: &[Name],
     ) -> JSValue {
-        self.send_with(this, global, |client, promise| {
+        self.send_with(this.into(), global, |client, promise| {
             client.subscribe(channels, promise)
         })
     }
 
+    /// `exec()` on a transaction of this client: MULTI, its commands and EXEC go out as one command.
+    pub(crate) fn send_transaction(
+        self: &RefPtr<Self>,
+        object: Object<'_>,
+        global: &JSGlobalObject,
+        transaction: Transaction,
+    ) -> JSValue {
+        self.send_with(object, global, |client, promise| {
+            client.send_transaction(transaction, promise)
+        })
+    }
+
+    /// The promise of what `send` hands to the client, or a rejected one if the client takes nothing now.
     fn send_with(
         self: &RefPtr<Self>,
-        this: JsWrapper<'_, Self>,
+        object: Object<'_>,
         global: &JSGlobalObject,
         send: impl FnOnce(&mut Client<JSPromiseStrong>, JSPromiseStrong) -> Sent,
     ) -> JSValue {
-        let object = Object::from(this);
         self.ensure_dialing(object);
 
         let mut promise = JSPromiseStrong::init(global);
@@ -951,6 +1043,54 @@ impl JSValkeyClient {
         }
         self.update_poll_ref(object);
         js_promise
+    }
+
+    /// `send` on a transaction, which keeps the command for `exec()`.
+    fn queue_in_transaction<A: AsRef<[u8]>>(
+        &self,
+        object: Object<'_>,
+        global: &JSGlobalObject,
+        name: &[u8],
+        args: &[A],
+        reply: Reply,
+    ) -> JsResult<JSValue> {
+        if Transaction::refuses(name) {
+            let name = bstr::BStr::new(name);
+            return Err(global
+                .err(
+                    jsc::ErrorCode::REDIS_INVALID_STATE,
+                    format_args!("{name} cannot be queued in a transaction."),
+                )
+                .throw());
+        }
+        let grown = self.transaction.with_mut(|transaction| {
+            let transaction = transaction.as_deref_mut()?;
+            let capacity = transaction.capacity();
+            transaction.push(name, args, reply);
+            Some(transaction.capacity() - capacity)
+        });
+        let Some(grown) = grown else {
+            return Err(Self::transaction_sent_error(global));
+        };
+        // Only the collector frees a transaction that is dropped without `exec()`.
+        if grown > 0 {
+            global.vm().report_extra_memory(grown);
+        }
+        Ok(object.to_js())
+    }
+
+    /// `None` once `exec()` took the commands: a transaction is sent once.
+    pub(crate) fn take_transaction(&self) -> Option<Box<Transaction>> {
+        self.transaction.take()
+    }
+
+    pub(crate) fn transaction_sent_error(global: &JSGlobalObject) -> bun_jsc::JsError {
+        global
+            .err(
+                jsc::ErrorCode::REDIS_INVALID_STATE,
+                format_args!("This transaction was sent. multi() starts a new one."),
+            )
+            .throw()
     }
 
     fn read(self: &RefPtr<Self>, object: Object<'_>, data: &[u8]) {
@@ -1023,6 +1163,20 @@ impl JSValkeyClient {
                 let rejected = promise.reject(global, Ok(error));
                 undone.and(rejected)
             }
+            Event::Transacted {
+                mut promise,
+                mut values,
+                replies,
+            } => match transaction_replies_to_js(global, &mut values, &replies) {
+                Ok(Ok(array)) => promise.resolve(global, array),
+                Ok(Err(error)) => promise.reject(global, Ok(error)),
+                Err(err) => promise.reject(global, Err(err)),
+            },
+            Event::Invalid {
+                mut promise,
+                message,
+                error,
+            } => promise.reject(global, Ok(valkey_error_to_js(global, &message, error))),
             Event::Message(mut data) => self.on_message(object, &mut data),
             Event::Subscribed(acked) => {
                 let count = object.subscription_count();
@@ -1203,7 +1357,9 @@ impl JSValkeyClient {
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        self.client.get().memory_cost()
+        let transaction = self.transaction.get().as_deref();
+        let queued = transaction.map_or(0, |it| size_of::<Transaction>() + it.capacity());
+        self.client.get().memory_cost() + queued
     }
 
     /// Keep the event loop alive, or don't keep it alive.
