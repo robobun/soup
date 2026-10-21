@@ -39,19 +39,20 @@ pub(crate) fn resolve_import<'a>(
     transpiler: &mut Transpiler<'_>,
     arena: &'a bun_alloc::Arena,
     source_dir: &[u8],
+    // The path of `record`, or what `alias` has for it.
+    specifier: &'a [u8],
     record: &mut ImportRecord<'a>,
 ) -> Result<ResolveResult<'a>, Error> {
     let resolver = &mut transpiler.resolver;
     resolver.esm_failure = None;
-    let mut result =
-        match resolver.resolve_with_framework(source_dir, record.path.text, record.kind) {
-            // The resolver does this itself for CSS, whose printer puts the suffix back on the URL.
-            Err(Error::ModuleNotFound) if !record.kind.is_from_css() => {
-                resolve_without_suffix(transpiler, arena, source_dir, record)
-                    .ok_or(Error::ModuleNotFound)?
-            }
-            result => result?,
-        };
+    let mut result = match resolver.resolve_with_framework(source_dir, specifier, record.kind) {
+        // The resolver does this itself for CSS, whose printer puts the suffix back on the URL.
+        Err(Error::ModuleNotFound) if !record.kind.is_from_css() => {
+            resolve_without_suffix(transpiler, arena, source_dir, specifier, record)
+                .ok_or(Error::ModuleNotFound)?
+        }
+        result => result?,
+    };
 
     if result.flags.is_external() && is_bare_import_of_unknown_builtin(record) {
         result.primary_side_effects_data = SideEffects::HasSideEffects;
@@ -171,11 +172,12 @@ fn resolve_without_suffix<'a>(
     transpiler: &mut Transpiler<'_>,
     arena: &'a bun_alloc::Arena,
     source_dir: &[u8],
+    specifier: &'a [u8],
     record: &ImportRecord<'a>,
 ) -> Option<ResolveResult<'a>> {
-    let (import_path, suffix) = match split_file_url(record.path.text) {
+    let (import_path, suffix) = match split_file_url(specifier) {
         Some((path, query)) => (&*arena.alloc_slice_copy(&path), query),
-        None => split_suffix(record.path.text)?,
+        None => split_suffix(specifier)?,
     };
     let mut result = (transpiler
         .resolver
