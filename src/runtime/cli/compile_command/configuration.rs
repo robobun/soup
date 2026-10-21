@@ -425,6 +425,7 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
         } else {
             options::AllowUnresolved::All
         };
+    this_transpiler.options.alias = ctx.bundler_options.alias.clone();
     this_transpiler.options.css_chunking = ctx.bundler_options.css_chunking;
     this_transpiler.options.css_target =
         crate::cli::arguments::css_target(&ctx.bundler_options.css_target);

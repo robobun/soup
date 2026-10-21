@@ -1573,6 +1573,28 @@ impl Log {
         )
     }
 
+    /// [`Self::add_resolve_error_with_text_dupe`] with a note under the error.
+    #[cold]
+    pub fn add_resolve_error_with_note(
+        &self,
+        source: Option<&Source>,
+        r: Range,
+        args: fmt::Arguments<'_>,
+        specifier_arg: &[u8],
+        import_kind: ImportKind,
+        note_args: fmt::Arguments<'_>,
+    ) {
+        self.add_resolve_error_with_notes(
+            source,
+            r,
+            args,
+            specifier_arg,
+            import_kind,
+            crate::Error::ModuleNotFound,
+            Box::new([range_data(None, Range::NONE, alloc_print(note_args))]),
+        )
+    }
+
     #[cold]
     pub fn add_range_error(&self, source: Option<&Source>, r: Range, text: &'static [u8]) {
         self.errors.update(|n| n + 1);

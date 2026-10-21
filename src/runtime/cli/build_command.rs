@@ -396,6 +396,7 @@ impl BuildCommand {
             } else {
                 options::AllowUnresolved::All
             };
+        this_transpiler.options.alias = ctx.bundler_options.alias.clone();
         this_transpiler.options.css_chunking = ctx.bundler_options.css_chunking;
         this_transpiler.options.css_target =
             crate::cli::arguments::css_target(&ctx.bundler_options.css_target);
