@@ -1402,7 +1402,7 @@ fn fetch_impl(
         // Only an upload has metadata to send.
         let metadata = credentials_with_options
             .metadata
-            .as_ref()
+            .as_deref()
             .filter(|_| sign_method == Method::PUT);
         let mut result = match credentials_with_options.credentials.sign_request::<false>(
             &SignOptions {

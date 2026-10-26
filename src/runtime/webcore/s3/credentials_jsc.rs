@@ -314,7 +314,7 @@ pub(crate) fn copy_options(options: JSValue, global: &JSGlobalObject) -> JsResul
 /// An upload sends one `x-amz-meta-*` header for each key, next to the headers
 /// `sign_request` makes and its `Content-Type`. With this many keys the HTTP
 /// client still builds the request without allocating for its headers.
-const MAX_METADATA_ENTRIES: usize = 238;
+pub(crate) const MAX_METADATA_ENTRIES: usize = 238;
 
 /// `opts.metadata`: the `x-amz-meta-*` headers of an upload. `None` when the
 /// property is not there or `undefined`, and none of them for `null`.
