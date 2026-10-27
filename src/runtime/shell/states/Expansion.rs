@@ -1,4 +1,5 @@
-//! Word expansion: tilde, variable, command substitution, brace, and glob.
+//! Word expansion: tilde, variable, command substitution, arithmetic, brace,
+//! and glob.
 //!
 //! If a word contains command substitution or glob expansion syntax then it
 //! needs to be evaluated at runtime — this state node walks the atom and
@@ -9,10 +10,12 @@ use crate::shell::interpreter::{
     EnvId, Interpreter, Node, NodeId, ShellExecEnv, StateKind, VarArgv, log,
 };
 use crate::shell::io::{IO, OutKind};
+use crate::shell::states::assigns::AssignCtx;
 use crate::shell::states::base::Base;
 use crate::shell::states::script::Script;
 use crate::shell::yield_::Yield;
-use crate::shell::{ExitCode, ShellErr};
+use crate::shell::{EnvStr, ExitCode, ShellErr};
+use bun_shell_parser::arith;
 
 pub(crate) struct Expansion<'a> {
     pub(crate) base: Base,
@@ -36,10 +39,15 @@ pub(crate) struct Expansion<'a> {
     /// (JS interpolation, quoted text, `$var`, command substitution) are data
     /// and must not change the expansion structure or broaden the glob.
     pub(crate) meta_offsets: Vec<u32>,
-    pub(crate) child_script: Option<NodeId>,
+    /// The node in flight: the `Script` of a `$(...)`, or the `Expansion` of
+    /// the expression of a `$((...))`.
+    pub(crate) child: Option<NodeId>,
     /// The atom is an assignment value (`A=v`, `export A=v`), so
     /// command-substitution output is not field split (POSIX 2.9.1).
     pub(crate) assign_ctx: bool,
+    /// The atom is the expression of a `$((...))`. What an expansion adds to
+    /// it is data: a number, see `arith::operand`.
+    pub(crate) arith: bool,
     /// Set when a `""`/`''` literal
     /// was seen so an *empty* expansion is still pushed as an argv word.
     /// Without this, `$unset` and `""` are indistinguishable in
@@ -60,12 +68,20 @@ pub enum ExpansionState {
         /// `"$(...)"`: no IFS splitting on its result.
         quoted: bool,
     },
+    /// The expression of a `$((...))` is being expanded.
+    Arith,
     Glob,
     BraceExpand,
     Done,
     /// The parent inspects this on
     /// `child_done(_, 1)` to print the message.
     Err(Box<ShellErr>),
+}
+
+/// An atom that [`Expansion::expand_simple_no_io`] leaves to a child node.
+enum Deferred<'s, 'ast> {
+    CmdSubst(&'s ast::CmdSubst<'ast>),
+    Arith(&'ast ast::Atom<'ast>),
 }
 
 #[derive(Default)]
@@ -100,8 +116,9 @@ impl<'a> Expansion<'a> {
             out: ExpansionOut::default(),
             current_out: Vec::new(),
             meta_offsets: Vec::new(),
-            child_script: None,
+            child: None,
             assign_ctx,
+            arith: false,
             has_quoted_empty: false,
             out_exit_code: 0,
         }))
@@ -123,7 +140,7 @@ impl<'a> Expansion<'a> {
                     me.state = ExpansionState::Walking;
                     continue;
                 }
-                ExpansionState::CmdSubst { .. } | ExpansionState::Glob => {
+                ExpansionState::CmdSubst { .. } | ExpansionState::Arith | ExpansionState::Glob => {
                     // Re-entered while a child is in flight.
                     return Yield::suspended();
                 }
@@ -156,7 +173,8 @@ impl<'a> Expansion<'a> {
                     ast::Atom::Simple(s) => s,
                     ast::Atom::Compound(c) => &c.atoms[me.word_idx as usize],
                 };
-                let Some(sub) = Self::expand_simple_no_io(
+                let start = me.current_out.len();
+                let Some(deferred) = Self::expand_simple_no_io(
                     &interp.envs[me.base.shell],
                     simple,
                     &mut me.current_out,
@@ -165,8 +183,27 @@ impl<'a> Expansion<'a> {
                     true,
                     &mut interp.var_argv,
                 ) else {
+                    if me.arith
+                        && !matches!(simple, ast::SimpleAtom::Text(_))
+                        && !Self::splice_arith_operand(me, start)
+                    {
+                        break;
+                    }
                     me.word_idx += 1;
                     continue;
+                };
+                let sub = match deferred {
+                    Deferred::CmdSubst(sub) => sub,
+                    // ── Arithmetic: the expression is a word of its own. Once
+                    //    it is expanded, `arith_expanded` evaluates it.
+                    Deferred::Arith(expression) => {
+                        me.state = ExpansionState::Arith;
+                        let shell = me.base.shell;
+                        let child = Expansion::init(interp, shell, expression, this, true);
+                        interp.as_expansion_mut(child).arith = true;
+                        interp.as_expansion_mut(this).child = Some(child);
+                        return Expansion::start(interp, child);
+                    }
                 };
                 // ── Command substitution: spawn a Script with stdout piped
                 //    into a fresh owned buffer.
@@ -185,8 +222,12 @@ impl<'a> Expansion<'a> {
                     },
                 };
                 let script = Script::init(interp, shell, sub.script, this, io);
-                interp.as_expansion_mut(this).child_script = Some(script);
+                interp.as_expansion_mut(this).child = Some(script);
                 return Script::start(interp, script);
+            }
+
+            if matches!(me.state, ExpansionState::Err(_)) {
+                continue;
             }
 
             // All sub-atoms expanded — post-process leading tilde then finish.
@@ -410,8 +451,8 @@ impl<'a> Expansion<'a> {
     }
 
     /// Appends the no-IO expansion of
-    /// one [`ast::SimpleAtom`] to `out`. Returns a `CmdSubst` so the
-    /// caller spawns a `Script` for it.
+    /// one [`ast::SimpleAtom`] to `out`. Returns a `CmdSubst` or an `Arith`,
+    /// which the caller runs a child node for.
     fn expand_simple_no_io<'s, 'ast>(
         shell: &ShellExecEnv,
         atom: &'s ast::SimpleAtom<'ast>,
@@ -420,7 +461,7 @@ impl<'a> Expansion<'a> {
         has_quoted_empty: &mut bool,
         expand_tilde: bool,
         var_argv: &mut VarArgv,
-    ) -> Option<&'s ast::CmdSubst<'ast>> {
+    ) -> Option<Deferred<'s, 'ast>> {
         match atom {
             ast::SimpleAtom::Text(txt) => out.extend_from_slice(txt),
             ast::SimpleAtom::QuotedEmpty => {
@@ -471,7 +512,8 @@ impl<'a> Expansion<'a> {
                     out.push(b'~');
                 }
             }
-            ast::SimpleAtom::CmdSubst(sub) => return Some(sub),
+            ast::SimpleAtom::CmdSubst(sub) => return Some(Deferred::CmdSubst(sub)),
+            ast::SimpleAtom::Arith(expression) => return Some(Deferred::Arith(*expression)),
         }
         None
     }
@@ -542,6 +584,9 @@ impl<'a> Expansion<'a> {
         child: NodeId,
         exit_code: ExitCode,
     ) -> Yield {
+        if matches!(interp.node(child).kind(), StateKind::Expansion) {
+            return Self::arith_expanded(interp, this, child, exit_code);
+        }
         // Child is a Script (command substitution). Its captured stdout lives
         // in the duped `ShellExecEnv` it ran in.
         debug_assert!(matches!(interp.node(child).kind(), StateKind::Script));
@@ -550,7 +595,7 @@ impl<'a> Expansion<'a> {
             {
                 let me = interp.as_expansion_mut(this);
                 me.state = ExpansionState::Done;
-                me.child_script = None;
+                me.child = None;
             }
             interp.deinit_node(child);
             let parent = interp.as_expansion(this).base.parent;
@@ -582,20 +627,94 @@ impl<'a> Expansion<'a> {
                 while hi > 0 && matches!(stdout[hi - 1], b' ' | b'\n' | b'\r' | b'\t') {
                     hi -= 1;
                 }
+                let start = me.current_out.len();
                 me.current_out.extend_from_slice(&stdout[..hi]);
                 // A quoted substitution that printed only NUL bytes expands to one empty word.
                 if had_nul && quoted {
                     me.has_quoted_empty = true;
                 }
+                if me.arith {
+                    Self::splice_arith_operand(me, start);
+                }
             } else {
                 Self::post_subshell_expansion(me, stdout);
             }
-            me.word_idx += 1;
-            me.state = ExpansionState::Walking;
-            me.child_script = None;
+            me.child = None;
+            if !matches!(me.state, ExpansionState::Err(_)) {
+                me.word_idx += 1;
+                me.state = ExpansionState::Walking;
+            }
         }
         interp.deinit_node(child);
         interp.envs.remove(this);
+        Yield::Next(this)
+    }
+
+    /// In the expression of a `$((...))`, what an expansion added to
+    /// `current_out` from `start` on is data. It stays if it is a number, in
+    /// parentheses if it has a sign. Anything else is the error of this word,
+    /// and `false`.
+    fn splice_arith_operand(me: &mut Expansion, start: usize) -> bool {
+        let continues = start > 0 && arith::is_number_char(me.current_out[start - 1]);
+        let operand: Vec<u8> = match arith::operand(&me.current_out[start..], continues) {
+            Ok(arith::Operand::Empty) => Vec::new(),
+            Ok(arith::Operand::Text(text)) => text.to_vec(),
+            Ok(arith::Operand::Signed(text)) => [b"(", text, b")"].concat(),
+            Err(err) => {
+                me.state = ExpansionState::Err(Box::new(ShellErr::Custom(err.message().into())));
+                return false;
+            }
+        };
+        me.current_out.truncate(start);
+        me.current_out.extend_from_slice(&operand);
+        true
+    }
+
+    /// The expression of a `$((...))` is expanded: its value is what the
+    /// `$((...))` adds to the word.
+    fn arith_expanded(
+        interp: &mut Interpreter,
+        this: NodeId,
+        child: NodeId,
+        exit_code: ExitCode,
+    ) -> Yield {
+        if exit_code != 0 {
+            let err = Self::take_err(interp, child);
+            interp.deinit_node(child);
+            let me = interp.as_expansion_mut(this);
+            me.child = None;
+            let Some(err) = err else {
+                // The script failed or was killed in a `$(...)` of the expression.
+                me.state = ExpansionState::Done;
+                let parent = me.base.parent;
+                return interp.child_done(parent, this, 1);
+            };
+            me.state = ExpansionState::Err(Box::new(err));
+            return Yield::Next(this);
+        }
+
+        let expression = Self::take_out(interp, child).buf;
+        interp.deinit_node(child);
+        let me = interp.nodes[this.idx()].as_expansion_mut();
+        me.child = None;
+        let value = arith::evaluate(
+            &expression,
+            &mut ShellVariables(&mut interp.envs[me.base.shell]),
+        );
+        match value {
+            Ok(value) => {
+                use std::io::Write as _;
+                let start = me.current_out.len();
+                let _ = write!(me.current_out, "{value}");
+                if !me.arith || Self::splice_arith_operand(me, start) {
+                    me.word_idx += 1;
+                    me.state = ExpansionState::Walking;
+                }
+            }
+            Err(err) => {
+                me.state = ExpansionState::Err(Box::new(ShellErr::Custom(err.message().into())));
+            }
+        }
         Yield::Next(this)
     }
 
@@ -679,7 +798,7 @@ impl<'a> Expansion<'a> {
 
     pub(crate) fn deinit(interp: &mut Interpreter, this: NodeId) {
         log!("Expansion {} deinit", this);
-        let child = interp.as_expansion_mut(this).child_script.take();
+        let child = interp.as_expansion_mut(this).child.take();
         if let Some(c) = child {
             interp.deinit_node(c);
         }
@@ -692,5 +811,25 @@ impl<'a> Expansion<'a> {
         out.out_exit_code = me.out_exit_code;
         out.has_quoted_empty = me.has_quoted_empty;
         out
+    }
+}
+
+/// The variables of a shell, as the expression of a `$((...))` reads and
+/// assigns them: where `$name` looks, and where `name=value` puts them.
+struct ShellVariables<'e, 'a>(&'e mut ShellExecEnv<'a>);
+
+impl arith::Variables for ShellVariables<'_, '_> {
+    fn get(&self, name: &[u8]) -> Option<Vec<u8>> {
+        self.0
+            .shell_env
+            .get(name)
+            .or_else(|| self.0.export_env.get(name))
+            .map(<[u8]>::to_vec)
+    }
+
+    fn set(&mut self, name: &[u8], value: i64) {
+        let label = EnvStr::init_ref_counted(name.into());
+        let value = EnvStr::init_ref_counted(value.to_string().into_bytes().into_boxed_slice());
+        self.0.assign_var(label, value, AssignCtx::Shell);
     }
 }

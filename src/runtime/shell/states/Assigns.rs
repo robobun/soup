@@ -3,6 +3,7 @@
 
 use crate::shell::ast;
 use crate::shell::interpreter::{EnvId, Interpreter, Node, NodeId};
+use crate::shell::io::IO;
 use crate::shell::states::base::Base;
 use crate::shell::states::expansion::Expansion;
 use crate::shell::yield_::Yield;
@@ -19,15 +20,18 @@ pub(crate) struct Assigns<'a> {
     pub node: &'a [ast::Assign<'a>],
     pub(crate) state: AssignsState,
     pub ctx: AssignCtx,
+    /// Where the error of a value that does not expand is written.
+    pub(crate) io: IO,
 }
 
-#[derive(Default)]
+#[derive(Default, strum::IntoStaticStr)]
 pub(crate) enum AssignsState {
     #[default]
     Idle,
     Expanding {
         idx: u32,
     },
+    WaitingWriteErr,
     Done,
 }
 
@@ -38,12 +42,14 @@ impl<'a> Assigns<'a> {
         node: &'a [ast::Assign<'a>],
         parent: NodeId,
         ctx: AssignCtx,
+        io: IO,
     ) -> NodeId {
         interp.alloc_node(Node::Assigns(Assigns {
             base: Base::new(parent, shell),
             node,
             state: AssignsState::Idle,
             ctx,
+            io,
         }))
     }
 
@@ -71,6 +77,7 @@ impl<'a> Assigns<'a> {
                     let child = Expansion::init(interp, shell, atom, this, true);
                     return Expansion::start(interp, child);
                 }
+                AssignsState::WaitingWriteErr => return Yield::suspended(),
                 AssignsState::Done => {
                     let parent = interp.as_assigns(this).base.parent;
                     return interp.child_done(parent, this, 0);
@@ -87,10 +94,12 @@ impl<'a> Assigns<'a> {
     ) -> Yield {
         // Child is always an Expansion.
         if exit_code != 0 {
+            let err = Expansion::take_err(interp, child);
             interp.deinit_node(child);
-            interp.as_assigns_mut(this).state = AssignsState::Done;
-            let parent = interp.as_assigns(this).base.parent;
-            return interp.child_done(parent, this, 1);
+            if let Some(err) = err {
+                return Self::write_failing_error(interp, this, format_args!("{}\n", err));
+            }
+            return Self::fail(interp, this, 1);
         }
 
         let out = Expansion::take_out(interp, child);
@@ -131,5 +140,61 @@ impl<'a> Assigns<'a> {
         );
 
         Yield::Next(this)
+    }
+
+    /// Nothing after the value that did not expand is assigned.
+    fn fail(interp: &mut Interpreter, this: NodeId, exit_code: ExitCode) -> Yield {
+        interp.as_assigns_mut(this).state = AssignsState::Done;
+        let parent = interp.as_assigns(this).base.parent;
+        interp.child_done(parent, this, exit_code)
+    }
+
+    /// Same shape as `For::write_failing_error`: an `.fd` stderr enqueues an
+    /// async write and parks in `WaitingWriteErr` (resumed by
+    /// `on_io_writer_chunk`); otherwise append to the captured stderr buffer
+    /// and finish with exit 1.
+    fn write_failing_error(
+        interp: &mut Interpreter,
+        this: NodeId,
+        args: core::fmt::Arguments<'_>,
+    ) -> Yield {
+        use crate::shell::io::OutKind;
+        use crate::shell::io_writer;
+        use std::io::Write as _;
+        let mut buf = Vec::new();
+        let _ = buf.write_fmt(args);
+        let me = interp.as_assigns_mut(this);
+        if let OutKind::Fd(fd) = &me.io.stderr {
+            me.state = AssignsState::WaitingWriteErr;
+            let child = io_writer::ChildPtr::new(this, io_writer::WriterTag::Assigns);
+            return fd.enqueue(child, &buf);
+        }
+        if let OutKind::Pipe(env) = interp.as_assigns(this).io.stderr {
+            interp.envs[env].buffered_stderr.extend_from_slice(&buf);
+        }
+        Self::fail(interp, this, 1)
+    }
+
+    /// IOWriter completion callback for the error message written in
+    /// `WaitingWriteErr`: on write failure finish with the errno as the exit
+    /// code, otherwise finish with exit code 1.
+    pub(crate) fn on_io_writer_chunk(
+        interp: &mut Interpreter,
+        this: NodeId,
+        _written: usize,
+        err: Option<bun_sys::SystemError>,
+    ) -> Yield {
+        if let Some(e) = err {
+            // Recover the positive errno (`to_shell_system_error` negated it).
+            let exit_code: ExitCode = e.errno.unsigned_abs() as ExitCode;
+            return Self::fail(interp, this, exit_code);
+        }
+        if matches!(interp.as_assigns(this).state, AssignsState::WaitingWriteErr) {
+            return Self::fail(interp, this, 1);
+        }
+        crate::shell::interpreter::unreachable_state(
+            "Assigns.onIOWriterChunk",
+            <&'static str>::from(&interp.as_assigns(this).state),
+        )
     }
 }
