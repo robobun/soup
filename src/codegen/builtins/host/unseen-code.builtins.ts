@@ -271,6 +271,7 @@ const nativeFiles = [
   "CallSite.cpp",
   "EventSourceBinding.cpp",
   "EventTarget.bind.ts",
+  "FileReaderBinding.cpp",
   "InternalForTesting.cpp",
   "InternalModuleRegistry.cpp",
   "IsolatedModuleCache.cpp",
