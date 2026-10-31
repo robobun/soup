@@ -10,7 +10,8 @@ use crate::shell::ShellErr;
 use crate::shell::builtin::{Arg, BadFlag, Builtin, Kind, split_flags};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{
-    Interpreter, NodeId, ShellTask, WorkPoolTask, shell_join_path, shell_resolve_operand,
+    Interpreter, NodeId, ShellTask, WorkPoolTask, reject_empty_path, shell_join_path,
+    shell_resolve_operand,
 };
 use crate::shell::yield_::Yield;
 
@@ -320,6 +321,8 @@ impl ShellCpTask {
     /// POSIX `cp` synopses
     /// (<https://man7.org/linux/man-pages/man1/cp.1p.html>), and says what to copy.
     fn resolve(&self) -> Result<ThreadIsolated<args::Cp<'static>>, Stop> {
+        reject_empty_path(&self.src, bun_sys::Tag::copyfile)?;
+        reject_empty_path(&self.tgt, bun_sys::Tag::copyfile)?;
         // We have to give an absolute path to our cp implementation for it to
         // work with cwd.
         let src = shell_resolve_operand(bun_sys::Tag::copyfile, &self.cwd_path, &self.src)?;
