@@ -1928,6 +1928,8 @@ impl Diff {
 pub struct PackageParseContext<'a> {
     link_workspace_packages: bool,
     runtime_auto_install: bool,
+    /// `--ignore-engines` is not set.
+    check_engines: bool,
     known_npm_aliases: &'a mut NpmAliasMap,
     workspace_root_name_hash: &'a mut PackageNameHash,
     workspace_root_version: &'a mut Box<[u8]>,
@@ -1962,6 +1964,7 @@ impl PackageManager {
         let ctx = PackageParseContext {
             link_workspace_packages: self.options.link_workspace_packages,
             runtime_auto_install: self.options.runtime_auto_install,
+            check_engines: self.options.do_.check_engines(),
             known_npm_aliases: &mut self.known_npm_aliases,
             workspace_root_name_hash: &mut self.workspace_root_name_hash,
             workspace_root_version: &mut self.workspace_root_version,
@@ -2036,13 +2039,22 @@ impl Package<u64> {
     ) -> crate::Result<()> {
         let parsed = Self::parse_json(source, log);
         let json = parsed.root;
-        let bump = bun_alloc::Arena::new();
-        if let Some(range) = json
-            .get(b"engines")
-            .and_then(|engines| engines.get(b"bun"))
-            .and_then(|bun| bun.as_string(&bump))
-        {
-            crate::engines::enforce_bun_range(range, path);
+        if ctx.check_engines {
+            let bump = bun_alloc::Arena::new();
+            if let Some(range) = json
+                .get(b"engines")
+                .and_then(|engines| engines.get(b"bun"))
+                .and_then(|bun| bun.as_string(&bump))
+            {
+                crate::engines::enforce_bun_range(range, path);
+            }
+            if let Some(dev_engines) = json.get(b"devEngines") {
+                crate::engines::enforce_dev_engines(
+                    &bun_install_types::dev_engines::DevEngines::parse(&dev_engines),
+                    path,
+                    false,
+                );
+            }
         }
         self.parse_with_json(lockfile, ctx, log, source, json, resolver, kind, features)
     }
