@@ -99,7 +99,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         entry_naming: _, compile_entry_point_name: _, force_node_env: _,
         ts_config: _,
         define: _, drop: _, drop_labels: _, bundler_feature_flags: _, asset_naming: _,
-        auto_import_jsx: _, jsx_preserve: _, allow_runtime: _,
+        auto_import_jsx: _, jsx_preserve: _, allow_runtime: _, runtime_hot: _,
         trim_unused_imports: _, ignore_dce_annotations: _, public_path: _, chunk_naming: _,
         source_map: _, minify_whitespace: _, minify_syntax: _, is_library: _, minify_identifiers: _,
         minify_restructure: _,
