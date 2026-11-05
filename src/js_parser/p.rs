@@ -244,6 +244,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) has_top_level_return: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
+    /// The source has `import.meta.hot`, the one expression that `Features::runtime_hot` prints differently.
+    pub(crate) names_import_meta_hot: bool,
     pub(crate) has_es_module_syntax: bool,
     pub(crate) top_level_await_keyword: bun_ast::Range,
     pub(crate) fn_or_arrow_data_parse: FnOrArrowDataParse,
@@ -9288,6 +9290,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_top_level_return: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,
+            names_import_meta_hot: false,
             has_es_module_syntax: false,
             top_level_await_keyword: bun_ast::Range::NONE,
             fn_or_arrow_data_parse,
