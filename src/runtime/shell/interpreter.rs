@@ -45,7 +45,7 @@ use crate::shell::io::IO;
 use crate::shell::io_writer;
 use crate::shell::ref_counted_str::RefCountedStr;
 use crate::shell::states::assigns::Assigns;
-use crate::shell::states::r#async::Async;
+use crate::shell::states::r#async::{Async, CaptureOwner};
 use crate::shell::states::base::Base;
 use crate::shell::states::binary::Binary;
 pub(crate) use crate::shell::states::cmd::Cmd;
@@ -84,7 +84,7 @@ pub(crate) use shell_log as log;
 /// Index into `Interpreter::nodes`.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct NodeId(pub(crate) u32);
+pub(crate) struct NodeId(pub(crate) u32);
 
 impl NodeId {
     /// Sentinel: "the parent is the Interpreter itself". The root `Script`
@@ -299,7 +299,12 @@ pub(crate) struct Interpreter<'a> {
     /// Copy of `ShellInterpreter::context`.
     context: Option<bun_jsc::ContextId>,
 
-    pub(crate) async_commands_executing: u32,
+    /// Background jobs (`list &`) that have not ended. The script ends after the last one.
+    jobs_running: u32,
+    /// One entry for each env whose jobs are still running.
+    job_scopes: Vec<JobScope>,
+    /// The last `ShellExecEnv::job_scope` given out. None is used twice.
+    last_job_scope: u32,
     pub(crate) loop_rounds: LoopRounds,
 
     /// Set by [`ShellInterpreter::take_failure`].
@@ -316,10 +321,14 @@ pub(crate) struct Interpreter<'a> {
     args: ShellArgs<'a>,
 }
 
-/// Rounds that the loops of the script, nested ones included, ran since one of them last
-/// gave the event loop a turn.
 #[derive(Default)]
-pub(crate) struct LoopRounds(u32);
+pub(crate) struct LoopRounds {
+    /// Rounds that the loops of the script, nested ones included, ran since one of them last
+    /// gave the event loop a turn.
+    since_yield: u32,
+    /// A loop asked for the event loop's turn since the last `job_start_begins`.
+    yielded_in_job_start: bool,
+}
 
 impl LoopRounds {
     /// Counts a round of a loop. True when the loop has to give the event loop a turn first
@@ -327,19 +336,34 @@ impl LoopRounds {
     /// thread for a millisecond or less at a time.
     pub(crate) fn should_yield(&mut self) -> bool {
         const ROUNDS_PER_YIELD: u32 = 128;
-        if self.0 >= ROUNDS_PER_YIELD {
-            self.0 = 0;
+        if self.since_yield >= ROUNDS_PER_YIELD {
+            self.since_yield = 0;
+            self.yielded_in_job_start = true;
             return true;
         }
-        self.0 += 1;
+        self.since_yield += 1;
         false
+    }
+
+    /// A job starts on the thread of the statement that launches it (`Yield::Job`).
+    pub(crate) fn job_start_begins(&mut self) {
+        self.yielded_in_job_start = false;
+    }
+
+    /// The job waits for something and its launcher goes on. If that something is the event
+    /// loop's turn that a loop of the job asked for, a loop around the launcher asks for one at
+    /// its next round too: otherwise a loop that launches loops would never give the thread up.
+    pub(crate) fn job_start_ends(&mut self) {
+        if core::mem::take(&mut self.yielded_in_job_start) {
+            self.since_yield = u32::MAX;
+        }
     }
 
     /// The event loop had its turn and the loop that asked for it goes on. The count starts
     /// again here as well: another loop of the same pipeline can have filled it in the meantime,
     /// and the resumed loop would wait once more for every time that happens.
     pub(crate) fn resumed(&mut self) {
-        self.0 = 0;
+        self.since_yield = 0;
     }
 }
 
@@ -537,16 +561,21 @@ impl ShellInterpreter {
                         cwd_fd,
                         loop_depth: 0,
                         loop_jump: None,
+                        background: false,
+                        job_scope: 0,
+                        capture_holds: 0,
                     },
                 },
                 event_loop,
                 owner: None,
                 context: None,
-                async_commands_executing: 0,
+                jobs_running: 0,
+                job_scopes: Vec::new(),
+                last_job_scope: 0,
                 loop_rounds: LoopRounds::default(),
                 failed: false,
                 killed_by: None,
-                // `async_cmd_done` finishes the script only after `on_root_child_done` sets `exit_code`.
+                // `job_done` finishes the script only after `on_root_child_done` sets `exit_code`.
                 exit_code: None,
                 var_argv: VarArgv {
                     event_loop,
@@ -918,21 +947,6 @@ impl<'a> Interpreter<'a> {
         false
     }
 
-    /// Inside an `&` command: not a foreground job.
-    pub(crate) fn in_background(&self, mut id: NodeId) -> bool {
-        while id != NodeId::INTERPRETER {
-            let node = self.node(id);
-            if node.kind() == StateKind::Async {
-                return true;
-            }
-            id = match node.base() {
-                Some(b) => b.parent,
-                None => return false,
-            };
-        }
-        false
-    }
-
     #[inline]
     pub(crate) fn node(&self, id: NodeId) -> &Node<'a> {
         &self.nodes[id.idx()]
@@ -958,9 +972,7 @@ impl<'a> Interpreter<'a> {
 
     /// Init + start a child state node for an `ast::Expr`. For `.subshell`,
     /// dupes the parent shell env first; all other variants share `shell`.
-    ///
-    /// Note: `Async` must NOT call this — `Async` restricts its child to
-    /// pipeline/cmd/if/condexpr and inits without starting (see `Async::next`).
+    /// `.async` launches a job, which is no child of `parent` (`launch_job`).
     pub(crate) fn spawn_expr(
         &mut self,
         shell: EnvId,
@@ -993,10 +1005,144 @@ impl<'a> Interpreter<'a> {
                     }
                 }
             }
-            ast::Expr::Async(e) => Async::init(self, shell, *e, parent, io),
+            ast::Expr::Async(list) => return self.launch_job(shell, *list, parent, io),
         };
         let y = self.start_node(child);
         (Some(child), y)
+    }
+
+    /// `list &`: start `list` as a job and let `launcher` go on (`Yield::Job`).
+    ///
+    /// The job gets what a subshell gets, now: a copy of the env, so that the
+    /// `cd`, the assignments and the loop variable of the launcher are the ones
+    /// at the `&`. Its stdin is empty, as in a shell without job control.
+    fn launch_job(
+        &mut self,
+        shell: EnvId,
+        list: &'a ast::Expr<'a>,
+        launcher: NodeId,
+        io: IO,
+    ) -> (Option<NodeId>, Yield) {
+        let io = IO {
+            stdin: crate::shell::io::InKind::Ignore,
+            stdout: io.stdout,
+            stderr: io.stderr,
+        };
+        let mut env = match self.envs[shell].dupe_for_subshell() {
+            Ok(env) => env,
+            Err(e) => return (None, Yield::Throw(launcher, ShellErr::new_sys(&e))),
+        };
+        env.background = true;
+        // As in bash, and as for the members of a pipeline: a simple command is
+        // still in the loops around it, so `break &` says nothing (and breaks
+        // nothing, the loop being the launcher's). A compound job starts outside.
+        if !matches!(
+            list,
+            ast::Expr::Cmd(_) | ast::Expr::Assign(_) | ast::Expr::Pipeline(_)
+        ) {
+            env.loop_depth = 0;
+        }
+
+        let capture = self.capture_owner(launcher);
+        if let Some(owner) = capture {
+            self.envs[owner.env].capture_holds += 1;
+        }
+
+        let scope = &mut self.envs[shell].job_scope;
+        if *scope == 0 {
+            self.last_job_scope += 1;
+            *scope = self.last_job_scope;
+        }
+        let scope = *scope;
+        match self.job_scopes.iter_mut().find(|s| s.id == scope) {
+            Some(entry) => entry.running += 1,
+            None => self.job_scopes.push(JobScope {
+                id: scope,
+                running: 1,
+                waiter: None,
+            }),
+        }
+        self.jobs_running += 1;
+
+        let job = Async::init(self, env, list, io, scope, capture);
+        (None, Yield::Job { job, launcher })
+    }
+
+    /// The `$( )` that `id` runs in, if any: the owner of the buffer that the
+    /// captured output of a job launched by `id` goes to.
+    fn capture_owner(&self, mut id: NodeId) -> Option<CaptureOwner> {
+        while id != NodeId::INTERPRETER {
+            let parent = match self.node(id) {
+                // A job is a root, and what it launches writes where it writes.
+                Node::Async(job) => return job.capture,
+                Node::Script(script) => {
+                    let parent = script.base.parent;
+                    if parent != NodeId::INTERPRETER
+                        && matches!(self.node(parent), Node::Expansion(_))
+                    {
+                        return Some(CaptureOwner {
+                            env: script.base.shell,
+                            collector: parent,
+                        });
+                    }
+                    parent
+                }
+                node => node.base()?.parent,
+            };
+            id = parent;
+        }
+        None
+    }
+
+    /// `wait` in the env with this `scope` goes on when the jobs of the env
+    /// have ended. False when there are none to wait for.
+    pub(crate) fn park_wait(&mut self, scope: u32, cmd: NodeId) -> bool {
+        match self.job_scopes.iter_mut().find(|s| s.id == scope) {
+            Some(entry) => {
+                entry.waiter = Some(cmd);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A job ended. This is the only place that continues what waited for it,
+    /// and at most one thing did: the `wait` of the env that launched it, the
+    /// `$( )` around it, or the end of the script.
+    pub(crate) fn job_done(&mut self, scope: u32, capture: Option<CaptureOwner>) -> Yield {
+        self.jobs_running -= 1;
+
+        let scopes = &mut self.job_scopes;
+        let waiter = scopes.iter().position(|s| s.id == scope).and_then(|i| {
+            scopes[i].running -= 1;
+            if scopes[i].running > 0 {
+                return None;
+            }
+            scopes.swap_remove(i).waiter
+        });
+        // The `$( )` whose last job this was, if its script is done and it waits for the jobs.
+        // While a `wait` of that script is parked the script is not done, so not both are set.
+        let collector = capture.filter(|owner| {
+            // The `$( )` is not done before its last job is (`Expansion::child_done`),
+            // so the env that it owns is there.
+            let env = &mut self.envs[owner.env];
+            env.capture_holds -= 1;
+            env.capture_holds == 0 && Expansion::waits_for_jobs(self, owner.collector)
+        });
+
+        if let Some(cmd) = waiter
+            && crate::shell::builtins::wait::is_parked(self, cmd, scope)
+        {
+            debug_assert!(collector.is_none());
+            return crate::shell::builtin::Builtin::done(self, cmd, 0);
+        }
+        if let Some(owner) = collector {
+            return Expansion::jobs_done(self, owner.collector);
+        }
+        match self.exit_code {
+            Some(exit_code) if self.jobs_running == 0 => Yield::Finish(exit_code),
+            _ => Yield::done(),
+        }
     }
 
     /// Run the per-state cleanup, then recycle the slot.
@@ -1007,15 +1153,19 @@ impl<'a> Interpreter<'a> {
         if id == NodeId::NONE || id == NodeId::INTERPRETER {
             return;
         }
-        // NOTE: keep in sync with shell_state_dispatch! table (irregular Async/Free arms keep this hand-rolled for v1).
+        // NOTE: keep in sync with shell_state_dispatch! table (the irregular Free arm keeps this hand-rolled for v1).
         match self.nodes[id.idx()].kind() {
             StateKind::Stmt => Stmt::deinit(self, id),
             StateKind::Binary => Binary::deinit(self, id),
             StateKind::Pipeline => Pipeline::deinit(self, id),
             StateKind::Expansion => Expansion::deinit(self, id),
-            StateKind::Async => return, // Freed by `async_cmd_done`.
-            StateKind::Script
-            | StateKind::Cmd
+            StateKind::Async => Async::deinit(self, id),
+            // The env of a `$( )` drops after its script: not before the jobs that write into
+            // its buffers are done.
+            StateKind::Script => {
+                debug_assert_eq!(self.envs[self.as_script(id).base.shell].capture_holds, 0)
+            }
+            StateKind::Cmd
             | StateKind::Assign
             | StateKind::IfClause
             | StateKind::ForClause
@@ -1030,24 +1180,20 @@ impl<'a> Interpreter<'a> {
     // ── root (Interpreter-as-parent) ───────────────────────────────────────
 
     fn on_root_child_done(&mut self, child: NodeId, exit_code: ExitCode) -> Yield {
-        // Only `Script` can be a direct child of the interpreter.
+        // A job whose list could not start (`fail`).
+        if matches!(self.nodes[child.idx()], Node::Async(_)) {
+            return Async::finish(self, child);
+        }
+        // Besides a job, only the root `Script` is a direct child of the interpreter.
         debug_assert!(matches!(self.nodes[child.idx()], Node::Script(_)));
         log!("Interpreter script finish {}", exit_code);
         self.free_node(child);
         self.exit_code = Some(exit_code);
-        if self.async_commands_executing == 0 {
+        if self.jobs_running == 0 {
             return Yield::Finish(exit_code);
         }
+        // `job_done` finishes the script after the last job.
         Yield::suspended()
-    }
-
-    pub(crate) fn async_cmd_done(&mut self, async_id: NodeId) -> Yield {
-        self.free_node(async_id);
-        self.async_commands_executing -= 1;
-        match self.exit_code {
-            Some(exit) if self.async_commands_executing == 0 => Yield::Finish(exit),
-            _ => Yield::done(),
-        }
     }
 
     #[inline]
@@ -1214,8 +1360,9 @@ impl ShellInterpreter {
         self.resume(|interp| {
             interp.owner = Some(ShellInterpreterPtr::new(self));
             interp.context = self.context.get();
-            let crate::shell::io::InKind::Fd(stdin) = &interp.root_io.stdin;
-            stdin.set_interp(interp.owner());
+            if let crate::shell::io::InKind::Fd(stdin) = &interp.root_io.stdin {
+                stdin.set_interp(interp.owner());
+            }
             let (ast, io) = (interp.args.0.script_ast.get(), interp.root_io.clone());
             let root = Script::init(interp, EnvId::ROOT, ast, NodeId::INTERPRETER, io);
             Script::start(interp, root)
@@ -1330,8 +1477,10 @@ impl ShellInterpreter {
             // say, on which a builtin would wait forever) and the pipes between
             // pipeline members, which a descendant of a killed member can keep
             // open. Collected first, because what follows frees nodes.
-            let crate::shell::io::InKind::Fd(stdin) = &interp.root_io.stdin;
-            let mut inputs: Vec<Rc<IOReader>> = vec![Rc::clone(stdin)];
+            let mut inputs: Vec<Rc<IOReader>> = Vec::new();
+            if let crate::shell::io::InKind::Fd(stdin) = &interp.root_io.stdin {
+                inputs.push(Rc::clone(stdin));
+            }
             for node in &interp.nodes {
                 let Node::Cmd(cmd) = node else {
                     continue;
@@ -1683,6 +1832,23 @@ pub(crate) struct ShellExecEnv<'a> {
     /// The sequencing states between the two finish early on it (see
     /// `Interpreter::interrupted`).
     pub(crate) loop_jump: Option<LoopJump>,
+    /// The env of a job (`list &`), or a copy made inside one. What runs in it is
+    /// not a foreground child, and a `$( )` in it does not read the script's stdin.
+    pub(crate) background: bool,
+    /// Names the jobs this env launched, for `wait`. 0 until it launches one.
+    pub(crate) job_scope: u32,
+    /// Jobs launched inside the `$( )` that owns this env and still running. They
+    /// write into its buffers, so the `$( )` is not done before they are
+    /// (`Expansion::child_done`).
+    pub(crate) capture_holds: u32,
+}
+
+/// The running jobs of one env. See `ShellExecEnv::job_scope`.
+struct JobScope {
+    id: u32,
+    running: u32,
+    /// The `Cmd` of a `wait` that is waiting for them.
+    waiter: Option<NodeId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1793,10 +1959,13 @@ impl<'a> ShellExecEnv<'a> {
             // a `break` from in here. `$( )` and a pipeline member are still in
             // their loops and `break` ends what is left of them. As in bash,
             // `( )` starts out of any loop, so `break` there only warns:
-            // `Subshell` takes it out again, and so does `Pipeline` with a
-            // member that is a compound command.
+            // `Subshell` takes it out again, and so do `Pipeline` with a
+            // member and `launch_job` with a job that is a compound command.
             loop_depth: self.loop_depth,
             loop_jump: None,
+            background: self.background,
+            job_scope: 0,
+            capture_holds: 0,
         }))
     }
 

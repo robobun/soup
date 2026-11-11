@@ -450,7 +450,7 @@ impl<'a> Cmd<'a> {
         // Convert shell IO → subprocess stdio.
         me.io.to_subproc_stdio(&mut spawn_args.stdio, shellio);
 
-        spawn_args.foreground = !interp.in_background(this);
+        spawn_args.foreground = !env.background;
 
         // Apply file/`2>&1` redirects on
         // top of the IO-derived stdio.

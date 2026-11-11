@@ -14,6 +14,7 @@ use crate::shell::io_reader::IOReader;
 use crate::shell::io_writer::{ChildPtr, IOWriter, on_io_writer_chunk};
 use crate::shell::states::cmd::{Cmd, JsRedirect};
 use crate::shell::states::pipeline::Pipeline;
+use crate::shell::states::stmt::Stmt;
 use crate::shell::{ExitCode, ShellErr};
 
 /// A "continuation" of the shell interpreter. Shell state-machine functions
@@ -40,6 +41,12 @@ pub(crate) enum Yield {
         // subsystem (IOWriter/IOReader/Builtin); converted to a JS error at
         // the throw boundary.
         err: Option<bun_sys::SystemError>,
+    },
+    /// `list &`: start `job` now. `launcher`, the statement that holds the `&`, goes on as soon
+    /// as the job waits for something or is done (`Stmt::job_launched`).
+    Job {
+        job: NodeId,
+        launcher: NodeId,
     },
     /// Execution is waiting on async IO (epoll/kqueue/IOCP). The caller's task
     /// callback will resume by calling `.run()` again later.
@@ -114,7 +121,8 @@ impl Yield {
 
         // A pipeline starts multiple "threads" of execution (`cmd1 | cmd2 | cmd3`).
         // We start cmd1, return to the pipeline, start cmd2, etc. — so we keep
-        // a small stack of pipeline NodeIds to resume.
+        // a small stack of pipeline NodeIds to resume. A statement that launched
+        // a job (`cmd &`) is on it as well, and goes on the same way.
         let mut pipeline_stack: Vec<NodeId> = Vec::new();
         let mut rejection = None;
 
@@ -142,6 +150,11 @@ impl Yield {
                     written,
                     err,
                 } => interp.with_mut(|interp| on_io_writer_chunk(interp, child, written, err)),
+                Yield::Job { job, launcher } => interp.with_mut(|interp| {
+                    pipeline_stack.push(launcher);
+                    interp.loop_rounds.job_start_begins();
+                    interp.start_node(job)
+                }),
                 Yield::Failed(id) => interp.fail(id, &mut rejection),
                 // `with_mut` panics after `finish`.
                 Yield::Suspended | Yield::Done if pipeline_stack.is_empty() => break,
@@ -177,6 +190,11 @@ impl Yield {
         pipeline_stack: &mut Vec<NodeId>,
     ) -> Option<Yield> {
         while let Some(&id) = pipeline_stack.last() {
+            if !matches!(interp.node(id).kind(), StateKind::Pipeline) {
+                pipeline_stack.pop();
+                interp.loop_rounds.job_start_ends();
+                return Some(Stmt::job_launched(interp, id));
+            }
             if Pipeline::is_starting_cmds(interp, id) {
                 return Some(interp.next_node(id));
             }

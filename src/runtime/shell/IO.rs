@@ -47,6 +47,8 @@ impl IO {
 #[derive(Clone)]
 pub(crate) enum InKind {
     Fd(std::rc::Rc<IOReader>),
+    /// Empty: the stdin of a job (`list &`).
+    Ignore,
 }
 
 /// Write to a file descriptor (via `IOWriter`), tee into a captured buffer,
@@ -62,12 +64,14 @@ impl InKind {
     fn memory_cost(&self) -> usize {
         match self {
             InKind::Fd(r) => r.memory_cost(),
+            InKind::Ignore => 0,
         }
     }
 
     fn to_subproc_stdio(&self) -> Stdio {
         match self {
             InKind::Fd(r) => Stdio::Fd(r.fd()),
+            InKind::Ignore => Stdio::Ignore,
         }
     }
 }

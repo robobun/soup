@@ -12,7 +12,7 @@ use crate::shell::ast;
 use crate::shell::builtins::batch::Batch;
 use crate::shell::builtins::{
     basename, break_continue, cat, cd, cp, dirname, echo, exit, export, head_tail, ls, mkdir, mv,
-    pwd, rm, seq, sort_uniq, touch, wc, which, yes,
+    pwd, rm, seq, sort_uniq, touch, wait, wc, which, yes,
 };
 use crate::shell::interpreter::{
     EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode, shell_openat,
@@ -50,6 +50,10 @@ pub(crate) enum State {
     HeadTail(Box<head_tail::Common>),
     Mv(mv::Mv),
     SortUniq(Box<sort_uniq::Common>),
+    /// Parked until the jobs of this `ShellExecEnv::job_scope` are done.
+    Wait {
+        parked_on: u32,
+    },
     Wc(Box<wc::Wc>),
     Which {
         args: Args,
@@ -102,6 +106,7 @@ shell_builtins! {
     Break    "break"    |interp, cmd, args| break_continue::start(interp, cmd, args, Kind::Break),
     Continue "continue" |interp, cmd, args| break_continue::start(interp, cmd, args, Kind::Continue),
     Export   "export"   export::start,
+    Wait     "wait"     wait::start,
     Cat      "cat"      cat::start,
     Mv       "mv"       mv::start,
     Rm       "rm"       rm::start,
@@ -293,6 +298,7 @@ impl BuiltinInput {
         match ik {
             // `Rc::clone` bumps the IOReader refcount.
             InKind::Fd(r) => BuiltinInput::Fd(Rc::clone(r)),
+            InKind::Ignore => BuiltinInput::Ignore,
         }
     }
 }
@@ -716,7 +722,7 @@ impl Builtin {
                 which::print(interp, cmd, args, missing)
             }
             (State::Yes(_), None) => yes::write(interp, cmd),
-            (State::Idle | State::Mv(_), _) => Yield::suspended(),
+            (State::Idle | State::Mv(_) | State::Wait { .. }, _) => Yield::suspended(),
         }
     }
 }
