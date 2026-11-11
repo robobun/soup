@@ -39,8 +39,6 @@ impl ShellLoopYieldTask {
                 owner.enqueue_task_after_yield(bun_jsc::Task::from_boxed(task));
             }
             EventLoopHandle::Mini(mini) => {
-                // The mini loop only polls when no task is queued, and this one always is.
-                mini.loop_.tick_without_idle();
                 mini.inbox.post_intrusive(task, |this| &mut this.mini_task);
             }
         }
@@ -63,6 +61,12 @@ impl MiniTask for ShellLoopYieldTask {
         let interp = unsafe { &*self.interp };
         let node = self.node;
         drop(self);
+        // The mini loop only polls when no task is queued, and a loop always has this one
+        // queued. So the poll is here, at the top of a task: inside `enqueue` it ran the I/O
+        // callbacks, and the loops that they resume, in the middle of the loop that yields.
+        if let crate::shell::interpreter::EventLoopHandle::Mini(mini) = interp.event_loop {
+            mini.loop_.tick_without_idle();
+        }
         interp.loop_round_resumed();
         interp.next_node(node).run(interp);
     }

@@ -101,7 +101,6 @@ pub mod task_tag {
         HTTPSServerDeinit,
         DebugHTTPServerDeinit,
         DebugHTTPSServerDeinit,
-        ShellAsync,
         ShellCondExprStatTask,
         ShellCpTask,
         ShellGlobTask,

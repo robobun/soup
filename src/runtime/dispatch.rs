@@ -98,7 +98,6 @@ use crate::shell::dispatch_tasks::{ShellCondExprStatTask, ShellGlobTask, ShellRm
 use crate::shell::interpreter::PoolTask;
 use crate::shell::io_reader::IOReader as ShellIoReader;
 use crate::shell::io_writer::IOWriter as ShellIoWriter;
-use crate::shell::states::r#async::ShellAsyncTask;
 use crate::shell::subproc::{PipeReader as ShellPipeReader, ShellSubprocess};
 
 use crate::socket::DeferredWriteCompletion;
@@ -411,8 +410,7 @@ pub(crate) fn run_task(
         task_tag::CppTask => payload!(task, CppTask).run(global)?,
 
         // ── shell interpreter (cold — hoisted to `run_task_cold`) ────────
-        task_tag::ShellAsync
-        | task_tag::ShellCondExprStatTask
+        task_tag::ShellCondExprStatTask
         | task_tag::ShellCpTask
         | task_tag::ShellTouchTask
         | task_tag::ShellMkdirTask
@@ -657,7 +655,6 @@ fn run_task_cold(task: Task) {
 
     match task.tag() {
         // ── shell interpreter ────────────────────────────────────────────
-        task_tag::ShellAsync => shell_dispatch!(ShellAsyncTask),
         task_tag::ShellCondExprStatTask => shell_dispatch!(PoolTask<ShellCondExprStatTask>),
         task_tag::ShellCpTask => shell_dispatch!(ShellCpTask),
         task_tag::ShellTouchTask => shell_dispatch!(PoolTask<ShellTouchTask>),
@@ -688,7 +685,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 80,
+    task_tag::COUNT == 79,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1487,7 +1484,6 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::ServerAllConnectionsClosedTask => {
             release_in!([Serve], ServerAllConnectionsClosedTask)
         }
-        task_tag::ShellAsync => release_in!([Shell], ShellAsyncTask),
         task_tag::ShellCondExprStatTask => release_in!([Shell], PoolTask<ShellCondExprStatTask>),
         task_tag::ShellCpTask => release_in!([Shell], ShellCpTask),
         task_tag::ShellGlobTask => release_in!([Shell], PoolTask<ShellGlobTask>),
