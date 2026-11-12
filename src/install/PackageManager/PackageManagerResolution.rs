@@ -103,6 +103,7 @@ impl PackageManager {
     }
 
     pub(crate) fn verify_resolutions(&mut self, log_level: LogLevel) {
+        super::enqueue::refuse_exotic_subdependencies(self);
         let lockfile = &self.lockfile;
         let resolutions_lists: &IdSlice<PackageID, ResolutionSlice> =
             lockfile.packages.items_resolutions();
