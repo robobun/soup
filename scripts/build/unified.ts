@@ -169,6 +169,8 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/highway_zstd_stages.cpp",
   // The highway TU of the DEFLATE decoders — same reason.
   "src/jsc/bindings/highway_inflate.cpp",
+  // The highway TU of BLAKE3: same reason.
+  "src/jsc/bindings/highway_blake3.cpp",
   // Declares its own minimal CGRect/kCFStringEncodingUTF8/kCFNumberDoubleType
   // so it doesn't pull a CoreGraphics load command; bundled with files that
   // include the real CF headers those names become ambiguous.

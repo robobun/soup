@@ -1978,6 +1978,12 @@ export const fileOverrides: FileOverride[] = [
     desc: "Defines the C functions that trimming cuts to remove TLS",
   },
   {
+    file: "src/jsc/bindings/highway_blake3.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernel runs over every byte that BLAKE3 hashes, from two kilobytes up.",
+  },
+  {
     file: "src/jsc/bindings/highway_brotli.cpp",
     extraFlags: ["-O2"],
     when: c => c.debug,
