@@ -37,6 +37,7 @@ const windowsCrates = ["bun_iocp", "bun_malloc"];
 const crates = [
   "bun_aot",
   "bun_base64",
+  "bun_blake3",
   "bun_brotli",
   "bun_builtin_sources",
   "bun_bundler",
