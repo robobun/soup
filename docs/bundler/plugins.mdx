@@ -378,6 +378,8 @@ const result = await Bun.build({
 });
 ```
 
+A plugin that writes files of its own into `outdir` writes them in `onEnd()`. With [`clean: true`](/bundler#clean), Bun removes from `outdir` what the bundle does not have, after it has written the bundle and before it calls `onEnd()`. A file that a plugin wrote there in `setup()`, `onStart()`, `onResolve()` or `onLoad()` is gone by then.
+
 ### onDispose
 
 ```ts

@@ -607,6 +607,8 @@ _bun_build_completion() {
         '--outfile[Write the output to a specific file (default: stdout)]:outfile' \
         '--outdir[Write the output to a directory (required for splitting)]:outdir' \
         '--development[Set NODE_ENV=development. The default is production]' \
+        '--clean[Remove from --outdir what this build does not write]' \
+        '--no-clean[Turn --clean off]' \
         '--minify[Minify syntax, whitespace and identifiers]' \
         '--minify-whitespace[Remove unneeded whitespace]' \
         '--minify-syntax[Transform code to use less syntax]' \
