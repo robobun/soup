@@ -1284,6 +1284,7 @@ impl JSBundleCompletionTask {
 
         let mut bv2 = BundleV2::init(transpiler, None, heap, event_loop, worker_pool, heap);
         bv2.plugins = plugins;
+        bv2.clean.clone_from(&config.clean);
         bv2.recheck_unresolved_imports = self.watch_inputs.is_some();
         bv2.plugin_context = self.context;
         bv2.completion = Some(completion);

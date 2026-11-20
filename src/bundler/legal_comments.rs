@@ -9,7 +9,7 @@ use bun_hash::{FxHashMap, FxHashSet};
 use crate::options::{Loader, OutputFile, OutputFileData, OutputFileInit, OutputKind};
 use crate::source_map::SidecarLink;
 
-const EXTENSION: &[u8] = b".LEGAL.txt";
+pub(crate) const EXTENSION: &[u8] = b".LEGAL.txt";
 
 struct ThirdPartyEntry<'a> {
     package_paths: Vec<&'a [u8]>,
