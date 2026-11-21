@@ -126,7 +126,7 @@ Uncaught exceptions and unhandled rejections go to the `onError` of the graph in
 
 The global object, `globalThis` properties, plugins and native addons are shared by every graph and the host. So is `process`, unless you replace it through `globals`. `ModuleGraph` separates instances of an app you trust from each other. It isn't a security sandbox.
 
-- Listeners that a graph adds to something the host owns outlive `dispose()`. That includes signal, `process.stdin` and `'exit'` listeners on the shared `process`, and listeners on an emitter the host passed in.
+- Listeners that a graph adds to something the host owns outlive `dispose()`. That includes signal, `process.stdin` and `'exit'` listeners on the shared `process`, listeners on the global object such as `addEventListener("unhandledrejection", ...)`, and listeners on an emitter the host passed in.
 - `http.globalAgent` and `https.globalAgent` are shared. A request a graph makes without an `agent` uses a connection that isn't the graph's: `dispose()` doesn't close it, and it keeps the process running like any connection of the host's.
 - The channels of `node:diagnostics_channel` are shared. A graph's subscriber hears what the host and other graphs publish, and stays subscribed after `dispose()`.
 - In `bun test`, `mock.module()` applies to what a graph loads afterwards. A graph that already loaded the module keeps the instance it has.
