@@ -10,6 +10,7 @@ import { describe, expect, test } from "bun:test";
 describe("S3Client static method argument validation", () => {
   const staticCases = [
     ["presign", "Expected an S3 file or a path to presign", []],
+    ["presignPost", "Expected an S3 file or a path to presign a POST to", []],
     ["unlink", "Expected an S3 file or a path to delete", []],
     ["write", "Expected an S3 file or a path to upload to", ["data"]],
     ["copy", "Expected an S3 file or a path to copy", ["destination"]],
@@ -44,7 +45,7 @@ describe("S3Client static method argument validation", () => {
 test("S3File.prototype inherits from Blob.prototype", () => {
   const prototype = Object.getPrototypeOf(Bun.s3.file("key"));
   expect(Object.getPrototypeOf(prototype)).toBe(Blob.prototype);
-  expect(Object.getOwnPropertyNames(prototype).sort()).toEqual(["bucket", "copyTo", "presign", "stat"]);
+  expect(Object.getOwnPropertyNames(prototype).sort()).toEqual(["bucket", "copyTo", "presign", "presignPost", "stat"]);
 });
 
 test("S3File.prototype[Symbol.toStringTag] is read-only and not enumerable", () => {
@@ -67,6 +68,7 @@ describe("S3Client instance method argument validation", () => {
 
   const instanceCases = [
     ["presign", "Expected a path to presign"],
+    ["presignPost", "Expected a path to presign a POST to"],
     ["copy", "Expected a path to copy"],
     ["exists", "Expected a path to check if it exists"],
     ["size", "Expected a path to check the size of"],
