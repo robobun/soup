@@ -724,6 +724,8 @@ describe("@types/bun integration test", () => {
       // globals.d.ts does not declare these.
       ...["toJSON", "length", "[Symbol.iterator]"].map(it => `FormData.bind.ts: new FormData().${it} is not published`),
       "FormData.bind.ts: FormData.from is not published",
+      // One signature for both constructors of the schema, so that `new Glob(stringOrList)` checks.
+      "Glob.bind.ts: new Glob(pattern: string | readonly string[]): Glob: pattern takes string, not string | readonly string[], or patterns takes string[], not string | readonly string[]",
       // globals.d.ts does not declare it.
       "GlobalScope.bind.ts: dispatchEvent is not published",
       // An S3File is a Blob with more members, which C++ adds and no schema describes.
