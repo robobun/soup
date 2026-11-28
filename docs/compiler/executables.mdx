@@ -489,6 +489,8 @@ bun build --compile --compile-autoload-package-json ./app.ts --outfile myapp
 bun build --compile --compile-autoload-tsconfig --compile-autoload-package-json ./app.ts --outfile myapp
 ```
 
+Without `--compile-autoload-package-json`, `findPackageJSON()` of `node:module` still finds a `package.json` on disk by a path and by the name of a package. It does not find a package by the package's own name from a file inside of it, and a `package.json` that does not parse is not an error.
+
 ### Disabling config loading at runtime
 
 To disable `.env` or `bunfig.toml` loading for deterministic execution:

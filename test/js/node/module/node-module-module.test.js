@@ -1,8 +1,25 @@
 import "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, bunRun, isWindows, normalizeBunSnapshot, ospath, tempDir } from "harness";
-import Module, { _nodeModulePaths, builtinModules, createRequire, isBuiltin, wrap } from "module";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  isASAN,
+  isLinux,
+  isWindows,
+  nodeExeAtLeast,
+  normalizeBunSnapshot,
+  ospath,
+  tempDir,
+} from "harness";
+import Module, { _nodeModulePaths, builtinModules, createRequire, findPackageJSON, isBuiltin, wrap } from "module";
+import { once } from "node:events";
+import * as moduleNamespace from "node:module";
+import os from "node:os";
+import { pathToFileURL } from "node:url";
+import util from "node:util";
+import { Worker } from "node:worker_threads";
 import path from "path";
 import storesThatEndInADefinition from "../../bun/jsc/stores-that-end-in-a-definition-fixture.js";
 
@@ -43,6 +60,496 @@ describe.concurrent("node-module-module", () => {
     // The path is converted to a string, an argument that was not passed included.
     expect(Module._stat()).toBe(-1);
     expect(Module._stat(undefined)).toBe(-1);
+  });
+
+  describe("findPackageJSON", () => {
+    test("is one function, however the module is reached", () => {
+      expect({ type: typeof findPackageJSON, name: findPackageJSON.name, length: findPackageJSON.length }).toEqual({
+        type: "function",
+        name: "findPackageJSON",
+        length: 1,
+      });
+      expect(Object.getOwnPropertyDescriptor(Module, "findPackageJSON")).toEqual({
+        value: findPackageJSON,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect(moduleNamespace.findPackageJSON).toBe(findPackageJSON);
+      expect(moduleNamespace.default.findPackageJSON).toBe(findPackageJSON);
+      expect(Module.Module.findPackageJSON).toBe(findPackageJSON);
+      expect(require("node:module").findPackageJSON).toBe(findPackageJSON);
+      expect(createRequire(import.meta.url)("module").findPackageJSON).toBe(findPackageJSON);
+      expect(process.getBuiltinModule("node:module").findPackageJSON).toBe(findPackageJSON);
+    });
+
+    // The cases of Node.js itself are test/js/node/test/parallel/test-find-package-json.js.
+
+    // find-package-json-fixture.cjs prints what each of its calls answers or throws: the class, the code, the message
+    // and the properties. Node.js v26.12.1, the version that Bun reports, wrote the file that this compares with, on
+    // Linux: on another system the paths, one message and what a file system makes of the case of a name are different.
+    const differential = path.join(import.meta.dir, "find-package-json-fixture.cjs");
+    const recorded = path.join(import.meta.dir, "find-package-json-fixture.node-v26.12.1.txt");
+    const whereBunDiffers = {
+      // Node.js reads a `package.json` with its own parser. Here the manifest is the one that `import` uses, and
+      // Bun's resolver takes comments, a comma at the end, text after the end, an empty file, UTF-16, and a "name"
+      // or a "type" that is no string.
+      "manifest comment: path": "=> <root>/manifests/comment/package.json",
+      "manifest comment: bare m": "=> <root>/manifests/node_modules/m/package.json",
+      "manifest comment: bare zz":
+        "!! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/comment/f.js",
+      "manifest empty: path": "=> <root>/manifests/empty/package.json",
+      "manifest empty: bare m": "=> <root>/manifests/node_modules/m/package.json",
+      "manifest empty: bare zz":
+        "!! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/empty/f.js",
+      "manifest exports-bad-nested: path": "=> <root>/manifests/exports-bad-nested/package.json",
+      "manifest exports-bad-nested: bare m": "=> <root>/manifests/exports-bad-nested/package.json",
+      "manifest exports-bad-nested: bare zz":
+        "!! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/exports-bad-nested/f.js",
+      "manifest garbage-after: path": "=> <root>/manifests/garbage-after/package.json",
+      "manifest garbage-after: bare m": "=> <root>/manifests/node_modules/m/package.json",
+      "manifest garbage-after: bare zz":
+        "!! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/garbage-after/f.js",
+      "manifest invalid-utf8: path": "=> <root>/manifests/invalid-utf8/package.json",
+      "manifest invalid-utf8: bare m": "=> <root>/manifests/node_modules/m/package.json",
+      "manifest invalid-utf8: bare zz":
+        "!! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/invalid-utf8/f.js",
+      "manifest name-null: path": "=> <root>/manifests/name-null/package.json",
+      "manifest name-null: bare m": "=> <root>/manifests/node_modules/m/package.json",
+      "manifest name-null: bare zz":
+        "!! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/name-null/f.js",
+      "manifest name-number: path": "=> <root>/manifests/name-number/package.json",
+      "manifest name-number: bare m": "=> <root>/manifests/node_modules/m/package.json",
+      "manifest name-number: bare zz":
+        "!! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/name-number/f.js",
+      "manifest top-trailing-comma: path": "=> <root>/manifests/top-trailing-comma/package.json",
+      "manifest top-trailing-comma: bare m": "=> <root>/manifests/node_modules/m/package.json",
+      "manifest top-trailing-comma: bare zz":
+        "!! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/top-trailing-comma/f.js",
+      "manifest type-number: path": "=> <root>/manifests/type-number/package.json",
+      "manifest type-number: bare m": "=> <root>/manifests/node_modules/m/package.json",
+      "manifest type-number: bare zz":
+        "!! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/type-number/f.js",
+      "manifest utf16: path": "=> <root>/manifests/utf16/package.json",
+      "manifest utf16: bare m": "=> <root>/manifests/utf16/package.json",
+      "manifest utf16: bare zz":
+        "!! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/utf16/f.js",
+      // Node.js looks only at the values that it reads. Bun's resolver parses the whole file, and a value that is no
+      // JSON anywhere in it makes the file no manifest.
+      "manifest unquoted-version: path":
+        "!! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/unquoted-version/package.json.",
+      "manifest unquoted-version: bare m":
+        "!! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/unquoted-version/package.json.",
+      "manifest unquoted-version: bare zz":
+        "!! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/unquoted-version/package.json.",
+      // Of a key that is there twice, Node.js takes the last and Bun's resolver the first.
+      "manifest name-twice: bare m": "=> <root>/manifests/node_modules/m/package.json",
+      "manifest name-twice: bare zz": "=> <root>/manifests/name-twice/package.json",
+      // Node.js asks the file system once and keeps the answer, also that there is no `package.json`, and where a
+      // link leads. Bun keeps a `package.json` that it has read and asks for everything else again, because its
+      // directory cache can be older than the first call. So it finds what was made since.
+      "seq path: nearer made #2": "=> <root>/seq/path/a/package.json",
+      "seq path: nearer made #3": "=> <root>/seq/path/a/package.json",
+      "seq path: nearer made #4": "=> <root>/seq/path/a/package.json",
+      "seq link: a file becomes a link #2": "=> <root>/links/two/package.json",
+    };
+    async function runDifferential(runtime, cwdOf = () => undefined) {
+      using dir = tempDir("find-package-json-fixture", {});
+      await using proc = Bun.spawn({
+        cmd: [runtime, differential, String(dir)],
+        cwd: cwdOf(String(dir)),
+        // A debug build checks that no exception is left unseen. Every other runtime ignores the option.
+        env: { ...bunEnv, BUN_JSC_validateExceptionChecks: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { lines: stdout.split("\n"), stderr, exitCode };
+    }
+
+    // A `%`, a `#` or a `?` in the path of the files changes what the path means where it is a specifier.
+    const plainTemporaryFolder = !/[%#?]/.test(fs.realpathSync(os.tmpdir()));
+
+    // Bun lists its working directory when it starts. The files of the fixture are made after that.
+    describe.each([
+      ["started elsewhere", () => undefined],
+      ["started in the directory that the files are made in", dir => dir],
+    ])("%s", (_, cwdOf) => {
+      test.skipIf(!isLinux || !plainTemporaryFolder)("answers and throws what Node.js v26.12.1 does", async () => {
+        const differing = new Set();
+        const expected = (await Bun.file(recorded).text()).split("\n").map(line => {
+          const label = line.slice(0, 46).trimEnd();
+          if (!(label in whereBunDiffers)) return line;
+          differing.add(label);
+          return label.padEnd(46) + " " + whereBunDiffers[label];
+        });
+        // Every line that is pinned is a line of the recorded file.
+        expect([...differing].sort()).toEqual(Object.keys(whereBunDiffers).sort());
+
+        const { lines, stderr, exitCode } = await runDifferential(bunExe(), cwdOf);
+        expect(stderr).toBe("");
+        expect(lines).toEqual(expected);
+        expect(exitCode).toBe(0);
+      });
+    });
+
+    // An older Node.js answers one of the lines in another way. Where no Node.js is installed, `bun run` puts a
+    // `node` on the PATH that is Bun.
+    const newEnoughNode = isLinux ? nodeExeAtLeast("26.12.1") : null;
+    const recordedNode =
+      newEnoughNode &&
+      Bun.spawnSync({ cmd: [newEnoughNode, "-p", "typeof Bun"], env: bunEnv })
+        .stdout.toString()
+        .trim() === "undefined"
+        ? newEnoughNode
+        : null;
+    test.skipIf(!recordedNode || !plainTemporaryFolder)(
+      "the recorded answers are those of the Node.js on this machine",
+      async () => {
+        const { lines, stderr, exitCode } = await runDifferential(recordedNode);
+        expect(stderr).toBe("");
+        expect(lines).toEqual((await Bun.file(recorded).text()).split("\n"));
+        expect(exitCode).toBe(0);
+      },
+    );
+
+    test("a Worker finds a package.json that was made after the main thread asked", async () => {
+      using dir = tempDir("find-package-json-worker", { "package.json": `{"name":"outer"}`, "inner/f.js": "" });
+      const root = fs.realpathSync(String(dir));
+      const target = pathToFileURL(path.join(root, "inner", "f.js")).href;
+      expect(findPackageJSON(target)).toBe(path.toNamespacedPath(path.join(root, "package.json")));
+
+      fs.writeFileSync(path.join(root, "inner", "package.json"), `{"name":"inner"}`);
+      const worker = new Worker(
+        `const { parentPort, workerData } = require("node:worker_threads");
+         const { findPackageJSON } = require("node:module");
+         parentPort.postMessage(findPackageJSON(workerData));`,
+        { eval: true, workerData: target },
+      );
+      const [found] = await once(worker, "message");
+      await worker.terminate();
+      expect(found).toBe(path.toNamespacedPath(path.join(root, "inner", "package.json")));
+    });
+
+    test("an import sees the function that a preload put in its place", async () => {
+      using dir = tempDir("find-package-json-preload", {
+        "preload.cjs": `require("node:module").findPackageJSON = () => "replaced";`,
+        "entry.mjs": `import { findPackageJSON } from "node:module"; console.log(findPackageJSON("anything"));`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--preload", "./preload.cjs", "entry.mjs"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ stdout: "replaced", stderr: "", exitCode: 0 });
+    });
+
+    // `Bun.build()` lists the directories of its entry points again, in the cache that `import` and this function
+    // share. A `package.json` that is newer than what the cache had of its directory is no invalid one.
+    test("a package.json that was made after its directory was listed is found, also after Bun.build()", async () => {
+      using dir = tempDir("find-package-json-build", {
+        "package.json": `{"name":"outer"}`,
+        "proj/a.js": "module.exports = 1;",
+        "entry.js": `
+          const { findPackageJSON } = require("node:module");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { pathToFileURL } = require("node:url");
+          const show = find => { try { return find(); } catch (error) { return error.code; } };
+          const a = path.join(__dirname, "proj", "a.js");
+          const target = pathToFileURL(a);
+          (async () => {
+            const answers = { listed: show(() => findPackageJSON(target)) };
+            fs.writeFileSync(path.join(__dirname, "proj", "package.json"), '{"name":"inner","exports":"./a.js"}');
+            answers.made = show(() => findPackageJSON(target));
+            const { success } = await Bun.build({ entrypoints: [a], target: "bun" });
+            answers.built = success && show(() => findPackageJSON(target));
+            answers.ownName = show(() => findPackageJSON("inner", a));
+            console.log(JSON.stringify(answers));
+          })();`,
+      });
+      const root = fs.realpathSync(String(dir));
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "entry.js"],
+        cwd: root,
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const inner = path.toNamespacedPath(path.join(root, "proj", "package.json"));
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual({
+        listed: path.toNamespacedPath(path.join(root, "package.json")),
+        made: inner,
+        built: inner,
+        ownName: inner,
+      });
+      expect(exitCode).toBe(0);
+    });
+
+    // A package.json that does not parse is read again on every call, as in Node.js. What a call parses is freed
+    // when the call returns. Under ASAN the memory that is freed stays in quarantine, and the process grows anyway.
+    test.skipIf(isASAN)("a package.json that does not parse leaves nothing behind", async () => {
+      const manyExports = Object.fromEntries(
+        Array.from({ length: 200 }, (_, i) => [`./e${i}`, { import: `./e${i}.js` }]),
+      );
+      using dir = tempDir("find-package-json-refused", {
+        "package.json": JSON.stringify({ name: "refused", exports: manyExports }).slice(0, -1) + "<<<<<<< HEAD",
+        "f.js": "",
+        "entry.cjs": `
+          const { findPackageJSON } = require("node:module");
+          const { pathToFileURL } = require("node:url");
+          const target = pathToFileURL(__dirname + "/f.js");
+          const refused = () => { try { findPackageJSON(target); } catch (error) { return error.code; } };
+          for (let i = 0; i < 2000; i++) refused();
+          Bun.gc(true);
+          const before = process.memoryUsage.rss();
+          let code;
+          for (let i = 0; i < 20000; i++) code = refused();
+          Bun.gc(true);
+          console.log(JSON.stringify({ code, grewByMB: Math.round((process.memoryUsage.rss() - before) / 1048576) }));`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "entry.cjs"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const { code, grewByMB } = JSON.parse(stdout);
+      expect(code).toBe("ERR_INVALID_PACKAGE_CONFIG");
+      // Each call parsed about 200 objects. When their nodes were kept, 20,000 calls kept 98 MB.
+      expect(grewByMB).toBeLessThan(30);
+      expect(exitCode).toBe(0);
+    });
+
+    // Node.js v26.12.1 throws for a `package.json` that is there and that it cannot read. A file without a mode bit is
+    // readable to root.
+    test.skipIf(isWindows || process.getuid?.() === 0)("a package.json that cannot be read is an error", () => {
+      using dir = tempDir("find-package-json-unreadable", { "package.json": `{"name":"unreadable"}`, "f.js": "" });
+      const root = fs.realpathSync(String(dir));
+      fs.chmodSync(path.join(root, "package.json"), 0o000);
+      expect(() => findPackageJSON(pathToFileURL(path.join(root, "f.js")))).toThrow(
+        expect.objectContaining({
+          code: "ERR_INVALID_PACKAGE_CONFIG",
+          message: `Cannot read package config ${path.join(root, "package.json")}: permission denied.`,
+        }),
+      );
+    });
+
+    // Node.js asks whether the file is there with a path that ends at the NUL, and `fs.realpathSync()` then refuses
+    // the whole path. `ERR_INVALID_ARG_VALUE` shows the first 128 characters of what `util.inspect()` makes of it.
+    test.skipIf(isWindows)("the error for a NUL after the name of a file shows 128 characters of the path", () => {
+      using dir = tempDir("find-package-json-nul", { "f.js": "" });
+      const root = fs.realpathSync(String(dir));
+      const base = path.join(root, "base.js");
+      const refusalOf = rest => {
+        const received = util.inspect(path.join(root, "f.js") + rest);
+        return expect.objectContaining({
+          name: "TypeError",
+          code: "ERR_INVALID_ARG_VALUE",
+          message:
+            "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received " +
+            (received.length > 128 ? received.slice(0, 128) + "..." : received),
+        });
+      };
+      const long = "\0" + Buffer.alloc(200, "z").toString();
+      expect(() => findPackageJSON("./f.js" + long, base)).toThrow(refusalOf(long));
+      expect(() => findPackageJSON("./f.js\0z", base)).toThrow(refusalOf("\0z"));
+    });
+
+    // Node.js follows a file through its links unless it is told to keep the path.
+    test.skipIf(isWindows).each([
+      ["", "real"],
+      ["--preserve-symlinks", "linked"],
+    ])("a linked file %s", async (flag, found) => {
+      using dir = tempDir("find-package-json-links", {
+        "real/package.json": `{"name":"real"}`,
+        "real/f.js": "",
+        "linked/package.json": `{"name":"linked"}`,
+        "entry.cjs": `
+          const { findPackageJSON } = require("node:module");
+          const path = require("node:path");
+          const link = path.join(__dirname, "linked", "f.js");
+          console.log(path.relative(__dirname, findPackageJSON(link, __filename)));`,
+      });
+      fs.symlinkSync(path.join("..", "real", "f.js"), path.join(String(dir), "linked", "f.js"));
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...(flag ? [flag] : []), "entry.cjs"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+        stdout: path.join(found, "package.json"),
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    // A `/package.json` is only possible with a private root directory: a chroot in a private user and mount
+    // namespace. The expected answers are those of Node.js v26.12.1 for the same tree in the same chroot.
+    const canChangeRoot =
+      isLinux &&
+      Bun.which("unshare") !== null &&
+      Bun.spawnSync({ cmd: ["unshare", "-Urm", "true"], stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+    describe.skipIf(!canChangeRoot)("with a package.json in the root directory", () => {
+      const changeRoot = `set -e
+for dir in /usr /bin /lib /lib64 "$BUN_DIR"; do
+  [ -d "$dir" ] || continue
+  mkdir -p "$NEW_ROOT$dir"
+  mount -o rbind "$dir" "$NEW_ROOT$dir"
+  mount -o remount,bind,ro "$NEW_ROOT$dir"
+done
+mount -o rbind /proc "$NEW_ROOT/proc"
+exec chroot "$NEW_ROOT" /bin/sh -c 'cd "$0" && exec "$@"' "$@"`;
+      const files = {
+        "probe.cjs": `
+          const { findPackageJSON } = require("node:module");
+          const show = find => { try { return find(); } catch (error) { return error.code; } };
+          const answers = {};
+          for (const target of ["/x.js", "/x.mjs", "/x.ts", "/noext", "/sub/y.js", "/sub/y.mjs", "/sub/", "/"])
+            answers[target] = show(() => findPackageJSON(target, "/sub/base.mjs"));
+          answers["rootpkg from /sub/y.js"] = show(() => findPackageJSON("rootpkg", "/sub/y.js"));
+          answers["dep from /sub/y.js"] = show(() => findPackageJSON("dep", "/sub/y.js"));
+          console.log(JSON.stringify(answers));`,
+        "x.js": "",
+        "x.mjs": "",
+        "x.ts": "",
+        "noext": "",
+        "sub/y.js": "",
+        "sub/y.mjs": "",
+        "sub/base.mjs": "",
+        "node_modules/dep/package.json": JSON.stringify({ name: "dep" }),
+        "home/.keep": "",
+        "proc/.keep": "",
+        "tmp/.keep": "",
+      };
+      async function answersIn(newRoot) {
+        const bun = fs.realpathSync(bunExe());
+        await using proc = Bun.spawn({
+          cmd: ["unshare", "-Urm", "/bin/sh", "-c", changeRoot, "sh", "/sub", bun, "/probe.cjs"],
+          env: { ...bunEnv, NEW_ROOT: newRoot, BUN_DIR: path.dirname(bun), HOME: "/home", TMPDIR: "/tmp" },
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        // Bun reports a package.json above its entry point that does not parse, before the entry point runs.
+        const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { answers: stdout && JSON.parse(stdout), exitCode };
+      }
+
+      test("a path does not get the package.json of the root directory, and the package of that name does", async () => {
+        using dir = tempDir("find-package-json-root", {
+          ...files,
+          "package.json": JSON.stringify({ name: "rootpkg", exports: "./x.js" }),
+        });
+        expect(await answersIn(String(dir))).toEqual({
+          answers: {
+            "/x.js": "/x.js",
+            "/x.mjs": "/x.mjs",
+            "/x.ts": "/x.ts",
+            "/noext": "/noext",
+            "/sub/y.js": "/sub/y.js",
+            "/sub/y.mjs": "/sub/y.mjs",
+            "/sub/": "/sub/",
+            "/": "/",
+            "rootpkg from /sub/y.js": "/package.json",
+            "dep from /sub/y.js": "/node_modules/dep/package.json",
+          },
+          exitCode: 0,
+        });
+      });
+
+      test("one that does not parse is an error where Node.js reads the format of a module from it", async () => {
+        using dir = tempDir("find-package-json-root-invalid", { ...files, "package.json": "{ not json" });
+        expect(await answersIn(String(dir))).toEqual({
+          answers: {
+            "/x.js": "ERR_INVALID_PACKAGE_CONFIG",
+            "/x.mjs": "/x.mjs",
+            "/x.ts": "ERR_INVALID_PACKAGE_CONFIG",
+            "/noext": "ERR_INVALID_PACKAGE_CONFIG",
+            "/sub/y.js": "ERR_INVALID_PACKAGE_CONFIG",
+            "/sub/y.mjs": "/sub/y.mjs",
+            "/sub/": "/sub/",
+            "/": "/",
+            "rootpkg from /sub/y.js": "ERR_INVALID_PACKAGE_CONFIG",
+            "dep from /sub/y.js": "ERR_INVALID_PACKAGE_CONFIG",
+          },
+          exitCode: 0,
+        });
+      });
+    });
+
+    // A compiled executable does not read the package.json files around it unless it is built to
+    // (--compile-autoload-package-json), so it knows which directory has one and not what is in it. It asks the disk
+    // only: what is inside the executable has no package.json to this function, where import.meta.resolve() finds it.
+    test("in a compiled executable it finds what is on disk", async () => {
+      using dir = tempDir("find-package-json-compiled", {
+        "entry.js": `
+          import { findPackageJSON } from "node:module";
+          import path from "node:path";
+          const show = find => { try { return find(); } catch (error) { return error.code; } };
+          const app = path.join(process.cwd(), "src", "app.js");
+          console.log(JSON.stringify({
+            bare: show(() => findPackageJSON("dep", app)),
+            closest: show(() => findPackageJSON("./app.js", app)),
+            directory: show(() => findPackageJSON("..", app)),
+            // Only a package.json that was read has a "name" and an "exports".
+            selfReference: show(() => findPackageJSON("app", app)),
+            notRead: show(() => findPackageJSON("./x.js", path.join(process.cwd(), "sub", "x.js"))),
+            // The module of the executable itself is no file, and no directory above it has a node_modules.
+            fromTheExecutable: show(() => findPackageJSON("dep", import.meta.url)),
+            theExecutable: show(() => findPackageJSON(import.meta.url)),
+            resolvedFromTheExecutable: show(() => import.meta.resolve("dep/package.json")),
+          }));`,
+        "package.json": JSON.stringify({ name: "app", exports: "./src/app.js" }),
+        "src/app.js": "",
+        "node_modules/dep/package.json": JSON.stringify({ name: "dep" }),
+        "sub/package.json": "{ not json",
+        "sub/x.js": "",
+      });
+      const cwd = fs.realpathSync(String(dir));
+      const exe = path.join(cwd, isWindows ? "app.exe" : "app");
+      await using build = Bun.spawn({
+        cmd: [bunExe(), "build", "--compile", "entry.js", "--outfile", exe],
+        cwd,
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [, buildStderr, buildExitCode] = await Promise.all([
+        build.stdout.text(),
+        build.stderr.text(),
+        build.exited,
+      ]);
+      expect(buildStderr).not.toContain("error:");
+      expect(buildExitCode).toBe(0);
+
+      await using proc = Bun.spawn({ cmd: [exe], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const rootPackageJSON = path.toNamespacedPath(path.join(cwd, "package.json"));
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual({
+        bare: path.join(cwd, "node_modules", "dep", "package.json"),
+        closest: rootPackageJSON,
+        directory: rootPackageJSON,
+        selfReference: "ERR_MODULE_NOT_FOUND",
+        notRead: path.toNamespacedPath(path.join(cwd, "sub", "package.json")),
+        fromTheExecutable: "ERR_MODULE_NOT_FOUND",
+        theExecutable: "ERR_MODULE_NOT_FOUND",
+        resolvedFromTheExecutable: pathToFileURL(path.join(cwd, "node_modules", "dep", "package.json")).href,
+      });
+      expect(exitCode).toBe(0);
+      // A debug build writes an executable of more than a gigabyte.
+    }, 60_000);
   });
 
   test("module.globalPaths exists", () => {

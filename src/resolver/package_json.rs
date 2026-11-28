@@ -367,6 +367,59 @@ impl PackageJSON {
         macro_map
     }
 
+    /// The JSON of a `package.json`: text that parses, with an object at its root.
+    #[inline]
+    fn parse_manifest_json(
+        cache: &mut crate::tsconfig_json::JsonCache,
+        log: &mut bun_ast::Log,
+        source: &bun_ast::Source,
+    ) -> Option<json_parser::ParsedJson> {
+        let parsed_json = match cache.parse_package_json(log, source) {
+            Ok(Some(v)) => v,
+            Ok(None) => return None,
+            Err(err) => {
+                if cfg!(debug_assertions) {
+                    Output::print_error(format_args!(
+                        "{}: JSON parse error: {}",
+                        bstr::BStr::new(source.path.text),
+                        bstr::BStr::new(err.name())
+                    ));
+                }
+                return None;
+            }
+        };
+        // Invalid package.json in node_modules is noisy.
+        // Let's just ignore it.
+        parsed_json.root.is_object().then_some(parsed_json)
+    }
+
+    /// What [`Self::parse`] would take from a file with these `contents` for the question whether
+    /// a package is imported by its own name: the "name", and whether "exports" is one that
+    /// Node.js reads. `None`: `parse` makes no manifest of them. Nothing of the parse is kept.
+    pub(crate) fn read_identity(
+        r: &mut resolver::Resolver<'_>,
+        contents: &[u8],
+    ) -> Option<(Box<[u8]>, bool)> {
+        // The nodes of the JSON go to this arena and not to the store of the thread, which only
+        // the next module frees.
+        let arena = bun_alloc::Arena::default();
+        let mut ast_memory_allocator = js_ast::ASTMemoryAllocator::borrowing(&arena);
+        let _ast_scope = ast_memory_allocator.enter();
+        let source = bun_ast::Source::init_path_string(b"package.json", contents);
+        let mut log = bun_ast::Log::init();
+        // The rows of the JSON live in the tape of `parsed_json`.
+        let parsed_json = Self::parse_manifest_json(&mut r.caches.json, &mut log, &source)?;
+        let json = &parsed_json.root;
+        let name: Box<[u8]> = json
+            .as_property(b"name")
+            .map(|name| Box::from(name.expr.as_utf8_string_literal().unwrap_or(b"")))
+            .unwrap_or_default();
+        let has_exports = json
+            .as_property(b"exports")
+            .is_some_and(|exports| ExportsMap::is_string_array_or_object(&exports.expr));
+        Some((name, has_exports))
+    }
+
     #[inline(never)]
     pub fn parse<const INCLUDE_DEPENDENCIES: IncludeDependencies>(
         r: &mut resolver::Resolver<'_>,
@@ -454,28 +507,8 @@ impl PackageJSON {
         let contents_static: &'static [u8] = unsafe { bun_ptr::detach_lifetime(&entry_contents) };
         let json_source = bun_ast::Source::init_path_string(package_json_path, contents_static);
 
-        let parsed_json = match r.caches.json.parse_package_json(r_log, &json_source) {
-            Ok(Some(v)) => v,
-            Ok(None) => return None,
-            Err(err) => {
-                if cfg!(debug_assertions) {
-                    Output::print_error(format_args!(
-                        "{}: JSON parse error: {}",
-                        bstr::BStr::new(package_json_path),
-                        bstr::BStr::new(err.name())
-                    ));
-                }
-                return None;
-            }
-        };
+        let parsed_json = Self::parse_manifest_json(&mut r.caches.json, r_log, &json_source)?;
         let json: js_ast::Expr = parsed_json.root;
-
-        if !json.is_object() {
-            // Invalid package.json in node_modules is noisy.
-            // Let's just ignore it.
-            // (allocator.free dropped — entry.contents owned by `entry`)
-            return None;
-        }
 
         let mut package_json = PackageJSON {
             name: Box::default(),
@@ -1035,6 +1068,9 @@ impl PackageJSON {
 
 pub struct ExportsMap {
     pub(crate) root: Entry,
+    /// The JSON was a string, an array or an object, whatever is in it. Node.js reads an
+    /// "exports" from these three and from nothing else.
+    pub(crate) is_string_array_or_object: bool,
 }
 
 impl ExportsMap {
@@ -1085,6 +1121,15 @@ impl ExportsMap {
         subpaths
     }
 
+    fn is_string_array_or_object(json: &js_ast::Expr) -> bool {
+        matches!(
+            json.data,
+            js_ast::ExprData::EString(_)
+                | js_ast::ExprData::EArrayJSON(_)
+                | js_ast::ExprData::EObjectJSON(_)
+        )
+    }
+
     pub(crate) fn parse(
         source: &bun_ast::Source,
         log: &mut bun_ast::Log,
@@ -1096,13 +1141,17 @@ impl ExportsMap {
             stack_check: StackCheck::init(),
         };
 
+        let is_string_array_or_object = Self::is_string_array_or_object(&json);
         let root = visitor.visit(json);
 
         if matches!(root.data, EntryData::Null) {
             return None;
         }
 
-        Some(ExportsMap { root })
+        Some(ExportsMap {
+            root,
+            is_string_array_or_object,
+        })
     }
 }
 
@@ -1496,6 +1545,16 @@ impl<'a> Package<'a> {
         }
     }
 
+    /// [`Self::parse_name`], and `None` for a name that Node.js takes for no package: one that
+    /// starts with `.`, or that has a `%` or a `\` in it.
+    pub fn parse_valid_name(specifier: &[u8]) -> Option<&[u8]> {
+        let name = Self::parse_name(specifier)?;
+        if strings::starts_with(name, b".") || strings::index_of_any(name, b"\\%").is_some() {
+            return None;
+        }
+        Some(name)
+    }
+
     pub(crate) fn parse_version(specifier_after_name: &[u8]) -> Option<&[u8]> {
         if let Some(slash) = strings::index_of_char(specifier_after_name, b'/') {
             // "foo@/bar" is not a valid specifier\
@@ -1522,16 +1581,10 @@ impl<'a> Package<'a> {
             return None;
         }
         let mut package = Package {
-            name: Self::parse_name(specifier)?,
+            name: Self::parse_valid_name(specifier)?,
             subpath: b"",
             version: b"",
         };
-
-        if strings::starts_with(package.name, b".")
-            || strings::index_of_any(package.name, b"\\%").is_some()
-        {
-            return None;
-        }
 
         // A version delimiter `@` is only valid within the package-name portion of
         // the specifier. Searching the entire specifier misparses wildcard subpaths
@@ -1590,6 +1643,13 @@ impl<'a> Package<'a> {
 use bun_core::strings::{replace, replacement_size};
 
 const INVALID_PERCENT_CHARS: [&[u8]; 4] = [b"%2f", b"%2F", b"%5c", b"%5C"];
+
+/// Whether `path` has a `/` or a `\` that is percent-encoded, which no module specifier may have.
+pub fn has_encoded_separator(path: &[u8]) -> bool {
+    INVALID_PERCENT_CHARS
+        .iter()
+        .any(|p| strings::contains(path, p))
+}
 
 struct ModuleBufs {
     resolved_path_buf_percent: PathBuffer,
@@ -1672,10 +1732,7 @@ impl<'a> ESModule<'a> {
         // If resolved contains any percent encodings of "/" or "\" ("%2f" and "%5C"
         // respectively), then throw an Invalid Module Specifier error.
         // This must be checked on the still-encoded path, before percent-decoding.
-        if INVALID_PERCENT_CHARS
-            .iter()
-            .any(|p| strings::contains(&result.path, p))
-        {
+        if has_encoded_separator(&result.path) {
             return Resolution {
                 status: Status::InvalidModuleSpecifier,
                 path: result.path,

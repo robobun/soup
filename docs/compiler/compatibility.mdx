@@ -188,6 +188,8 @@ Bun interprets the code that it loads from disk. That code can't import your com
 
 `require.resolve()` and `import.meta.resolve()` return a path, but they don't add the file to the executable.
 
+`findPackageJSON()` of `node:module` asks the disk only. With the `import.meta.url` of a compiled file it throws `ERR_MODULE_NOT_FOUND`, where `import.meta.resolve("pkg/package.json")` answers. With `__filename` it finds the `package.json` that is at that path on the machine that runs the executable.
+
 Next.js and Angular load your pages by dynamic paths. [Libraries](/compiler/libraries#frameworks) has the commands for them.
 
 ## Build-time constants
