@@ -14,7 +14,7 @@ import {
   unprivilegedSpawnOptions,
 } from "harness";
 import { mkfifo } from "mkfifo";
-import { join } from "path";
+import { join, toNamespacedPath } from "path";
 import { pathToFileURL } from "url";
 
 //   --install=<val>                 Configure auto-install behavior. One of "auto" (default, auto-installs when no node_modules), "fallback" (missing packages only), "force" (always).
@@ -173,6 +173,27 @@ test.skipIf(isWindows)("auto-install works when HOME contains a backslash", asyn
   expect(stderr).toBe("");
   expect(stdout).toStartWith(join(HOME, ".bun/install/cache/no-deps@2.0.0"));
   expect(readdirSync(String(dir)).sort()).toEqual(["DOMAIN\\user", "app"]);
+  expect(exitCode).toBe(0);
+});
+
+// A package in the install cache has no directory above it that the resolver gave it as its parent.
+test("findPackageJSON() of an auto-installed file is the package.json of its package", async () => {
+  using registry = fixtureRegistry();
+  using dir = tempDir("autoinstall-find-package-json", {
+    "index.js": `const { findPackageJSON } = require("node:module");
+const { pathToFileURL } = require("node:url");
+const entry = require.resolve("no-deps");
+console.log(JSON.stringify([entry, findPackageJSON(pathToFileURL(entry)), findPackageJSON(".", entry)]));\n`,
+    "bunfig.toml": registry.bunfig,
+  });
+
+  const { stdout, stderr, exitCode } = await runAutoInstall(String(dir), "index.js");
+  expect(stderr).not.toContain("error");
+  const [entry, fromUrl, fromPath] = JSON.parse(stdout);
+  expect(entry).toContain("no-deps@2.0.0");
+  // On Windows Node.js puts the prefix for long paths on a package.json that it has read.
+  const packageJSON = toNamespacedPath(join(entry, "..", "package.json"));
+  expect({ fromUrl, fromPath }).toEqual({ fromUrl: packageJSON, fromPath: packageJSON });
   expect(exitCode).toBe(0);
 });
 

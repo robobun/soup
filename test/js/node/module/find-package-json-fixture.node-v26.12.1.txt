@@ -1,0 +1,332 @@
+args none                                      !! TypeError ERR_MISSING_ARGS | The "specifier" argument must be specified
+spec symbol                                    !! TypeError ERR_INVALID_ARG_TYPE | The "specifier" argument must be of type string. Received type symbol (Symbol(s))
+spec throwing toString                         !! TypeError ERR_INVALID_ARG_TYPE | The "specifier" argument must be of type string. Received an instance of Object
+spec object w/ toString                        => <root>/app/node_modules/dep/package.json
+spec null                                      !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'null' imported from <root>/app/src/test.mjs
+spec undefined w/ base                         !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'undefined' imported from <root>/app/src/test.mjs
+spec 42                                        !! Error ERR_MODULE_NOT_FOUND | Cannot find package '42' imported from <root>/app/src/test.mjs
+spec array ['dep']                             => <root>/app/node_modules/dep/package.json
+base explicit undefined                        => <root>/app/package.json
+base invalid null (spec '')                    !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received null
+base invalid {} (spec '')                      !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received an instance of Object
+base invalid [] (spec '')                      !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received an instance of Array
+base invalid symbol (spec '')                  !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received type symbol (Symbol())
+base invalid fn (spec '')                      !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received function fn
+base invalid true (spec '')                    !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received type boolean (true)
+base invalid false (spec '')                   !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received type boolean (false)
+base invalid 1 (spec '')                       !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received type number (1)
+base invalid 0 (spec '')                       !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received type number (0)
+base duck {href,protocol}                      !! TypeError ERR_INVALID_URL | Invalid URL | input=[object Object]
+base duck w/ toString                          => <root>/app/node_modules/dep/package.json
+base String object                             !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received an instance of String
+base ''                                        !! TypeError ERR_INVALID_URL | Invalid URL | input=
+base '.'                                       !! TypeError ERR_INVALID_URL | Invalid URL | input=.
+base 'src/index.js'                            !! TypeError ERR_INVALID_URL | Invalid URL | input=src/index.js
+base https (bare)                              !! TypeError ERR_INVALID_URL | Invalid URL | input=https://example.com/a/b.js
+base https (rel)                               !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+base https (invalid name)                      !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+base data: (bare)                              !! TypeError ERR_INVALID_URL | Invalid URL | input=./package.json base=data:text/javascript,1
+base data: (rel)                               !! TypeError ERR_UNSUPPORTED_RESOLVE_REQUEST | Failed to resolve module specifier "./x" from "data:text/javascript,1": Invalid relative URL or base scheme is not hierarchical. | cause=ERR_INVALID_URL
+base node: (bare)                              !! TypeError ERR_INVALID_URL | Invalid URL | input=./package.json base=node:fs
+base file://[                                  !! TypeError ERR_INVALID_URL | Invalid URL | input=file://[
+base dir no slash                              => <root>/app/node_modules/dep/package.json
+base dir with slash                            => <root>/app/node_modules/dep/package.json
+base dir no slash (rel .)                      => <root>/app/package.json
+base dir with slash (rel .)                    => <root>/app/package.json
+base dir url with slash (rel .)                => <root>/app/package.json
+base dir with slash (rel ..)                   => <root>/app/package.json
+base with // and ..                            => <root>/app/node_modules/dep/package.json
+base url w/ query+hash                         => <root>/app/node_modules/dep/package.json
+base url upper-case scheme                     => <root>/app/node_modules/dep/package.json
+base URL object                                => <root>/app/node_modules/dep/package.json
+base URL object https                          !! TypeError ERR_INVALID_URL | Invalid URL | input=https://example.com/a/b.js
+base URL object x:y                            !! TypeError ERR_INVALID_URL | Invalid URL | input=./package.json base=x:y
+base URL object with an own auth               !! TypeError ERR_INVALID_ARG_TYPE | The "base" argument must be of type string. Received an instance of URL
+base url encoded slash (bare)                  => <root>/app/node_modules/dep/package.json
+base url encoded slash (rel)                   !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/x.js' imported from file://<root>/app/src%2Ftest.mjs | url=file://<root>/app/x.js
+base url encoded slash (invalid)               !! TypeError ERR_INVALID_FILE_URL_PATH | File URL path must not include encoded / characters | input=file://<root>/app/src%2Ftest.mjs
+base url encoded backslash (bare)              => <root>/app/node_modules/dep/package.json
+base url encoded backslash (rel)               !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/x.js' imported from <root>/app/src\test.mjs | url=file://<root>/app/x.js
+base url host (rel)                            !! TypeError ERR_INVALID_FILE_URL_HOST | File URL host must be "localhost" or empty on linux | input=file://example.com<root>/app/src/x.js module=file://example.com<root>/app/src/test.mjs
+base url host (invalid)                        !! TypeError ERR_INVALID_FILE_URL_HOST | File URL host must be "localhost" or empty on linux
+no base: bare                                  !! TypeError ERR_INVALID_URL | Invalid URL | input=./package.json base=data:
+no base: rel                                   !! TypeError ERR_UNSUPPORTED_RESOLVE_REQUEST | Failed to resolve module specifier ".." from "data:": Invalid relative URL or base scheme is not hierarchical. | cause=ERR_INVALID_URL
+no base: abs path                              !! TypeError ERR_UNSUPPORTED_RESOLVE_REQUEST | Failed to resolve module specifier "<root>/app/src/test.mjs" from "data:": Invalid relative URL or base scheme is not hierarchical. | cause=ERR_INVALID_URL
+no base: file url                              => <root>/app/package.json
+no base: URL obj                               => <root>/app/package.json
+no base: .hidden                               !! TypeError ERR_UNSUPPORTED_RESOLVE_REQUEST | Failed to resolve module specifier ".hidden" from "data:": Invalid relative URL or base scheme is not hierarchical. | cause=ERR_INVALID_URL
+no base: ''                                    !! TypeError ERR_UNSUPPORTED_RESOLVE_REQUEST | Failed to resolve module specifier "" from "data:": Invalid relative URL or base scheme is not hierarchical. | cause=ERR_INVALID_URL
+no base: node:fs                               !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+no base: data:                                 !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+extra args ignored                             => <root>/app/node_modules/dep/package.json
+bare "dep"                                     => <root>/app/node_modules/dep/package.json
+bare "dep/does/not/exist"                      => <root>/app/node_modules/dep/package.json
+bare "dep/"                                    => <root>/app/node_modules/dep/package.json
+bare "dep//x"                                  => <root>/app/node_modules/dep/package.json
+bare "nopkg"                                   => <root>/app/node_modules/nopkg/package.json
+bare "afile"                                   => <root>/node_modules/afile/package.json
+bare "@scope/types-only"                       => <root>/app/node_modules/@scope/types-only/package.json
+bare "@scope/types-only/sub"                   => <root>/app/node_modules/@scope/types-only/package.json
+bare "exports-only"                            => <root>/app/node_modules/exports-only/package.json
+bare "exports-only/sub"                        => <root>/app/node_modules/exports-only/package.json
+bare "broken"                                  => <root>/app/node_modules/broken/package.json
+bare "linked"                                  => <root>/app/node_modules/linked/package.json
+bare "app"                                     => <root>/app/package.json
+bare "app/sub"                                 => <root>/app/package.json
+bare "nope"                                    !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'nope' imported from <root>/app/src/test.mjs
+bare "fs"                                      !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'fs' imported from <root>/app/src/test.mjs
+bare "bun"                                     !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'bun' imported from <root>/app/src/test.mjs
+bare "outer"                                   => <root>/node_modules/outer/package.json
+bare "my pkg"                                  => <root>/app/node_modules/my pkg/package.json
+bare "pkgé"                                    => <root>/app/node_modules/pkgé/package.json
+bare "@scope"                                  !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "@scope" is not a valid package name imported from <root>/app/src/test.mjs
+bare "@scope/"                                 => <root>/app/node_modules/@scope//package.json
+bare "@scope/missing/sub.js"                   !! Error ERR_MODULE_NOT_FOUND | Cannot find package '@scope/missing' imported from <root>/app/src/test.mjs
+bare "@/x"                                     !! Error ERR_MODULE_NOT_FOUND | Cannot find package '@/x' imported from <root>/app/src/test.mjs
+bare "@"                                       !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "@" is not a valid package name imported from <root>/app/src/test.mjs
+bare "a%b"                                     !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "a%b" is not a valid package name imported from <root>/app/src/test.mjs
+bare "a\\b"                                    !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "a\b" is not a valid package name imported from <root>/app/src/test.mjs
+bare "dep\\sub"                                !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "dep\sub" is not a valid package name imported from <root>/app/src/test.mjs
+bare ".hidden"                                 !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module ".hidden" is not a valid package name imported from <root>/app/src/test.mjs
+bare "..hidden"                                !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "..hidden" is not a valid package name imported from <root>/app/src/test.mjs
+bare "..."                                     !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "..." is not a valid package name imported from <root>/app/src/test.mjs
+bare ".x/y"                                    !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module ".x/y" is not a valid package name imported from <root>/app/src/test.mjs
+bare "dep?v=1"                                 !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'dep?v=1' imported from <root>/app/src/test.mjs
+bare "dep#frag"                                !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'dep#frag' imported from <root>/app/src/test.mjs
+bare "😀abcdefghijkl#x"                        !! Error ERR_MODULE_NOT_FOUND | Cannot find package '😀abcdefghijkl#x' imported from <root>/app/src/test.mjs
+bare "#internal"                               => <root>/app/src/node_modules/
+bare "#"                                       => <root>/app/src/node_modules/
+bare "?q"                                      => <root>/app/src/node_modules/
+bare "de\u0000p"                               !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'de\0p' imported from <root>/app/src/test.mjs
+bare "dep\u0000x"                              => <root>/app/node_modules/dep\0x/package.json
+bare " dep"                                    !! Error ERR_MODULE_NOT_FOUND | Cannot find package ' dep' imported from <root>/app/src/test.mjs
+bare "dep "                                    !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'dep ' imported from <root>/app/src/test.mjs
+bare "~"                                       !! Error ERR_MODULE_NOT_FOUND | Cannot find package '~' imported from <root>/app/src/test.mjs
+bare "*"                                       !! Error ERR_MODULE_NOT_FOUND | Cannot find package '*' imported from <root>/app/src/test.mjs
+bare "a:b"                                     !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+bare "c:foo"                                   !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+bare "C:\\x\\y"                                !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+bare "node:fs"                                 !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+bare "bun:sqlite"                              !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+bare "data:text/plain,1"                       !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+bare "https://example.com/x"                   !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+bare "file:"                                   => /
+bare "file:relative"                           !! Error ERR_MODULE_NOT_FOUND | Cannot find module '/relative' imported from <root>/app/src/test.mjs | url=file:///relative
+bare "file:///"                                => /
+bare "file://host/abs/x.js"                    !! TypeError ERR_INVALID_FILE_URL_HOST | File URL host must be "localhost" or empty on linux | input=file://host/abs/x.js module=file://<root>/app/src/test.mjs
+bare "file://["                                !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'file:' imported from <root>/app/src/test.mjs
+bare "null"                                    !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'null' imported from <root>/app/src/test.mjs
+bare "undefined"                               !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'undefined' imported from <root>/app/src/test.mjs
+bare "123"                                     !! Error ERR_MODULE_NOT_FOUND | Cannot find package '123' imported from <root>/app/src/test.mjs
+bare from nonexistent base                     => <root>/app/node_modules/dep/package.json
+bare from nonexistent deep                     => <root>/node_modules/outer/package.json
+bare from base with NUL                        => <root>/app/node_modules/dep/package.json
+bare, base in node_modules                     => <root>/app/node_modules/dep/package.json
+bare, long name                                !! Error ERR_MODULE_NOT_FOUND | Cannot find package '<long>' imported from <root>/app/src/test.mjs
+bare, long base                                !! Error ERR_INVALID_PACKAGE_CONFIG | Cannot read package config <root>/app/<long>/package.json: name too long.
+selfref exports=true                           => <root>/selfref/node_modules/sr/package.json
+selfref exports=false                          => <root>/selfref/node_modules/sr/package.json
+selfref exports=zero                           => <root>/selfref/node_modules/sr/package.json
+selfref exports=null                           => <root>/selfref/node_modules/sr/package.json
+selfref exports=emptystr                       => <root>/selfref/emptystr/package.json
+selfref exports=obj                            => <root>/selfref/obj/package.json
+selfref exports=arr                            => <root>/selfref/arr/package.json
+selfref exports=str                            => <root>/selfref/str/package.json
+selfref exports=mixed                          => <root>/selfref/mixed/package.json
+selfref exports=dotmixed                       => <root>/selfref/dotmixed/package.json
+selfref nameless nearest                       !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'outer-named' imported from <root>/nameless/inner/x.js
+selfref from outer                             => <root>/nameless/package.json
+selfref subpath                                => <root>/app/package.json
+path ""                                        !! Error ERR_MODULE_NOT_FOUND | Cannot find package '<root>/app/node_modules/index.js' imported from <root>/app/src/test.mjs
+path "."                                       => <root>/app/package.json
+path ".."                                      => <root>/app/package.json
+path "./"                                      => <root>/app/package.json
+path "../"                                     => <root>/app/package.json
+path "../.."                                   => <root>/package.json
+path "../../"                                  => <root>/package.json
+path "./test.mjs"                              => <root>/app/package.json
+path "./test.mjs/"                             => <root>/app/package.json
+path "./index"                                 !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/src/index' imported from <root>/app/src/test.mjs | url=file://<root>/app/src/index
+path "./lib"                                   => <root>/app/package.json
+path "./lib/"                                  => <root>/app/package.json
+path "./nope.js"                               !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/src/nope.js' imported from <root>/app/src/test.mjs | url=file://<root>/app/src/nope.js
+path "./nope/"                                 => <root>/app/package.json
+path "../nested"                               => <root>/app/package.json
+path "../nested/"                              => <root>/app/package.json
+path "../missing/"                             => <root>/app/package.json
+path "../missing"                              !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/missing' imported from <root>/app/src/test.mjs | url=file://<root>/app/missing
+path "./test.mjs?x=1#h"                        => <root>/app/package.json
+path "./a%2Fb"                                 !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "<root>/app/src/a%2Fb" must not include encoded "/" or "\" characters imported from <root>/app/src/test.mjs
+path "./a%5Cb"                                 !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "<root>/app/src/a%5Cb" must not include encoded "/" or "\" characters imported from <root>/app/src/test.mjs
+path "./a%2fb/"                                !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "<root>/app/src/a%2fb/" must not include encoded "/" or "\" characters imported from <root>/app/src/test.mjs
+path "/"                                       => /
+path "//"                                      => /
+path "/nonexistent-zz/x.js"                    !! Error ERR_MODULE_NOT_FOUND | Cannot find module '/nonexistent-zz/x.js' imported from <root>/app/src/test.mjs | url=file:///nonexistent-zz/x.js
+path "./src/../test.mjs"                       => <root>/app/package.json
+path ".\\test.mjs"                             !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module ".\test.mjs" is not a valid package name imported from <root>/app/src/test.mjs
+path "./te st.mjs"                             !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/src/te st.mjs' imported from <root>/app/src/test.mjs | url=file://<root>/app/src/te%20st.mjs
+path "./%74est.mjs"                            => <root>/app/package.json
+path "./test.mjs\u0000zzz"                     !! TypeError ERR_INVALID_ARG_VALUE | The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received <a path below the root>
+path "./lib\u0000zzz"                          => <root>/app/package.json
+path "./nope\u0000zzz"                         !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/src/nope\0zzz' imported from <root>/app/src/test.mjs | url=file://<root>/app/src/nope%00zzz
+abs file                                       => <root>/app/package.json
+abs file, with NUL at the end                  => <root>/app/package.json
+abs package.json                               => <root>/app/package.json
+abs dir no slash                               => <root>/package.json
+abs dir slash                                  => <root>/app/package.json
+abs in node_modules root                       => <root>/app/node_modules/loose.js
+abs in dep/lib                                 => <root>/app/node_modules/dep/lib/package.json
+abs in package without package.json            => <root>/app/node_modules/nopkg/
+abs in broken                                  !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/app/node_modules/broken/package.json.
+abs node_modules dir/                          => <root>/app/node_modules/
+abs node_modules dir                           => <root>/app/package.json
+abs symlinked pkg file                         => <root>/real-pkgs/linked/package.json
+abs symlinked pkg dir/                         => <root>/app/node_modules/linked/package.json
+abs long                                       !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/<long>/x.js' imported from <root>/app/src/test.mjs | url=file://<root>/app/<long>/x.js
+rel long                                       !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/src/<long>' imported from <root>/app/src/test.mjs | url=file://<root>/app/src/<long>
+rel from nonexistent base dir                  !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/ghost/dir/x.js' imported from <root>/app/ghost/dir/x.js | url=file://<root>/app/ghost/dir/x.js
+rel from nonexistent sibling                   => <root>/app/package.json
+sym link dir file                              => <root>/sym/realdir/package.json
+sym link dir/                                  => <root>/sym/link/package.json
+sym link dir (no slash)                        => <root>/package.json
+sym file link                                  => <root>/sym/realdir/package.json
+sym dangling                                   !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/sym/dangling' imported from <root>/app/src/test.mjs | url=file://<root>/sym/dangling
+other spelling: path                           => <root>/spelling/package.json
+other spelling: bare                           !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'other-spelling' imported from <root>/spelling/other/f.js
+other spelling, no manifest: path              => <root>/spelling/package.json
+other spelling beside it: path                 => <root>/spelling/beside/package.json
+other spelling beside it: own name             => <root>/spelling/beside/package.json
+case: file F.js beside link f.js               => <root>/case/pkg/package.json
+case: link f.js beside file F.js               => <root>/case/other/package.json
+case: file f.js beside link F.js               => <root>/case2/pkg/package.json
+case: link F.js beside file f.js               => <root>/case2/other/package.json
+package.json links to itself: path             !! Error ERR_INVALID_PACKAGE_CONFIG | Cannot read package config <root>/loop/package.json: too many symbolic links encountered.
+package.json links to itself: bare             !! Error ERR_INVALID_PACKAGE_CONFIG | Cannot read package config <root>/loop/package.json: too many symbolic links encountered.
+url file w/ query                              => <root>/app/package.json
+URL obj file w/ hash                           => <root>/app/package.json
+URL obj x:y                                    !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+URL obj https                                  !! TypeError ERR_INVALID_URL_SCHEME | The URL must be of scheme file
+url file host                                  !! TypeError ERR_INVALID_FILE_URL_HOST | File URL host must be "localhost" or empty on linux | input=file://example.com<root>/app/src/test.mjs module=file://<root>/app/src/test.mjs
+url file localhost                             => <root>/app/package.json
+url file encoded slash                         !! TypeError ERR_INVALID_MODULE_SPECIFIER | Invalid module "<root>/app/src/a%2Fb" must not include encoded "/" or "\" characters imported from <root>/app/src/test.mjs
+url file dir/                                  => <root>/app/package.json
+url file missing                               !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/app/src/zz.js' imported from <root>/app/src/test.mjs | url=file://<root>/app/src/zz.js
+special: bare path base                        => <root>/special/100%/a#b/c?d/sp ace/node_modules/dep/package.json
+special: bare url base                         => <root>/special/100%/a#b/c?d/sp ace/node_modules/dep/package.json
+special: rel path base                         => <root>/special/100%/a#b/c?d/sp ace/package.json
+special: abs spec                              !! URIError undefined | URI malformed | input=file://<root>/special/100%/a#b/c?d/sp%20ace/f.js module=file://<root>/app/src/test.mjs
+special: url spec                              => <root>/special/100%/a#b/c?d/sp ace/package.json
+special: raw # in url base                     !! URIError undefined | URI malformed
+escape, not UTF-8: bare                        !! URIError undefined | URI malformed
+escape, not UTF-8: rel                         !! URIError undefined | URI malformed | input=file://<root>/app/src%E9/x.js module=file://<root>/app/src%E9/test.mjs
+escape, not UTF-8: url                         !! URIError undefined | URI malformed | input=file://<root>/app/src%E9/test.mjs module=data:
+escape of nothing: url                         !! URIError undefined | URI malformed | input=file://<root>/app/src/100%.mjs module=data:
+base node: with a path: rel                    !! TypeError ERR_INVALID_URL | Invalid URL | input=./x.js
+base node: with a path: abs                    !! TypeError ERR_INVALID_URL | Invalid URL | input=/x.js
+base node: with a path: bare                   !! TypeError ERR_INVALID_URL | Invalid URL | input=node:/a/b
+manifest bom: path                             => <root>/manifests/bom/package.json
+manifest bom: bare m                           => <root>/manifests/bom/package.json
+manifest bom: bare zz                          !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/bom/f.js
+manifest comment: path                         !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/comment/package.json.
+manifest comment: bare m                       !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/comment/package.json.
+manifest comment: bare zz                      !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/comment/package.json.
+manifest dup-exports: path                     => <root>/manifests/dup-exports/package.json
+manifest dup-exports: bare m                   => <root>/manifests/dup-exports/package.json
+manifest dup-exports: bare zz                  !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/dup-exports/f.js
+manifest empty: path                           !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/empty/package.json.
+manifest empty: bare m                         !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/empty/package.json.
+manifest empty: bare zz                        !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/empty/package.json.
+manifest exports-bad-nested: path              !! SyntaxError undefined | Expected double-quoted property name in JSON at position 7 (line 1 column 8)
+manifest exports-bad-nested: bare m            !! SyntaxError undefined | Expected double-quoted property name in JSON at position 7 (line 1 column 8)
+manifest exports-bad-nested: bare zz           !! SyntaxError undefined | Expected double-quoted property name in JSON at position 7 (line 1 column 8)
+manifest garbage-after: path                   !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/garbage-after/package.json.
+manifest garbage-after: bare m                 !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/garbage-after/package.json.
+manifest garbage-after: bare zz                !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/garbage-after/package.json.
+manifest invalid-utf8: path                    !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/invalid-utf8/package.json.
+manifest invalid-utf8: bare m                  !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/invalid-utf8/package.json.
+manifest invalid-utf8: bare zz                 !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/invalid-utf8/package.json.
+manifest isdir: path                           => <root>/package.json
+manifest isdir: bare m                         => <root>/manifests/node_modules/m/package.json
+manifest isdir: bare zz                        !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/isdir/f.js
+manifest name-null: path                       !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/name-null/package.json.
+manifest name-null: bare m                     !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/name-null/package.json.
+manifest name-null: bare zz                    !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/name-null/package.json.
+manifest name-number: path                     !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/name-number/package.json.
+manifest name-number: bare m                   !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/name-number/package.json.
+manifest name-number: bare zz                  !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/name-number/package.json.
+manifest name-twice: path                      => <root>/manifests/name-twice/package.json
+manifest name-twice: bare m                    => <root>/manifests/name-twice/package.json
+manifest name-twice: bare zz                   !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/name-twice/f.js
+manifest nested-trailing-comma: path           => <root>/manifests/nested-trailing-comma/package.json
+manifest nested-trailing-comma: bare m         => <root>/manifests/nested-trailing-comma/package.json
+manifest nested-trailing-comma: bare zz        !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/nested-trailing-comma/f.js
+manifest plain: path                           => <root>/manifests/plain/package.json
+manifest plain: bare m                         => <root>/manifests/node_modules/m/package.json
+manifest plain: bare zz                        !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/plain/f.js
+manifest top-array: path                       !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-array/package.json.
+manifest top-array: bare m                     !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-array/package.json.
+manifest top-array: bare zz                    !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-array/package.json.
+manifest top-null: path                        !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-null/package.json.
+manifest top-null: bare m                      !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-null/package.json.
+manifest top-null: bare zz                     !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-null/package.json.
+manifest top-number: path                      !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-number/package.json.
+manifest top-number: bare m                    !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-number/package.json.
+manifest top-number: bare zz                   !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-number/package.json.
+manifest top-string: path                      !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-string/package.json.
+manifest top-string: bare m                    !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-string/package.json.
+manifest top-string: bare zz                   !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-string/package.json.
+manifest top-trailing-comma: path              !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-trailing-comma/package.json.
+manifest top-trailing-comma: bare m            !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-trailing-comma/package.json.
+manifest top-trailing-comma: bare zz           !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/top-trailing-comma/package.json.
+manifest type-number: path                     !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/type-number/package.json.
+manifest type-number: bare m                   !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/type-number/package.json.
+manifest type-number: bare zz                  !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/type-number/package.json.
+manifest unquoted-version: path                => <root>/manifests/unquoted-version/package.json
+manifest unquoted-version: bare m              => <root>/manifests/unquoted-version/package.json
+manifest unquoted-version: bare zz             !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/manifests/unquoted-version/f.js
+manifest utf16: path                           !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/utf16/package.json.
+manifest utf16: bare m                         !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/utf16/package.json.
+manifest utf16: bare zz                        !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/utf16/package.json.
+manifest ws: path                              !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/ws/package.json.
+manifest ws: bare m                            !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/ws/package.json.
+manifest ws: bare zz                           !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/manifests/ws/package.json.
+two that do not parse: path                    !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/twice/package.json.
+two that do not parse: path .mjs               !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/twice/package.json.
+two that do not parse: directory               !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/twice/package.json.
+two that do not parse: bare                    !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/twice/package.json.
+seq bare: installed, removed #1                !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'late' imported from <root>/seq/bare/src/a.js
+seq bare: installed, removed #2                => <root>/seq/bare/node_modules/late/package.json
+seq bare: installed, removed #3                => <root>/seq/bare/node_modules/late/package.json
+seq bare: installed, removed #4                !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'late' imported from <root>/seq/bare/src/a.js
+seq bare: installed nearer #1                  => <root>/node_modules/outer/package.json
+seq bare: installed nearer #2                  => <root>/seq/late/node_modules/outer/package.json
+seq path: nearer made #1                       => <root>/seq/path/package.json
+seq path: nearer made #2                       => <root>/seq/path/package.json
+seq path: nearer made #3                       => <root>/seq/path/package.json
+seq path: nearer made #4                       => <root>/seq/path/package.json
+seq path: package.json removed #1              => <root>/seq/path2/a/package.json
+seq path: package.json removed #2              => <root>/seq/path2/a/package.json
+seq self: scope gains exports #1               !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'seq-self' imported from <root>/seq/self/src/x.js
+seq self: scope gains exports #2               !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'seq-self' imported from <root>/seq/self/src/x.js
+seq path: target made #1                       !! Error ERR_MODULE_NOT_FOUND | Cannot find module '<root>/seq/created-later.js' imported from <root>/app/src/test.mjs | url=file://<root>/seq/created-later.js
+seq path: target made #2                       => <root>/package.json
+seq path: directory made #1                    !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/seq/absent/a/f.js
+seq path: directory made #2                    => <root>/seq/absent/a/b/package.json
+seq path: directory made #3                    => <root>/seq/absent/a/b/package.json
+seq path: directory made #4                    => <root>/seq/absent/a/b/package.json
+seq: package.json repaired #1                  !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/seq/repair/package.json.
+seq: package.json repaired #2                  !! Error ERR_INVALID_PACKAGE_CONFIG | Invalid package config <root>/seq/repair/package.json.
+seq: package.json repaired #3                  => <root>/seq/repair/package.json
+seq: package.json repaired #4                  => <root>/seq/repair/package.json
+seq: package.json repaired #5                  !! Error ERR_MODULE_NOT_FOUND | Cannot find package 'zz' imported from <root>/seq/repair/f.js
+seq link: made beside a loaded module #1       => <root>/links/packages/a/package.json
+seq link: a file becomes a link #1             => <root>/links/one/package.json
+seq link: a file becomes a link #2             => <root>/links/one/package.json
+seq no base: chdir #1                          !! TypeError ERR_UNSUPPORTED_RESOLVE_REQUEST | Failed to resolve module specifier ".." from "data:": Invalid relative URL or base scheme is not hierarchical. | cause=ERR_INVALID_URL
+seq no base: chdir #2                          !! TypeError ERR_UNSUPPORTED_RESOLVE_REQUEST | Failed to resolve module specifier ".." from "data:": Invalid relative URL or base scheme is not hierarchical. | cause=ERR_INVALID_URL
+seq no base: chdir #3                          !! TypeError ERR_INVALID_URL | Invalid URL | input=./package.json base=data:
+seq no base: chdir #4                          !! TypeError ERR_UNSUPPORTED_RESOLVE_REQUEST | Failed to resolve module specifier "./test.mjs" from "data:": Invalid relative URL or base scheme is not hierarchical. | cause=ERR_INVALID_URL
+reentrant via toString #1                      outer => <root>/app/package.json
+reentrant via toString #2                      inner => <root>/app/node_modules/dep/package.json
+detached, and with another this #1             => <root>/app/node_modules/dep/package.json
+detached, and with another this #2             => <root>/app/node_modules/dep/package.json

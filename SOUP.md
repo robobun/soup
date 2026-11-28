@@ -13877,6 +13877,525 @@ Files: `src/jsc/bindings/sqlite/JSSQLStatement.cpp`, `src/jsc/bindings/sqlite/JS
 `test/integration/bun-types/fixture/sqlite.ts`,
 `test/js/node/__snapshots__/members-of-prototype-objects-for-any-receiver.test.ts.snap`.
 
+### 2026-11-28: `module.findPackageJSON()` in `node:module`, the `package.json` of a package or the one closest to a file
+
+`import { findPackageJSON } from "node:module"` did not link in Bun:
+`SyntaxError: Export named 'findPackageJSON' not found in module 'node:module'`. Through
+`require("node:module")` the property was `undefined`. Node.js has the function since v22.14.0
+and v23.2.0. oven-sh/bun#23898 asks for it since October 2025 (10 thumbs up, ENG-21117). Seven
+pull requests wrote it, and all seven are closed: oven-sh/bun#24098, oven-sh/bun#26618,
+oven-sh/bun#27843, oven-sh/bun#27903, oven-sh/bun#29206, oven-sh/bun#37924 and
+oven-sh/bun#37947, the last one by the inactivity sweep on 2026-11-26. The one review by a
+maintainer is on oven-sh/bun#24098: go through the cache of the resolver and do not walk the
+directories, or the function is slower than the one of Node.js. Published packages that import
+the function by name, and so do not load in Bun: `nuxt-og-image` 7.0.7, `@nuxt/scripts`
+2.0.0-beta.17, `@vite-pwa/sveltekit` 2.0.5 and `@mcp-use/cli` 5.4.1. `@vitest/mocker` 4.1.9
+throws `"module.findPackageJSON" is not available` where it would call it. Now `node:module` has
+it:
+
+```ts
+import { findPackageJSON } from "node:module";
+
+// the package.json of a package, as this file would find the package
+findPackageJSON("react", import.meta.url);
+// => "/app/node_modules/react/package.json"
+
+// the package.json closest to a file or a directory
+findPackageJSON("..", import.meta.url);
+findPackageJSON(import.meta.url);
+findPackageJSON(new URL("./lib/util.js", import.meta.url));
+// => "/app/package.json"
+
+// from CommonJS
+const { findPackageJSON } = require("node:module");
+findPackageJSON("..", __filename);
+```
+
+- A bare specifier (`"react"`, `"@scope/pkg/sub"`) names a package. The answer is
+  `node_modules/<name>/package.json` in the first directory at or above `base` that has
+  `node_modules/<name>` as a directory. Nothing is resolved: `"exports"`, `"main"` and the
+  subpath are not read. So a package with types only is found, which `import.meta.resolve()`
+  and `require.resolve()` refuse.
+- A package that has a `"name"` and an `"exports"` answers for its own name from a file inside
+  of it.
+- A path or a URL (`"."`, `".."`, `"./x.js"`, `"/abs/x.js"`, a `file:` URL, a `URL`) names a
+  target, which has to exist. The answer is the closest `package.json` at or above it. A file is
+  followed through symbolic links first, unless Bun runs with `--preserve-symlinks`. The search
+  ends at a directory named `node_modules`.
+- `base` is an absolute path, a URL as a string, or a `URL`. Without a `base`, only a `file:` URL
+  finds something.
+- What it throws is what Node.js v26.12.1 throws, the version that Bun reports: the class, the
+  `code`, the message and the properties `input`, `base`, `url`, `module` and `cause`. The codes
+  are `ERR_MODULE_NOT_FOUND`, `ERR_INVALID_MODULE_SPECIFIER`, `ERR_UNSUPPORTED_RESOLVE_REQUEST`,
+  `ERR_INVALID_PACKAGE_CONFIG`, `ERR_INVALID_ARG_TYPE`, `ERR_INVALID_ARG_VALUE`,
+  `ERR_MISSING_ARGS`, `ERR_INVALID_URL`, `ERR_INVALID_URL_SCHEME`, `ERR_INVALID_FILE_URL_HOST`
+  and `ERR_INVALID_FILE_URL_PATH`, and a `URIError` without a code for a URL that does not
+  decode.
+- Where Node.js v26.12.1 and its documentation disagree, the function does what Node.js does.
+  With no `package.json` above the target, the documentation says `undefined`, and Node.js
+  answers the path of the target itself. So does this. It is the third question below.
+- A package that was installed or removed after an earlier call is seen by the next call. So is
+  a `package.json` that was made after an earlier call, and a link that was made or changed.
+
+How it is built.
+
+- One row in `nodeModuleObjectTable` (`src/jsc/modules/NodeModuleModule.cpp`) and one `b.fn` in
+  `src/jsc/NodeModuleModule.bind.ts`. Every way to the module reads that row: the named import,
+  the namespace, `require`, `createRequire`, `process.getBuiltinModule` and `module.Module`.
+- The function takes its arguments as they are written (`b.any.variadic`) and counts them, as
+  the function of Node.js does: a call without any is `ERR_MISSING_ARGS`, and a `specifier` that
+  is written as `undefined` is the text "undefined". The table that `bun build --compile --aot`
+  reads is made from the schema, and it takes a required operand that can be `undefined` for one
+  that may be left out. The count keeps the two apart, in compiled code too.
+- The body is `find_package_json` in `src/jsc/NodeModuleModule.rs`. It follows the functions of
+  Node.js v26.12.1 step by step, and each part names the lines that it follows: `findPackageJSON`,
+  `getPackageJSONURL` and `parsePackageName` of `lib/internal/modules/package_json_reader.js`,
+  `defaultResolve`, `moduleResolve` and `finalizeResolution` of
+  `lib/internal/modules/esm/resolve.js`, `GetPackageJSON`, `GetPackageScopeConfig` and
+  `TraverseParent` of `src/node_modules.cc`, and `fileURLToPath` of `lib/internal/url.js`.
+- For a bare specifier Node.js walks up with URLs:
+  `new URL("../../../node_modules/<name>/package.json", last)`. The body does the same with
+  WebKit's URL parser, so a name with `#`, `?` or a space is cut or escaped as in Node.js.
+- What is kept and what is asked. Node.js reads a `package.json` once and keeps it for the life
+  of its realm. It keeps too that a path has none, and where a link leads. Here a `package.json`
+  that the directory cache of the resolver has read is kept, with what `import` made of it.
+  Everything else is asked of the file system on every call: whether `node_modules/<name>` is a
+  directory, whether a path leads to a file, where the links of a file lead, and whether a
+  directory that the cache has read no manifest in has a `package.json`. Each is one `fstatat`,
+  but for the links. For those the function opens the file as a path and reads where the
+  descriptor leads, which is three system calls at any depth, and what `fs.realpathSync()` of
+  Bun and the resolver do. Where that gives no path (no `/proc`, a pipe, a file that was
+  removed), and on the systems that are not Linux, it calls `realpath()`.
+- The cache cannot be trusted for "there is none", and not for a link. It lists a directory when
+  anything first resolves through it: the working directory and each directory above it when Bun
+  starts, and each directory that an `import` walked. Node.js would not have asked yet. So a
+  `package.json` or a link that was made after that is there for Node.js and was not there for
+  the cache.
+- A `package.json` that is there and that the cache has no manifest of goes to
+  `Resolver::package_scope` in the new file `src/resolver/find_package_json.rs`. First the cache
+  lists the directory, if it has not yet, as for an `import`. If it has no manifest then, the
+  call reads the file, with the reader and the parser of the cache, in a scope that frees what
+  the parser made. If the file system refuses, that is the `Cannot read package config` of
+  Node.js v26.12.1. If the text is no manifest, that is its `Invalid package config`. If it is
+  one, the cache is behind the file: it lists that one directory again and has the manifest
+  from then on. What the cache has of a directory is never freed, so this happens once for each
+  change and not once for each call. Where another listing cannot give the cache the manifest,
+  the call answers from what it read: the directory cannot be listed, or it has another entry
+  whose name differs by case only.
+- The resolver writes a warning to the log of the VM for a `package.json` that it cannot parse.
+  During a call it writes to a log of the call, which is dropped.
+- Three codes are new in `src/jsc/bindings/ErrorCode.ts`: `ERR_INVALID_MODULE_SPECIFIER`,
+  `ERR_INVALID_PACKAGE_CONFIG` and `ERR_UNSUPPORTED_RESOLVE_REQUEST`. Rust can make a plain
+  `URIError` now (`JSGlobalObject::create_uri_error_instance`).
+- Four rules that the resolver or `fetch()` had already are used and not written again. Each is
+  one function now, and what had the rule calls it: the name of a package that Node.js accepts
+  (`Package::parse_valid_name`, for `Package::parse`), an encoded separator in a specifier
+  (`has_encoded_separator`, for the `"exports"` resolution), an encoded separator in the path of
+  a `file:` URL (`bun_url::file_url_path_has_encoded_separator`, for `fetch()`), and what text
+  is a manifest (`PackageJSON::parse_manifest_json`, for `PackageJSON::parse`). An `ExportsMap`
+  knows whether its JSON was a string, an array or an object, which is what Node.js asks.
+- `src/codegen/builtins/data/module-exports.txt` has the name, for `bun build --compile --aot`.
+  The docs say how the function differs from Node.js and what it does in a compiled executable.
+
+What the design review decided, before the code. It compared six designs: a native function
+over the directory cache with a stat for each candidate, a port of Node's function to a
+JavaScript builtin, a lookup from the directory cache alone, oven-sh/bun#37947 as it was
+written, a new mode of `VirtualMachine::resolve` (what oven-sh/bun#37924 did), and no change.
+
+- It picked the native function, with a confidence of 0.85. The reason in its words: the cause
+  is one missing row, the function asks the file system where Node.js asks it and reads a cache
+  where Node.js reads a cache, and a program that never calls it pays for one row and for the
+  text of the function.
+- The JavaScript port lost because every VM pays for a JavaScript builtin when it is made, and
+  because it reads a `package.json` with `JSON.parse`: it throws for a manifest with a comment
+  that `import` in Bun reads.
+- The lookup from the cache alone lost because the listing of a directory is read once. After a
+  package is installed or removed, three orders of calls get a wrong answer.
+- oven-sh/bun#37947 lost as written. It does not apply to the tree of today (6 of its 10 files
+  conflict), it adds a test of the listing to every directory that a compiled executable fills,
+  it changes an error of `Bun.fileURLToPath`, and its own tests expect what Node.js does not do
+  in 25 to 29 cases. The rules of the lookup and the comparison with Node.js in this commit
+  started from it, and from oven-sh/bun#37924 by eduardoaugustolb, which it continued.
+- The mode of `VirtualMachine::resolve` lost because it answers which file an `import` loads,
+  and not where the package is.
+
+The commit is not the pick as the design review wrote it. Four parts of its plan did not hold.
+The review of the diff is the evidence for the first three.
+
+- The plan took the place of a `package.json` from the directory cache and changed no function
+  of the resolver. The cache can be older than the first call (see above), and "the listing has
+  the file and the cache has no manifest" does not mean that the file is invalid. So a directory
+  without a kept manifest is asked, and a file that is there is read before it is called
+  invalid.
+- The plan took `ERR_MISSING_ARGS` from the schema (`requiredArguments: 1`). The row that the
+  compiler reads then said that a `specifier` may be left out where it is `undefined`, and a
+  test of that table went red. The body counts its arguments.
+- The plan followed Node.js v26.3.0, the Node.js of this machine. Bun reports v26.12.1, which
+  throws for a `package.json` that it cannot read, where v26.3.0 went on. The reference is
+  v26.12.1.
+- The plan measured nothing on a release build. The measurement of the resolver found a slip of
+  this commit: an `#[inline(never)]` of `PackageJSON::parse` had moved to the new function in
+  front of it, and each `package.json` that the resolver parses cost 49 instructions more. It is
+  back.
+
+What the review of the diff found. It read a first cut of this commit, which was not pushed.
+Its verdict: the function is wanted, and the cut was to merge after changes. These are its
+findings and what the commit does now.
+
+- A valid `package.json` that was written after its directory was listed was
+  `ERR_INVALID_PACKAGE_CONFIG` once an in-process `Bun.build()` had listed the directory again:
+  the first cut called a file invalid if the listing had it and the cache had no manifest. The
+  file is read now. A test builds and asks.
+- A `package.json` that did not parse was an error for the life of the process, also after it
+  was repaired. Node.js reads such a file again on every call, and so does this.
+- For a file of an auto-installed package the answer was the path of the file: a directory in
+  the install cache has no directory above it that the resolver gave it as its parent, and the
+  first cut took that for the root of the file system. The same happened below a directory that
+  was made after something had asked for it. The search goes up by the path now. There is a
+  test in `test/cli/run/run-autoinstall.test.ts`.
+- Started in the directory that it then made its files in, the fixture differed from Node.js in
+  6 more lines: Bun had listed its working directory before the files were there. The test runs
+  the fixture both ways now.
+- `test/aot/builtins/omitted-operands.test.ts` failed (see above).
+- `cargo clippy` refused one `match` of the first cut.
+- The real path of `F.js` was taken from the entry of `f.js`, because the listing ignores case.
+  On a file system that tells the two apart, the answer was the `package.json` of another
+  package. The listing gives no real path now (see the second review).
+- A `file:` URL with an escape that is no UTF-8 (`%E9`) decoded to an empty path, which the
+  search read as the working directory. It is the `URIError` of Node.js now, and so is a `%`
+  that escapes nothing. These were two of the pinned lines of the first cut.
+- An `"exports"` object that mixes `"."` keys and conditions is no valid map to Bun's resolver.
+  The first cut then took the package for one without `"exports"` and answered another copy in
+  `node_modules`. Node.js asks whether the JSON is an object.
+- `--preserve-symlinks` and `NODE_PRESERVE_SYMLINKS=1` were not read.
+- A `URL` with an own `auth` property is no URL to Node.js. The first cut took every `URL`.
+- The test for "cannot be read" as another user showed one more rule, which the review did not
+  name: Node.js goes on after a `package.json` that it throws for, so its error is for the last
+  such file on the way up. Four lines of the fixture pin it.
+- The first cut wrote five cases of Node's own test again in `bun:test`. The file of Node.js is
+  vendored now (`test/js/node/test/parallel/test-find-package-json.js`, 9 of its 11 cases run,
+  and the two that start Node.js with `--loader` are skipped in Bun).
+- The first cut had its own parser for a package name, its own scan for an encoded separator,
+  and a third copy of the checks of `fileURLToPath`. See "four rules" above.
+- The test that compiles an executable ran for 4 seconds on a debug build and out of time under
+  load, and each such run left an executable of 1.8 GB behind: the disk of the machine filled up
+  during the review. It has the 60 seconds that the other compile tests have.
+- On Windows an answer of the function (`\\?\C:\app\package.json`) was no `base` for the next
+  call. The prefix is taken off, as `pathToFileURL()` of Node.js does. This has not run.
+- The compatibility page only lost the name from its "Missing" list. It says the difference
+  now, and the pages of the compiler say what a compiled executable finds.
+
+What the second review found. Six readers took the rework apart. One changed the files between
+the calls, one read the code of the resolver, one compared with Node.js by generated calls, one
+read the functions that are shared now, one looked at threads and at compiled code, and one
+read the tests. The rework was not pushed either. These are their findings and what the commit
+does now.
+
+- The rework took the real path of a file from the listing of its directory, as an `import`
+  does. That was wrong wherever the listing was older than a link: a link that was made or
+  given another target after its directory was listed, two names that differ by case only, and
+  a directory that the user may enter and not list. In 12 scripts of the review that change
+  files between calls, 29 answers were neither what Node.js answers in the same process nor
+  what a new Node.js answers, and 5 answers of a new process were wrong. The real path is asked
+  on every call now. 7 such answers are left, and no wrong one from a new process. Each of the 7
+  is a `package.json` that Bun had read and that was removed or broken after that. Node.js
+  keeps such a file too, once it has read it.
+- The first way to ask was `realpath()`, which reads each part of the path as a link. For a
+  file in a pnpm layout, with 16 parts in its path, a call then took 9.0 µs, against 10.5 µs in
+  Node.js. With the descriptor it takes 4.6 µs.
+- The check "is this text a manifest" left what the parser made in the store of the thread. A
+  `package.json` that does not parse is read on every call, here as in Node.js: 200,000 calls
+  kept 1 GB. The parse has a scope of its own now, and a test measures the process.
+- A valid `package.json` beside a directory named `PACKAGE.JSON` can never be a manifest of the
+  cache, because the listing has one entry for the two names. Every call listed the directory
+  again, and the cache kept each listing: 117 MB after 2,000 calls. The cache lists again only
+  if that can give it the manifest.
+- A package did not find itself by its own name in a directory that cannot be listed (mode
+  111), because only the cache had manifests. The call reads the file there.
+- A `package.json` in UTF-16 was a manifest when the cache read it and was invalid when the
+  call read it. The call has the reader of the cache now.
+- For a `base` with an escape that is no UTF-8, Node.js first looks for the package of `base`,
+  with a path that its C++ side decodes without a check. The `URIError` comes after that. So a
+  `package.json` that does not parse on that path is the error there. The function decodes the
+  same way for that one search.
+- `ERR_INVALID_ARG_VALUE` of Node.js shows 128 characters of the value. The function cuts its
+  one such message there. Bun's other messages of that code show the whole value, and this
+  commit does not change them.
+- The test that runs the fixture under the Node.js of the machine took any `node` on the
+  `PATH`. Where no Node.js is installed, `bun run` puts one there that is Bun. The test asks the
+  program what it is. One line of the fixture depended on the length of the path of the
+  temporary directory, and the test compared its pinned lines in the order of the file.
+- A list of small differences came with the findings. Three of them are gone. A path from a
+  `node:` URL that has a path is `ERR_INVALID_URL`. A package name with a `#` is cut as
+  JavaScript cuts a string, also in the middle of a surrogate pair. An error for the real path
+  of a file names `lstat`, as the error of Node.js does.
+- After these changes the 38,376 generated calls of the review that stay away from the known
+  differences print the same under Node.js v26.12.1 and under the debug build. Of its 27,280
+  other generated calls, 153 end Node.js with a failed assertion, and none ends the debug
+  build.
+
+The two reviews also asked for things that this commit does not do.
+
+- Tests on macOS and Windows: a run of the fixture on macOS, and cases for the Windows paths.
+  There is no such machine here, and the fixture has names that differ by case only.
+- Lookups that answer from inside a compiled executable, as `import.meta.resolve()` does. The
+  function asks the disk only. The docs say it, and the compile test has the answer of
+  `import.meta.resolve()` beside it.
+- One place in the resolver for "the `package.json` that governs this directory". The search of
+  this commit is the fifth one. It is the one that asks the file system.
+- A test for each kind of manifest that shows what `import` does beside what the function does.
+- A bare specifier with a lone surrogate is named with U+FFFD in the message of its error.
+- A run with a temporary directory whose path has a blank, a `%`, a `#` or a `?`. The fixture
+  prints paths and URLs of its files, and the test skips the comparison there.
+
+Where it differs from Node.js v26.12.1. A fixture of 332 calls runs under both, and the test
+compares the lines: 293 are the same, and the test pins the other 39.
+
+- 35 lines are about what a `package.json` may be. The function answers from what `import` in
+  Bun reads, and Node.js has a JSON parser of its own.
+  - 30 lines: Node.js refuses a comment, a comma at the end, text after the end, an empty file,
+    invalid UTF-8, UTF-16, and a `"name"` or a `"type"` that is no string. It throws
+    `ERR_INVALID_PACKAGE_CONFIG` or a `SyntaxError`. Bun reads these files.
+  - 3 lines: Node.js parses only the values that it looks at. `"version": 1.0.0` without quotes
+    is no error to it. Bun parses the whole file and throws `ERR_INVALID_PACKAGE_CONFIG`.
+  - 2 lines: of a key that is there twice, Node.js takes the last and Bun the first. A key that
+    is written with an escape (`"n\u0061me"`) is that key to Bun and another key to Node.js.
+- 4 lines are files that changed after an earlier call: a `package.json` that was made nearer
+  to a file (3), and a file that became a link (1). Node.js keeps its first answer. Bun finds
+  what is there now.
+- A `package.json` that `import` has read is kept for every thread and for every later test
+  file of `bun test`. Node.js keeps what it has read in the realm that read it. So a manifest
+  that changed after Bun first read it is the old one here, where a new Worker of Node.js reads
+  the new one. An empty file is a manifest to Bun, so a `package.json` that is read between the
+  moment a writer empties it and the moment it writes the text is kept empty.
+- A failed `require()` makes the cache of Bun list a directory again, and then a `package.json`
+  that changed is read anew. Node.js has no such moment.
+- Node.js adds "Did you mean to import ..." to an `ERR_MODULE_NOT_FOUND` if `require()` from the
+  working directory finds the specifier. The hint is not added.
+- For the specifier `""` Node.js goes on to look for `index.js` in `node_modules` itself. Here
+  it is always `ERR_MODULE_NOT_FOUND`.
+- The function is not a constructor. In Node.js `new findPackageJSON("x")` runs the function
+  and gives an empty object.
+- The `package.json` closest to a directory is answered without a `//` that the input had.
+  Node.js keeps it: `/app//src/` gives `/app//package.json` there.
+- A `file://host/` URL as the `base` of a bare specifier ends Node.js with a failed assertion in
+  C++. Here it throws `ERR_INVALID_URL`, which can be caught.
+- An object that is no `URL` and has an `href` and a `protocol` is a URL to Node.js, which then
+  reads its `hostname` and `pathname`. Here its `href` is parsed.
+- A target that has no path, such as `/dev/stdin` of a pipeline: Node.js answers
+  `/proc/<pid>/fd/pipe:[n]`. Here the error is `ENOENT`.
+- A NUL and then a `/` after the name of a file: Node.js reads the file before the NUL as a
+  `package.json` and throws for it. Here the search goes on above it.
+- In the text of a refused value, Bun writes `\x7f` where Node.js writes `\x7F`, and picks
+  other quotes for a path that has both `'` and `"`. The number `-0` is shown as `0`. These
+  texts come from the function that all of Bun's Node.js errors use.
+- In an executable from `bun build --compile`, the `package.json` files on the disk are not read
+  unless it was built with `--compile-autoload-package-json`. The function knows which directory
+  has one, so a bare specifier and a path answer as above. A package does not find itself by
+  its own name there, and a `package.json` that does not parse is no error. A `base` or a target
+  inside the executable (`import.meta.url` of its own module is `file:///$bunfs/root/...`)
+  finds nothing: `ERR_MODULE_NOT_FOUND`. There the function does not fill the directory cache
+  either.
+- Windows and macOS did not run. The code for Windows (the `\\?\` prefix that Node.js puts on a
+  path that it read a `package.json` from, a drive for a `base` without one, `\` in a `file:`
+  URL) is type-checked for the Windows targets and nothing more.
+
+Three questions for a maintainer.
+
+- For a bare specifier the function makes one stat for each directory above `base`, on every
+  call, which is the count of Node.js. The cache knows which of these directories had a
+  `node_modules` when it listed them. With that, a warm call needs one stat, and one order of
+  calls gets a stale answer: a package found further up, then installed nearer, is still found
+  further up. Is the count of Node.js right here, or the one stat?
+- For a path, and for the package of `base`, the function makes one stat for each directory
+  between the start and the `package.json`, on every call, and for a file three system calls
+  for its real path. Node.js asks once for each path and keeps the answer for its realm. The
+  first cut asked the cache alone: no system call, and a wrong answer for a `package.json` or a
+  link that was made after Bun listed the directory. The price is in the tables below. A call
+  with the `file:` URL of a file took 1.09 µs in the first cut and takes 2.90 µs now. From
+  about 20 directories between a file and its `package.json`, a call is slower than in Node.js.
+  Is that the right side of the trade?
+- With no `package.json` above a target, Node.js v22.23.5 and v24.13.0 answer `undefined`, as
+  the documentation says. Node.js v24.22.3, v26.3.0, v26.12.1 and v26.13.1 answer the path of
+  the target. This commit does what v26.12.1 does. A caller that was written for
+  `string | undefined` reads that path as a manifest.
+
+What was checked.
+
+- Tests, on the debug build: `describe("findPackageJSON")` in
+  `test/js/node/module/node-module-module.test.js` has 15 cases, and the file passes (102, and 4
+  are skipped: one for Windows, one that needs a user other than root, one that needs a Node.js
+  v26.12.1 or later on the machine, and one that measures memory, which a build with ASAN
+  cannot). The 8 files of `test/js/node/module/` pass (180). The vendored test of Node.js passes
+  (9, and 2 skipped). The case in `run-autoinstall.test.ts` passes.
+- The case for another user passes as the user `nobody`. The memory case passes on a release
+  build of this commit, and fails on a release build of the rework: 104 MB against a limit of
+  30 MB.
+- On the release build of upstream the test file does not load
+  (`Export named 'findPackageJSON' not found`), 7 cases of the vendored test fail, and the
+  auto-install case fails.
+- The recorded file is what Node.js v26.12.1 prints: with that Node.js first on the `PATH`, the
+  case that runs Node.js passes. The two cases for a `package.json` in the root directory have
+  the answers of Node.js v26.12.1 in the same `chroot`. `--preserve-symlinks` was compared with
+  Node.js v26.12.1 by hand.
+- The fixture runs with `BUN_JSC_validateExceptionChecks=1` and writes nothing to stderr, from
+  both working directories.
+- The scripts of the two reviews ran again on the debug build of this commit, those for
+  permissions as the user `nobody`. Each that showed a wrong answer prints what Node.js v26.12.1
+  prints now, or a difference of the list above. In a `chroot` without `/proc` the function
+  follows a link as Node.js does, where `fs.realpathSync()` of Bun throws.
+- For `bun build --compile --aot`: `test/aot/builtins/omitted-operands.test.ts`,
+  `test/aot/missing-builtin-export.test.ts` and `test/aot/builtins/module-exports.test.ts` pass
+  (10), with the engine folder of the prebuilt WebKit in `AOT_ENGINE_DIRECTORY`.
+  `test/internal/builtins-table/` passed on the rework (149, in 32 minutes). The schema and the
+  tables did not change after that, and it did not run again. An executable that was built with
+  `--aot` throws `ERR_MISSING_ARGS` for `findPackageJSON()` and looks for a package named
+  "undefined" for `findPackageJSON(undefined, __filename)`.
+- What else uses the changed functions: `test/js/bun/resolve/` (930 pass, and 1 case that ran
+  out of time beside the others passes alone), `test/bundler/esbuild/packagejson.test.ts` (94),
+  and the `file://` cases of `test/js/web/fetch/fetch.test.ts` (3).
+- `cargo fmt --all --check`, `clang-format` and prettier on the changed files, `cargo clippy`
+  for the four crates that changed, and `cargo check -p bun_jsc` for the 12 targets of CI (with
+  `-p bun_runtime` for three of them) pass. `cargo clippy` for the whole workspace passed on the
+  rework. The source lints pass on the release build of upstream (230).
+- Not run: macOS and Windows, beyond `cargo check`. No release build with link-time
+  optimization: the machine cannot link one.
+
+What it costs. The machine has no `strace`, no `valgrind` and no `perf`. The counts below come
+from a small `ptrace` counter of the system calls of the main thread, from the counter of user
+instructions of the processor (`perf_event_open`), and from release builds of the parent and of
+this commit without link-time optimization (`--profile=release --lto=off`).
+
+A program that never calls the function:
+
+- The binary has 24,000 bytes more text and 448 bytes more read-only data (`size -A`: `.text`
+  124,218,032 to 124,242,032, `.rodata` 26,619,012 to 26,619,460). `.data`, `.data.rel.ro` and
+  `.bss` are the same. `nodeModuleObjectTableValues` grows by one row of 40 bytes.
+- `check_package_path`, `dir_info_uncached` and `dir_info_cached_maybe_log` of the resolver
+  have the same size in both linker maps. `load_node_modules` is 67 bytes smaller and
+  `ExportsMap::parse` 23 bytes larger, for the shared rules.
+- 1,000 bare `Bun.resolveSync()` calls over 40 directories take 14,153,680 instructions before
+  and 14,165,581 after. 1,000 packages that are resolved for the first time, each with a
+  `package.json` to parse, take 26,414,157 before and 26,421,312 after. Each is the median of 7
+  runs without the JIT, and the runs of one build differ by more than the two builds do.
+- `bun -e '0'` takes 4,451,877 instructions before and 4,453,725 after (the median of 11 runs
+  that took turns, which go from 4,441,162 to 4,484,223). A Worker takes 38.83 million before
+  and 38.86 million after, inside the spread of the runs.
+- An executable from `bun build --compile` that prints one line, run below a `package.json` and
+  a symbolic link to one: 235 system calls on the main thread in both builds, the same count
+  for each call.
+- A realm has one more export name for `node:module` (29 to 30). The table of error codes has 3
+  more rows (370 to 373), which is 24 bytes in the cache of a realm that has made a Node.js
+  error.
+- A package that tests for the function takes its own way with the function from now on, and
+  no longer the way that it had without.
+
+A call, after the first one from a directory. The file that asks is one directory below its
+`package.json`.
+
+| call                                                 | system calls                                    | Node.js v26.12.1 | time, µs         | Node.js, µs         |
+| ---------------------------------------------------- | ----------------------------------------------- | ---------------- | ---------------- | ------------------- |
+| `"dep"`, found in the second directory, `base` a URL | 3 `newfstatat`                                  | 2 `statx`        | 2.34, 2.35, 2.36 | 6.69, 6.73, 6.77    |
+| the same, `base` a path                              | 3 `newfstatat`                                  | 2 `statx`        | 2.49, 2.51, 2.53 | 6.90, 6.93, 6.99    |
+| `"nope"`, not found from 5 directories deep, a throw | 12 `newfstatat`                                 | 6 `statx`        | 6.75, 6.79, 6.81 | 12.66, 12.68, 12.89 |
+| the package's own name                               | 1 `newfstatat`                                  | 0                | 0.90, 0.90, 0.91 | 4.26, 4.30, 4.35    |
+| a `file:` URL of a file                              | 2 `newfstatat`, 1 `openat`, `readlink`, `close` | 1 `statx`        | 2.86, 2.90, 2.92 | 7.42, 7.60, 7.78    |
+| `".."` from a file                                   | 0                                               | 4 `statx`        | 0.60, 0.61, 0.62 | 17.08, 17.28, 17.44 |
+
+- The times are the lowest, the median and the highest of 5 runs of 20,000 calls, with Node.js
+  and Bun in turns. The system calls are 1,001 calls minus 1 call, divided by 1,000.
+- The calls that Node.js does not make are the second question: one stat for each directory
+  without a kept `package.json` between the start and the `package.json`, and three calls for
+  the real path of a file. The third row has no `package.json` above it, so it asks all 6
+  directories twice. The first cut, which asked the cache alone, took 1.94, 2.09, 5.25, 0.46,
+  1.09 and 0.55 µs for the six rows.
+- The stats grow with the distance, and each one walks a longer path. A call with the `file:`
+  URL of a file that is some directories below its `package.json`:
+
+| directories between the file and its `package.json` | 1   | 4   | 8    | 16   | 32   | 64   |
+| --------------------------------------------------- | --- | --- | ---- | ---- | ---- | ---- |
+| Node.js, µs                                         | 8.1 | 8.7 | 10.0 | 13.4 | 20.6 | 36.9 |
+| Bun, µs                                             | 2.9 | 4.2 | 6.2  | 11.9 | 28.5 | 84.4 |
+
+- For a file of a package in a pnpm layout (16 parts in its path, two directories below its
+  `package.json`) the `file:` URL, the package's own name, a dependency and `".."` take 4.6,
+  1.9, 4.9 and 1.4 µs. In Node.js they take 10.5, 5.7, 9.4 and 18.9 µs.
+- In user instructions a call is 17,669 for the first row (Node.js: 88,207), 54,613 for the
+  third (182,257) and 8,530 for the fifth (123,318).
+- A call makes 29 to 56 native allocations and frees each before it returns, but the string of
+  the answer (the `malloc` count of the debug build with `Malloc=1`; 139 for the call that
+  throws). Most are URLs and their strings: each step up is a `new URL()`, as in Node.js.
+- The first call reads no directory, unless it finds a `package.json` that the cache has not
+  read. Then the cache lists the directory of that `package.json` and each directory above it,
+  as an `import` from there does, and keeps the listings. In a directory with many entries that
+  costs what `require.resolve()` costs in Bun today, and Node.js lists nothing:
+
+| entries of the directory that has the `package.json` | first call, Node.js | first call, Bun | memory that Bun keeps | `require.resolve()` of the parent build |
+| ---------------------------------------------------- | ------------------- | --------------- | --------------------- | --------------------------------------- |
+| 1,000                                                | 0.2 ms              | 0.3 to 0.4 ms   | 0.7 MB                | 0.3 to 0.4 ms, 2.8 MB                   |
+| 10,000                                               | 0.2 ms              | 2.6 to 2.8 ms   | 2.5 MB                | 2.4 ms, 4.9 MB                          |
+| 200,000                                              | 0.2 ms              | 54 to 57 ms     | 37.0 MB               | 52 to 55 ms, 37.4 MB                    |
+
+- Where the directory of the file has that many entries and its `package.json` is one
+  directory up, the first call takes 0.05 to 0.11 ms at each size and keeps nothing. The rework
+  listed the directory of the file too: 62 to 69 ms for 200,000 entries.
+
+Not in this commit.
+
+- The other names that `node:module` does not have: `registerHooks`, `stripTypeScriptTypes`,
+  `getSourceMapsSupport`, `setSourceMapsSupport` and `Module#load()`. An import of one of them
+  fails as the import of this one did.
+- Node's rules for what a `package.json` may be. The function shares the manifest with `import`,
+  so the 27 lines change when the loader of Bun changes, and not before.
+- The hint "Did you mean to import", and `index.js` in `node_modules` for the specifier `""`.
+- A fix for `Bun.fileURLToPath()` and `url.fileURLToPath()`, which take a `%` that escapes
+  nothing, where Node.js throws. Only this function refuses it.
+- Types. `@types/node`, which `bun-types` depends on, declares the function.
+
+The rebase of the day.
+
+- Upstream moved by 6 commits, to e3bbc3fc386 (oven-sh/bun#49637). 87 patches went onto it.
+  None was dropped.
+- 14 patches stopped the rebase, most of them on oven-sh/bun#49670, which changes who owns a
+  queued task, and on oven-sh/bun#49674, which types the calls between Rust and JavaScriptCore.
+  - The `wc` builtin (2026-08-15) and the `for` loops (2026-09-23): their two tasks of the
+    shell are boxed tasks of the new kind now, which the queue owns.
+  - Background commands (2026-11-11): upstream ported the task of the shell's `Async` state to
+    the new kind. The patch replaces that state, so the task went again. Git merged the count
+    of task tags to 84 without a conflict, and it is 83.
+  - `.kill()`, `.signal()` and `.timeout()` for `$` (2026-09-15): upstream rewrote the `yes`
+    builtin into two ways to write. The stop check of the patch is in both.
+  - Response compression (2026-09-04), the `bytes` loader (2026-09-10), S3 metadata
+    (2026-09-27), `--filter '[rev]'` (2026-10-17), `jsr:` (2026-10-18), `globalSetup`
+    (2026-10-31), the empty path operand (2026-10-31), the `cut` builtin (2026-11-15),
+    `maxArrayLength` (2026-11-16) and `bun upgrade <version>` (2026-11-19): a few lines each,
+    where upstream had changed a signature or a line beside the patch.
+- 3 more patches applied and did not compile: `--reporter=json` (2026-08-24),
+  `.kill()` for `$` (2026-09-15) and `collectCoverageFrom` (2026-09-26). A binding that takes
+  references now, a field that is a `Cell` now, and a method that is a field now. Each fix is in
+  its patch.
+- `cargo fmt` changed one hunk in each of two patches after the conflicts. Each is in its patch.
+- The tip of the rebased stack was built as a debug build, and the 140 test files that the
+  stack touches ran on it. They pass but for the cases that failed before this rebase too:
+  `leaks > scan` of `glob/leak.test.ts` (408 MB against a limit of 400 MB), one case of
+  `test-aot.test.ts` that prints one stack frame less, and the MySQL logins and the Node.js
+  version of this machine (13 cases and 1 case). Four files ran out of time while the machine
+  did other work, and pass alone.
+- The fork's three workflows were green for the push before this one (90eee44900d).
+
+Files: `src/jsc/NodeModuleModule.rs`, `src/jsc/NodeModuleModule.bind.ts`,
+`src/jsc/modules/NodeModuleModule.cpp`, `src/resolver/find_package_json.rs`,
+`src/resolver/lib.rs`, `src/resolver/package_json.rs`, `src/url/lib.rs`,
+`src/runtime/webcore/fetch.rs`, `src/jsc/bindings/ErrorCode.ts`,
+`src/jsc/bindings/BunString.cpp`, `src/jsc/bindings/headers-handwritten.h`,
+`src/jsc/bun_string_jsc.rs`, `src/jsc/JSGlobalObject.rs`,
+`src/codegen/builtins/data/module-exports.txt`, `docs/runtime/nodejs-compat.mdx`,
+`docs/compiler/executables.mdx`, `docs/compiler/compatibility.mdx`,
+`test/js/node/module/node-module-module.test.js`,
+`test/js/node/module/find-package-json-fixture.cjs`,
+`test/js/node/module/find-package-json-fixture.node-v26.12.1.txt`,
+`test/js/node/test/parallel/test-find-package-json.js`, `test/cli/run/run-autoinstall.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

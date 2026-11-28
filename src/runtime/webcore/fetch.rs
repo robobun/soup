@@ -930,32 +930,17 @@ fn fetch_impl(
         }
         // As `fileURLToPath` does: an encoded separator would become a real
         // one below, and walk out of whatever the caller checked `pathname` against.
-        if url_type == URLType::File {
-            let mut encoded_separator = false;
-            let mut rest = url.path;
-            while let Some(percent) = bun_core::strings::index_of_char(rest, b'%') {
-                rest = &rest[percent as usize + 1..];
-                encoded_separator = match rest {
-                    [b'2', b'f' | b'F', ..] => true,
-                    [b'5', b'c' | b'C', ..] => cfg!(windows),
-                    _ => false,
-                };
-                if encoded_separator {
-                    break;
-                }
-            }
-            if encoded_separator {
-                let message = if cfg!(windows) {
-                    "File URL path must not include encoded \\ or / characters"
-                } else {
-                    "File URL path must not include encoded / characters"
-                };
-                let err = global_this.to_type_error(
-                    jsc::ErrorCode::INVALID_FILE_URL_PATH,
-                    format_args!("{message}"),
-                );
-                return Ok(JSPromise::rejected_promise(global_this, err).to_js());
-            }
+        if url_type == URLType::File && bun_url::file_url_path_has_encoded_separator(url.path) {
+            let message = if cfg!(windows) {
+                "File URL path must not include encoded \\ or / characters"
+            } else {
+                "File URL path must not include encoded / characters"
+            };
+            let err = global_this.to_type_error(
+                jsc::ErrorCode::INVALID_FILE_URL_PATH,
+                format_args!("{message}"),
+            );
+            return Ok(JSPromise::rejected_promise(global_this, err).to_js());
         }
         let mut path_buf2 = bun_paths::path_buffer_pool::get();
         let decoded_len = match PercentEncoding::decode_into(

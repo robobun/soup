@@ -133,6 +133,21 @@ pub mod whatwg {
     pub fn path_from_file_url(str: &String) -> String {
         URL__pathFromFileURL(str)
     }
+    /// Whether the path of a `file:` URL has a separator that is percent-encoded: `%2F`, and on
+    /// Windows `%5C`. `fileURLToPath()` of Node.js refuses such a path, because the decoded
+    /// separator would lead out of what a caller checked the path against.
+    pub fn file_url_path_has_encoded_separator(pathname: &[u8]) -> bool {
+        let mut rest = pathname;
+        while let Some(percent) = strings::index_of_char_usize(rest, b'%') {
+            rest = &rest[percent + 1..];
+            match rest {
+                [b'2', b'f' | b'F', ..] => return true,
+                [b'5', b'c' | b'C', ..] if cfg!(windows) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
     /// Returns the origin (`scheme://host[:port]`) prefix of `slice` as a borrowed
     /// subslice, or `None` if `slice` does not parse as a valid WHATWG URL.
     ///
@@ -344,8 +359,9 @@ pub mod whatwg {
 // Re-export the free helpers at crate root so lower-tier callers can write
 // `bun_url::join(...)` / `bun_url::href_from_string(...)` (install, http, bake, js_parser).
 pub use whatwg::{
-    file_url_from_string, href_from_string, href_from_string_without_fragment, join,
-    join_without_fragment, origin_from_slice, path_from_file_url,
+    file_url_from_string, file_url_path_has_encoded_separator, href_from_string,
+    href_from_string_without_fragment, join, join_without_fragment, origin_from_slice,
+    path_from_file_url,
 };
 
 /// Where the authority ends, which is where the search for the `@` of the userinfo stops.
