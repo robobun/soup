@@ -17,6 +17,7 @@
 pub mod data_url;
 pub mod dir_info;
 pub mod error;
+pub mod find_package_json;
 
 pub enum LinkedSignatures {}
 
