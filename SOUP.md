@@ -14396,6 +14396,188 @@ Files: `src/jsc/NodeModuleModule.rs`, `src/jsc/NodeModuleModule.bind.ts`,
 `test/js/node/module/find-package-json-fixture.node-v26.12.1.txt`,
 `test/js/node/test/parallel/test-find-package-json.js`, `test/cli/run/run-autoinstall.test.ts`.
 
+### 2026-11-29: `test` and `[` shell builtins, the tests of `sh` without a program on `PATH` and without a process
+
+`[ -f package.json ]` was not a command of Bun Shell. The shell ran the program named `[` from
+`PATH`. Linux and macOS have one. Windows has none, and an image without coreutils has none
+either. There the answer was `bun: command not found: [` and exit code 1, and a script cannot
+tell that from "no". With an empty `PATH` and a file named `there`, Bun 1.4.3 answers
+`[ -f there ] || echo fallback` with the error and `fallback`, and `[ -f there ] && echo yes`
+with the error alone. On Windows `bun run` runs the scripts of a
+`package.json` in Bun Shell, and `bun install` runs the lifecycle scripts of the dependencies
+through `bun exec` where it finds no POSIX shell (`ScriptArgv::new` in
+`src/install/lifecycle_script_runner.rs`). `"prepare": "[ -d .git ] && husky || true"` is a
+script of that kind. Where the program is there, every test started it: the condition of
+`while [ $i -lt 1000 ]` was 1,000 processes. `[[ ... ]]` is syntax of the shell, it holds one
+test, and it has no `!`, `-a`, `-o`, `-r`, `-w` and `-x` (2026-08-20). oven-sh/bun#9716 lists
+the commands to build in (37 thumbs up). `test` is not on the list, which says that it is not
+exhaustive. Now both are builtins, on every platform:
+
+```ts
+import { $ } from "bun";
+
+await $`[ -d dist ] || mkdir dist`;
+await $`test -f .env && echo "there is a .env file"`;
+await $`if [ -n "$CI" -o ! -d node_modules ]; then bun install --frozen-lockfile; fi`;
+await $`i=0; while [ $i -lt 3 ]; do echo "attempt $i"; i=$((i + 1)); done`;
+
+// 0 holds, 1 does not, 2 cannot be read: "[: x: integer expression expected"
+const { exitCode } = await $`[ ${a} -nt ${b} -o ! -s ${b} ]`.nothrow();
+```
+
+- The primaries are those of the `test` builtin of bash. On a file:
+  `-e -a -f -d -s -r -w -x -L -h -p -S -b -c -u -g -k -O -G -N`. On two files: `-nt -ot -ef`.
+  On strings: `-z -n = == != < >`. On integers: `-eq -ne -lt -le -gt -ge`. On a descriptor:
+  `-t`. On a variable: `-v`. `!` negates, `-a` and `-o` join, and `\( \)` group.
+- Up to four arguments are read by their count, as POSIX says, so `[ "$a" = "$b" ]` is a
+  comparison for an `a` of `-f`, `!` or `(`. A longer expression is read by the grammar of
+  bash, in which `-a` binds tighter than `-o`.
+- An expression that cannot be read prints why and exits with 2: `[: missing ']'`,
+  `[: too many arguments`, `[: a: unary operator expected`, `[: ')' expected, found x`. The
+  texts are those of bash, with `'` where bash has a backtick.
+- A path is relative to the directory of the shell. An empty operand names no file. Only `-L`
+  and `-h` ask about a link itself.
+- `-t` holds for an output that goes to a terminal directly. It does not hold for an output
+  that `$` captures, where the program of the system had a pipe.
+- `-v NAME` holds for a variable of the shell, an exported one, and one in front of the command
+  (`X=1 [ -v X ]`).
+- In an executable of `bun build --compile --aot`, a file that the executable holds and the
+  disk lacks is there for `-e`, `-f`, `-s`, `-r` and the others, as it is for `[[ -f ]]` and
+  for `<`. It cannot be written (`-w`), and only a folder can be searched (`-x`), which is what
+  `fs.access()` answers there.
+- On Windows `-r` holds for a file that is there, `-w` for one that is not read-only, and `-x`
+  for a folder and for a file whose name Windows takes for a program. `-O` and `-G` hold for
+  every file that is there.
+
+Whose `[` it is. A script is written for the `[` of a shell, so the builtin follows the one of
+bash: the parser is `test.c` of bash 5.2, function for function. Against bash 5.2.37 and GNU
+coreutils 9.7, which this machine has, `test/js/bun/shell/commands/test-differential.ts` ran
+282,152 expressions of random arguments, as root and as a user without rights, in a folder
+with files of every kind.
+
+| Expressions | bash and GNU                                                           | The builtin                                   |
+| ----------- | ---------------------------------------------------------------------- | --------------------------------------------- |
+| 278,602     | bash does not stop at an integer that only GNU takes                   | the exit code and the message of bash, in all |
+| 1,311       | bash stops at such an integer in a comparison, and GNU answers         | the exit code of GNU, in all                  |
+| 2,239       | bash stops at such an integer, and GNU refuses for a reason of its own | not compared                                  |
+
+- The second row is the one addition to bash. bash reads an integer of 64 bits and no line end
+  behind it. test(1) of GNU compares integers of any length, and so does the builtin:
+  `[ 99999999999999999999 -gt 1 ]` is an error in bash and holds here.
+- Of the first row, bash and GNU both answer 5 in two ways. GNU reads `( ! a -o b )` as POSIX
+  reads four arguments and negates all of it. bash, dash and the builtin negate `a`.
+- Of the first row, GNU answers 77 that bash refuses. 76 have `-t` in front of an integer that
+  bash does not read, which GNU takes for the descriptor. One is `( ! )`, which is one argument
+  for GNU. The builtin refuses them as bash does.
+- In an earlier run of 91,040 expressions, bash answered 6,538 that GNU refuses: `-a file`,
+  `-o option`, `-v` and `-R`.
+
+On by default on Linux and macOS too, unlike `cut` (2026-11-15). The rule at
+`DISABLED_ON_POSIX` is that a builtin that does not take every invocation of its program stays
+off where the program is. What GNU takes and the builtin refuses is the 77 above, and
+`[ --help` and `[ --version`. It is one line to move it: `Kind::Test` and `Kind::Bracket` into
+`DISABLED_ON_POSIX`.
+
+Where the builtin leaves bash, and a row of `test.test.ts` says so:
+
+- With three arguments, bash takes any argument that starts with `(` and any that starts with
+  `)` for a parenthesis: `[ '(x' a ')y' ]` holds there. Here it is an error.
+- Parentheses nest 128 deep, as in `$(( ))`. bash has no limit and no guard.
+- `-v 1` asks bash about a positional parameter. `-o option` and `-R name` never hold: the shell
+  has no options and no name references.
+- `-t` knows the descriptors 0, 1 and 2.
+- `-r`, `-w` and `-x` ask for the real user and group, as access(2) does. bash asks for the
+  effective ones. They differ in a set-user-ID program.
+
+How it is built. One file, `src/runtime/shell/builtin/test.rs`, two rows in the
+`shell_builtins!` table and one task tag. Strings, integers, `-t` and `-v` are decided while the
+arguments are parsed, so `[ $i -lt 10 ]` is done before `start` returns. Each file primary
+becomes a probe. All probes of an expression run in one task of the thread pool
+(`ShellTestTask`), and the thread of the shell reads the expression with their answers, where
+it also asks the executable. `-a` and `-o` are lists and `!` is counted, so 5,000 of either in
+one expression use no more stack than one. `-r`, `-w` and `-x` are `faccessat` at the directory
+of the shell (`bun_sys::access_at`, which `exists_at` is now a call of). It is the call without
+flags, because `linux_syscall::faccessat` says what `faccessat2` does under an old seccomp
+profile. `shell_access` in `interpreter.rs` has the Windows side.
+
+Tests. `test/js/bun/shell/commands/test.test.ts` has 37 tests, all with an empty `PATH`. 18 of
+them are tables: 286 scripts with an exit code, or with an exit code and a message. One test
+runs the 268 rows of 15 tables through bash where that is bash 5.2, and one runs the 13 rows of
+the long integers through the `[` of GNU coreutils. Both pass on this machine and are skipped
+elsewhere. The rest: a real terminal for `-t` (`Bun.spawn` with `terminal`), `if`, `while`,
+`until`, `for`, `cd`, a pipeline, `$( )`, `2>`, values from JavaScript, the thrown `ShellError`
+for exit code 2, 129 parentheses, and 200 commands at once. On Bun 1.4.3, which has no builtin,
+35 of the 37 fail. The two that pass ask bash and GNU.
+`test/aot/the-shells-test-command-asks-the-executable-for-a-file-that-the-disk-lacks.test.ts`
+builds an executable and moves its sources away.
+
+- The other shell test files: 2,063 tests in `test/js/bun/shell`, 3 fail, and the same 3 fail
+  with the new file moved away. None runs `[` or `test`. `shell load > immediate exit` opens
+  more files than the limit of 1,024 of this machine and fails on Bun 1.4.3 too.
+  `bun exec > it works2` has the log lines of a debug build in its stderr.
+  `ls > recursive > node_modules` passes alone.
+- `test/internal/source-lints` passes, run as the workflow runs it (231 tests). `cargo clippy`
+  has nothing for `bun_runtime`, `bun_sys` and `bun_event_loop`. `bun run rust:check-all`
+  passes for the 12 targets of CI.
+
+Measured, on the debug build with ASAN, so only the ratio means something. 2,000 rounds of
+`while [ $i -lt 2000 ]; do i=$((i + 1)); done`, median of 5:
+
+| The condition                        | builtin | `/usr/bin/[` |
+| ------------------------------------ | ------- | ------------ |
+| `[ $i -lt 2000 ]`                    | 72 ms   | 1,583 ms     |
+| `[ -f package.json -a $i -lt 2000 ]` | 169 ms  | 1,602 ms     |
+
+Not done, and known.
+
+- Windows and macOS did not run. This run has Linux x64 only, and the fork's workflows run no
+  test of the runtime. Windows is where the builtin matters most, and its rows for `-r`, `-w`,
+  `-x`, `-O` and `-G` are what the code says, not what a machine said.
+- The `[` of macOS is another program and was not compared.
+- No release build was made. The numbers above are from the debug build.
+- `! cmd` is still not a negation (`if ! [ -f x ]` looks for a program named `!`), and `$?` is
+  still not expanded. Write `[ ! -f x ]`.
+- `[[ ... ]]` is as it was: one test, no `-r`, `-w`, `-x`.
+- `sleep`, `printf`, `tee` and `:` are still programs of the system. For `sleep` and `tee`, see
+  2026-11-15.
+
+The rebase of the day.
+
+- Upstream moved by 5 commits, to 618c2546e60 (oven-sh/bun#49719). 88 patches went onto it. None
+  was dropped.
+- 8 patches stopped the rebase. Each stood beside a line of oven-sh/bun#49719, which makes
+  references of the pointers to JavaScriptCore objects, or of oven-sh/bun#49721, which gives a
+  socket handle an owner.
+  - `bun test --dry-run` (2026-08-17): a comment beside its field.
+  - `.kill()` for `$` (2026-09-15), `for` loops (2026-09-23) and background commands
+    (2026-11-11): the `global_this` of the interpreter is an `Option<GlobalRef>` now, and each
+    of the three has a field beside it.
+  - `Bun.build({ watch: true })` (2026-10-09): `settle` takes the plugins now, and upstream
+    moved the call of `freeze_filters` that the patch stood behind.
+  - `eventLoopUtilization()` (2026-10-15): upstream removed `drain_closed_sockets`, which was
+    the next function.
+  - `redis.multi()` (2026-10-20): the socket of the client is an `AnySocketCell` now.
+  - In-source tests (2026-11-09): the two functions that load a test file return a reference.
+- 4 patches applied and did not compile, all on oven-sh/bun#49719: in-source tests
+  (2026-11-09), zip (2026-11-06), `alias` (2026-10-21) and `presignPost()` (2026-11-22). A
+  pointer that is a reference now, in `get_object()` and in `JSPropertyIterator::init`. Each
+  fix is in its patch.
+- The tip was built as a debug build. Of the patches above, these test files ran on it and
+  pass: `perf_hooks.test.ts`, `archive.test.ts`, the five S3 files of the `presignPost()`
+  patch, `bun-build-watch.test.ts`, `bun-build-api.test.ts`, `bun-test.test.ts`,
+  `valkey.test.ts`, `valkey-gc.test.ts`, `bundler_edgecase.test.ts`, `esbuild/default.test.ts`
+  and `test-perf-hooks-eventlooputilization.js`. `cli.test.ts` passes but for
+  `generating a standalone binary with --outfile`, which ran out of its 5 seconds beside the
+  other cases and passes alone. `test-aot.test.ts` passes but for the case that failed before
+  this rebase too (one stack frame less). The shell patches are in the 2,063 tests above.
+- The fork's three workflows were green for the push before this one (9427d11ea99).
+
+Files: `src/runtime/shell/builtin/test.rs`, `src/runtime/shell/Builtin.rs`,
+`src/runtime/shell/interpreter.rs`, `src/runtime/shell/mod.rs`, `src/runtime/dispatch.rs`,
+`src/event_loop/ConcurrentTask.rs`, `src/sys/lib.rs`, `docs/runtime/shell.mdx`,
+`test/js/bun/shell/commands/test.test.ts`, `test/js/bun/shell/commands/test-differential.ts`,
+`test/aot/the-shells-test-command-asks-the-executable-for-a-file-that-the-disk-lacks.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

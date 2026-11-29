@@ -414,7 +414,7 @@ The exit code of a loop is the exit code of the last command its body ran, or `0
 
 ## Loops (`while` and `until`)
 
-`while` runs a list of commands for as long as a condition succeeds. `until` runs it for as long as the condition fails. The condition is a command and its exit code is the answer, so anything that can be a command can be a condition: a program, a `[[ ... ]]` test, a pipeline, or several commands, of which the last one decides.
+`while` runs a list of commands for as long as a condition succeeds. `until` runs it for as long as the condition fails. The condition is a command and its exit code is the answer, so anything that can be a command can be a condition: a program, a `[ ... ]` or `[[ ... ]]` test, a pipeline, or several commands, of which the last one decides.
 
 ```js
 import { $ } from "bun";
@@ -467,7 +467,7 @@ A loop ends when a builtin in it prints to an output that nothing reads any more
 Things to know:
 
 - `exit` does not end a loop. In Bun Shell it ends only the command it is, so `while true; do ...; exit 1; done` never ends. Use `break`.
-- `!` does not negate a command yet. In `while ! cmd; do ...; done` the `!` is looked up as a program, the condition fails, and the loop ends at once with exit code `0`. Write `until cmd; do ...; done`.
+- `!` does not negate a command yet. In `while ! cmd; do ...; done` the `!` is looked up as a program, the condition fails, and the loop ends at once with exit code `0`. Write `until cmd; do ...; done`. A [test](#the-test-command) is negated inside its brackets: `while [ ! -f done ]; do ...; done`.
 - In a script file, indent the body with spaces and put comments on lines of their own. A tab in front of a command and a comment at the end of a line are not read correctly yet, and in a `while true` loop either one can mean that `break` is never reached.
 - `sleep` is not a builtin. It is the program of that name on the system, and Windows does not ship one. A script that has to wait there can run `bun -e "await Bun.sleep(1000)"` instead.
 - To count the rounds of a loop, use arithmetic: `i=$((i + 1))`. For a loop over a range of numbers, `for i in $(seq 1 10)` is shorter.
@@ -653,6 +653,82 @@ Each `[[ ... ]]` holds a single test; combine several with `&&` and `||` between
 File tests are relative to the shell's current directory and an empty operand never names a file, so `[[ -e $MAYBE_UNSET ]]` is simply false.
 
 The integer tests take optionally signed decimal integers, with whitespace around them ignored. Like in bash, an empty operand counts as `0`, so an unset variable compares as zero. Any other operand that is not an integer prints `[[: <operand>: integer expression expected` to stderr and the test fails with exit code `1`.
+
+For `!`, `-a`, `-o`, `-r`, `-w`, `-x` and the rest of what sh can test, use [the `test` command](#the-test-command).
+
+---
+
+## The `test` command (`[ ... ]`)
+
+`test` and `[` are builtin commands: the tests that `sh` scripts are written with work on every platform, and none of them starts a process. `[ expression ]` is `test expression` with a closing `]`. Both exit with `0` when the expression holds and with `1` when it does not.
+
+```js
+import { $ } from "bun";
+
+await $`[ -d dist ] || mkdir dist`;
+await $`test -f .env && echo "there is a .env file"`;
+
+await $`
+  if [ -n "$CI" -o ! -d node_modules ]; then
+    bun install --frozen-lockfile
+  fi
+`;
+
+// The condition of a loop
+await $`i=0; while [ $i -lt 3 ]; do echo "attempt $i"; i=$((i + 1)); done`;
+```
+
+On Windows, `bun run` runs `package.json` scripts in Bun Shell, and so does `bun install` for the lifecycle scripts of dependencies. Scripts like these work there too:
+
+```json package.json icon="file-json"
+{
+  "scripts": {
+    "prepare": "[ -d .git ] && husky || true",
+    "postinstall": "test -f dist/index.js || bun run build"
+  }
+}
+```
+
+| Expression                                   | Holds when                                                                               |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `string`, `-n string`                        | `string` is not empty                                                                    |
+| `-z string`                                  | `string` is empty                                                                        |
+| `a = b`, `a == b`, `a != b`                  | the strings are equal, or are not equal. Nothing is matched as a pattern                 |
+| `a \< b`, `a \> b`                           | `a` sorts before `b`, or after it, byte by byte                                          |
+| `a -eq b`, `-ne`, `-lt`, `-le`, `-gt`, `-ge` | the integers compare equal, not equal, less, less or equal, greater, or greater or equal |
+| `-e file`, `-a file`                         | `file` exists                                                                            |
+| `-f file`                                    | `file` exists and is a regular file                                                      |
+| `-d file`                                    | `file` exists and is a directory                                                         |
+| `-s file`                                    | `file` exists and is not empty                                                           |
+| `-r file`, `-w file`, `-x file`              | `file` can be read, written, or executed. For a directory, `-x` is to search it          |
+| `-L file`, `-h file`                         | `file` is a symbolic link (the link itself is tested, every other test follows it)       |
+| `-p file`, `-S file`                         | `file` is a named pipe, or a socket                                                      |
+| `-b file`, `-c file`                         | `file` is a block or character device                                                    |
+| `-u file`, `-g file`, `-k file`              | the set-user-ID bit, the set-group-ID bit or the sticky bit of `file` is set             |
+| `-O file`, `-G file`                         | `file` belongs to the user, or to the group, that the process runs as                    |
+| `-N file`                                    | `file` was modified after it was last read                                               |
+| `a -nt b`, `a -ot b`, `a -ef b`              | as in [`[[ ... ]]`](#conditional-expressions)                                            |
+| `-t fd`                                      | `fd` is `0`, `1` or `2` and is a terminal                                                |
+| `-v name`                                    | the variable `name` is set, also to an empty value                                       |
+| `! expression`                               | `expression` does not hold                                                               |
+| `expression -a expression`                   | both hold                                                                                |
+| `expression -o expression`                   | one of them holds. `-a` binds tighter than `-o`                                          |
+| `\( expression \)`                           | `expression` holds. The parentheses group                                                |
+
+`[` is a command and an expression is its arguments. So the rules of `sh` apply:
+
+- There is a space around `[`, `]` and every operator.
+- `<`, `>`, `(` and `)` mean something to the shell. Quote them or put a `\` in front.
+- A variable that is not set leaves no argument unless it is quoted. `[ $MODE = dev ]` is then `[ = dev ]`, an error. Write `[ "$MODE" = dev ]`. A value from JavaScript, as in `` $`[ ${mode} = dev ]` ``, is always one argument.
+- What an argument is depends on how many there are, as POSIX says: with three arguments and an operator in the middle, the other two are its operands, whatever they look like. `[ "$a" = "$b" ]` is safe for an `a` of `-f` or `!`.
+
+An expression that cannot be read exits with `2` and says why on stderr, for example `[: missing ']'` or `[: x: integer expression expected`. An integer is decimal digits of any number, with an optional sign in front and white space around them. Unlike in `[[ ... ]]`, an empty operand is not `0` here: `[ "$UNSET" -gt 0 ]` is an error, as in every `sh`.
+
+`-t` holds for an output that goes to a terminal directly. It does not for an output that `$` captures, which is what `.text()`, `.quiet()` and a plain `await` do.
+
+The grammar, the answers and the messages are the ones of the `test` builtin of bash, with one addition: bash stops at 64-bit integers, and here `-eq` and the other five compare integers of any length, as the `test` of GNU coreutils does. Bun Shell has no shell options and no name references, so `-o option` and `-R name` never hold.
+
+On Windows, `-r` holds for a file that is there, `-w` for one that is not read-only, and `-x` for a directory and for a file whose name Windows takes for a program (`.exe`, `.cmd`, `.bat`, ...). `-O` and `-G` hold for every file that is there.
 
 ---
 
@@ -849,6 +925,7 @@ For cross-platform compatibility, Bun Shell implements a set of builtin commands
 - `seq`
 - `dirname`
 - `basename`
+- `test`, `[`: test files, strings and integers, as in `[ -f package.json ]`. See [the `test` command](#the-test-command)
 - `wc`: count lines, words, bytes (`-l`, `-w`, `-c`) and UTF-8 characters (`-m`) of stdin or files
 - `head`: print the first lines (`-n`) or bytes (`-c`) of stdin or files; `-n -N` prints all but the last N
 - `tail`: print the last lines (`-n`) or bytes (`-c`) of stdin or files; `-n +K` prints from line K on

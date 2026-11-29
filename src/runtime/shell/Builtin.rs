@@ -12,7 +12,7 @@ use crate::shell::ast;
 use crate::shell::builtins::batch::Batch;
 use crate::shell::builtins::{
     basename, break_continue, cat, cd, cp, cut, dirname, echo, exit, export, head_tail, ls, mkdir,
-    mv, pwd, rm, seq, sort_uniq, touch, wait, wc, which, yes,
+    mv, pwd, rm, seq, sort_uniq, test, touch, wait, wc, which, yes,
 };
 use crate::shell::interpreter::{
     EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode, shell_openat,
@@ -107,6 +107,8 @@ shell_builtins! {
     Break    "break"    |interp, cmd, args| break_continue::start(interp, cmd, args, Kind::Break),
     Continue "continue" |interp, cmd, args| break_continue::start(interp, cmd, args, Kind::Continue),
     Export   "export"   export::start,
+    Test     "test"     |interp, cmd, args| test::start(interp, cmd, args, Kind::Test),
+    Bracket  "["        |interp, cmd, args| test::start(interp, cmd, args, Kind::Bracket),
     Wait     "wait"     wait::start,
     Cat      "cat"      cat::start,
     Mv       "mv"       mv::start,
@@ -315,6 +317,20 @@ pub(crate) fn split_flags(args: &[Arg]) -> (&[Arg], &[Arg]) {
 }
 
 impl Builtin {
+    /// Whether the builtin reads from a terminal (`fd` 0) or writes to one (1 and 2). Output that
+    /// is captured does not: the command of the system would be writing to a pipe there.
+    pub(crate) fn is_terminal(&self, fd: u8) -> bool {
+        let out = match fd {
+            0 => {
+                return matches!(&self.stdin, BuiltinInput::Fd(reader) if bun_sys::isatty(reader.fd()));
+            }
+            1 => &self.stdout,
+            2 => &self.stderr,
+            _ => return false,
+        };
+        matches!(out, BuiltinIO::Fd(out) if out.captured.is_none() && bun_sys::isatty(out.fd()))
+    }
+
     /// `PinnedArrayBuffer::drop`'s unpin would write to a `JSC::ArrayBuffer`
     /// impl the heap sweep already deleted; see
     /// `ShellSubprocess::defuse_array_buffer_unpins`. VM-shutdown finalizer

@@ -116,6 +116,8 @@ pub(crate) mod builtins {
     pub(crate) mod seq;
     #[path = "sort_uniq.rs"]
     pub(crate) mod sort_uniq;
+    #[path = "test.rs"]
+    pub(crate) mod test;
     #[path = "touch.rs"]
     pub(crate) mod touch;
     #[path = "wait.rs"]

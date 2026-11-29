@@ -2882,14 +2882,19 @@ mod posix_impl {
         bun_core::ffi::access(path.into(), libc::F_OK) == 0
     }
     pub fn exists_at(dir: impl AsFd, sub: &ZStr) -> bool {
+        access_at(dir, sub, libc::F_OK)
+    }
+    /// `faccessat(dir, sub, mode, 0) == 0`: whether the real user and group IDs may `mode`
+    /// (`R_OK`, `W_OK`, `X_OK`) it, as with `access`.
+    pub fn access_at(dir: impl AsFd, sub: &ZStr, mode: i32) -> bool {
         let dir = dir.as_fd();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            super::linux_syscall::faccessat(dir, sub, libc::F_OK).is_ok()
+            super::linux_syscall::faccessat(dir, sub, mode).is_ok()
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
-            safe_libc::faccessat(dir.native(), sub.into(), libc::F_OK, 0) == 0
+            safe_libc::faccessat(dir.native(), sub.into(), mode, 0) == 0
         }
     }
     /// Calls extern C `is_executable_file` (c-bindings.cpp:72-89) via FFI.
@@ -4201,6 +4206,7 @@ pub mod c {
         pub safe fn getuid() -> libc::uid_t;
         pub safe fn geteuid() -> libc::uid_t;
         pub safe fn getgid() -> libc::gid_t;
+        pub safe fn getegid() -> libc::gid_t;
     }
     #[cfg(any(
         target_os = "macos",
