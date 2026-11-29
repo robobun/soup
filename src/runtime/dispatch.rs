@@ -91,6 +91,7 @@ use crate::shell::builtins::{
     mkdir::ShellMkdirTask,
     mv::{ShellMvBatchedTask, ShellMvCheckTargetTask},
     rm::ShellRmTask,
+    test::ShellTestTask,
     touch::ShellTouchTask,
     yes::YesTask as ShellYesTask,
 };
@@ -412,6 +413,7 @@ pub(crate) fn run_task(
         // ── shell interpreter (cold — hoisted to `run_task_cold`) ────────
         task_tag::ShellCondExprStatTask
         | task_tag::ShellCpTask
+        | task_tag::ShellTestTask
         | task_tag::ShellTouchTask
         | task_tag::ShellMkdirTask
         | task_tag::ShellLsTask
@@ -657,6 +659,7 @@ fn run_task_cold(task: Task) {
         // ── shell interpreter ────────────────────────────────────────────
         task_tag::ShellCondExprStatTask => shell_dispatch!(PoolTask<ShellCondExprStatTask>),
         task_tag::ShellCpTask => shell_dispatch!(ShellCpTask),
+        task_tag::ShellTestTask => shell_dispatch!(PoolTask<ShellTestTask>),
         task_tag::ShellTouchTask => shell_dispatch!(PoolTask<ShellTouchTask>),
         task_tag::ShellMkdirTask => shell_dispatch!(PoolTask<ShellMkdirTask>),
         task_tag::ShellLsTask => shell_dispatch!(PoolTask<ShellLsTask>),
@@ -685,7 +688,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 79,
+    task_tag::COUNT == 80,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1502,6 +1505,7 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::ShellMvCheckTargetTask => release_in!([Shell], PoolTask<ShellMvCheckTargetTask>),
         task_tag::ShellRmDirTask => release_in!([Shell], ShellRmDirTask),
         task_tag::ShellRmTask => release_in!([Shell], ShellRmTask),
+        task_tag::ShellTestTask => release_in!([Shell], PoolTask<ShellTestTask>),
         task_tag::ShellTouchTask => release_in!([Shell], PoolTask<ShellTouchTask>),
         task_tag::StatWatcherTimerUpdate => {
             release_in!(

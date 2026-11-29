@@ -2441,6 +2441,34 @@ pub(crate) fn shell_lstatat(dir: Fd, path_: &bun_core::ZStr) -> bun_sys::Result<
     }
 }
 
+/// Whether `mode` (`R_OK`, `W_OK` or `X_OK`) is granted at `path_`, as access(2) has it: to the
+/// real user and group IDs.
+///
+/// Windows: a file can be read if it is there, written if it is not read-only, and executed if
+/// the system takes its name for a program. A directory can be searched.
+pub(crate) fn shell_access(dir: Fd, path_: &bun_core::ZStr, mode: i32) -> bool {
+    if path_.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let mut buf = bun_paths::Path::new();
+        let Ok(p) = shell_get_path(dir, path_, &mut buf, bun_sys::Tag::access) else {
+            return false;
+        };
+        if mode != bun_sys::posix::X_OK {
+            return bun_sys::access(p, mode).is_ok();
+        }
+        bun_sys::stat(p).is_ok_and(|st| {
+            bun_sys::S::ISDIR(st.st_mode as _) || bun_sys::is_executable_file_path(p)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        bun_sys::access_at(dir, path_, mode)
+    }
+}
+
 /// POSIX: `bun_sys::openat` with the error tagged `.with_path(path)`.
 /// Windows: for `O_DIRECTORY` opens, rewrite POSIX-absolute paths via
 /// `shell_get_path` and use `openDirAtWindowsA(.iterable=true)`; for file

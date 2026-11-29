@@ -112,6 +112,7 @@ pub mod task_tag {
         ShellMvCheckTargetTask,
         ShellRmDirTask,
         ShellRmTask,
+        ShellTestTask,
         ShellTouchTask,
         StatWatcherTimerUpdate,
         StatWatcherHop,

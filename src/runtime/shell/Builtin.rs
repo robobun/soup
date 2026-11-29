@@ -14,7 +14,7 @@ use crate::shell::ast;
 use crate::shell::builtins::batch::Batch;
 use crate::shell::builtins::{
     basename, break_continue, cat, cd, cp, cut, dirname, echo, exit, export, head_tail, ls, mkdir,
-    mv, pwd, rm, seq, sort_uniq, touch, wait, wc, which, yes,
+    mv, pwd, rm, seq, sort_uniq, test, touch, wait, wc, which, yes,
 };
 use crate::shell::interpreter::{Interpreter, NodeId, is_pollable_from_mode, shell_openat};
 use crate::shell::io::{InKind, OutFd, OutKind};
@@ -103,6 +103,8 @@ shell_builtins! {
     Break    "break"    |interp, cmd| break_continue::start(interp, cmd, Kind::Break),
     Continue "continue" |interp, cmd| break_continue::start(interp, cmd, Kind::Continue),
     Export   "export"   export::start,
+    Test     "test"     |interp, cmd| test::start(interp, cmd, Kind::Test),
+    Bracket  "["        |interp, cmd| test::start(interp, cmd, Kind::Bracket),
     Wait     "wait"     wait::start,
     Cat      "cat"      cat::start,
     Mv       "mv"       mv::start,
@@ -321,6 +323,20 @@ impl Builtin {
     pub(crate) fn split_flags(&self) -> (&[Arg], &[Arg]) {
         let flags = self.args.iter().take_while(|arg| arg.starts_with(b"-"));
         self.args.split_at(flags.count())
+    }
+
+    /// Whether the builtin reads from a terminal (`fd` 0) or writes to one (1 and 2). Output that
+    /// is captured does not: the command of the system would be writing to a pipe there.
+    pub(crate) fn is_terminal(&self, fd: u8) -> bool {
+        let out = match fd {
+            0 => {
+                return matches!(&self.stdin, BuiltinInput::Fd(reader) if bun_sys::isatty(reader.fd()));
+            }
+            1 => &self.stdout,
+            2 => &self.stderr,
+            _ => return false,
+        };
+        matches!(out, BuiltinIO::Fd(out) if out.captured.is_none() && bun_sys::isatty(out.writer.fd()))
     }
 
     /// `PinnedArrayBuffer::drop`'s unpin would write to a `JSC::ArrayBuffer`
