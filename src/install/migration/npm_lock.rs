@@ -18,13 +18,17 @@ use crate::dependency::{
 use crate::external_slice::ExternalSlice;
 use crate::hosted_git_info::{HostProvider, HostedGitInfo};
 use crate::integrity::Integrity;
-use crate::lockfile::{self, Lockfile, PackageListEntry};
+use crate::lockfile::override_selector::{parse_package_segment, parse_selector};
+use crate::lockfile::{self, Lockfile, PackageListEntry, override_map};
 use crate::lockfile_real::package::PackageColumns as _;
 use crate::lockfile_real::package::workspace_map::WorkspaceMap;
 use crate::npm as Npm;
 use crate::npm::NegatableExt as _;
 use crate::package_manager_real::Options;
-use crate::repository::{Repository, RepositoryExt as _, is_safe_resolved_tag};
+use crate::package_manager_real::workspace_package_json_cache::WorkspacePackageJSONCache;
+use crate::repository::{
+    GitFragment, ParseRepositoryError, Repository, RepositoryExt as _, is_safe_resolved_tag,
+};
 use crate::resolution::{self, Resolution, TaggedValue as ResTagged};
 use crate::versioned_url::VersionedURLType;
 use crate::{DependencyID, ExternalStringList, OptionalPackageID, PackageID, PackageManager};
@@ -140,9 +144,59 @@ struct FolderInDependent<'k> {
     alias: &'k [u8],
 }
 
+/// What a specifier says of the directory that a package is in its git repository.
+#[derive(Clone)]
+enum Names {
+    /// It is not a git specifier.
+    Nothing,
+    /// The `::path:` of a git specifier. Empty for the root, which one without `::path:` names.
+    Directory(Box<[u8]>),
+    /// A `::path:` that bun refuses.
+    RefusedDirectory,
+}
+
+fn directory_named_by(spec: &[u8]) -> Names {
+    let spec = dependency::trim_literal(spec);
+    let tag = DepTag::infer(spec);
+    if tag != DepTag::Git && tag != DepTag::Github {
+        return Names::Nothing;
+    }
+    let sliced = Semver::SlicedString::init(spec, spec);
+    let name = SemverString::default();
+    let Some(version) = dependency::parse_with_tag(name, None, spec, tag, &sliced, None, None)
+    else {
+        return Names::Nothing;
+    };
+    if dependency::RefusedFragment::of(&version, spec).is_some() {
+        return Names::RefusedDirectory;
+    }
+    match &version.value {
+        DepValue::Git(repo) | DepValue::Github(repo) => {
+            Names::Directory(repo.path.slice(spec).into())
+        }
+        _ => Names::Nothing,
+    }
+}
+
+/// The `::path:` of a git `resolved`, which npm writes when the dependency names a full commit.
+fn directory_of_resolved(resolved: &[u8]) -> Option<&[u8]> {
+    let fragment = &resolved[strings::last_index_of_char(resolved, b'#')? + 1..];
+    let path = GitFragment::parse(fragment).ok()?.path;
+    (!path.is_empty()).then_some(path)
+}
+
+/// Which directory of its repository a git entry is.
+enum GitDirectory {
+    /// Empty for the root.
+    Named(Box<[u8]>),
+    /// Something names it with a `::path:` that bun refuses, so no package is built of the entry.
+    Refused,
+}
+
 struct Migrator<'a> {
     this: &'a mut Lockfile,
     options: &'a Options,
+    json_cache: &'a mut WorkspacePackageJSONCache,
     entries: &'a [E::PropertyJSON],
     workspace_map: Option<&'a WorkspaceMap>,
     index: StringHashMap<u32>,
@@ -152,6 +206,8 @@ struct Migrator<'a> {
     /// Targets the root or a workspace depends on directly.
     local_declared: DynamicBitSet,
     entry_package_ids: Vec<OptionalPackageID>,
+    /// By the index of a git entry. See `name_git_directories`.
+    git_directories: bun_collections::HashMap<u32, GitDirectory>,
     queue: Vec<(u32, OptionalPackageID)>,
     probe: Vec<u8>,
     url: Vec<u8>,
@@ -207,6 +263,7 @@ pub(super) fn migrate_packages(
     let mut migrator = Migrator {
         this,
         options: &manager.options,
+        json_cache: &mut manager.workspace_package_json_cache,
         entries: packages_properties,
         workspace_map,
         index,
@@ -215,6 +272,7 @@ pub(super) fn migrate_packages(
         skipped_external: DynamicBitSet::init_empty(entry_count)?,
         local_declared: DynamicBitSet::init_empty(entry_count)?,
         entry_package_ids: vec![OptionalPackageID::NONE; entry_count],
+        git_directories: Default::default(),
         queue: Vec::new(),
         probe: Vec::new(),
         url: Vec::new(),
@@ -224,6 +282,7 @@ pub(super) fn migrate_packages(
     };
 
     migrator.build_index()?;
+    migrator.name_git_directories(log, source)?;
 
     let root_id = migrator.build_package(0, false, DepTag::Npm, None)?;
     debug_assert_eq!(root_id, PackageID::ROOT);
@@ -341,6 +400,174 @@ impl<'a> Migrator<'a> {
             return Err(Error::InvalidNPMLockfile);
         }
         Ok(())
+    }
+
+    /// Decides which directory of its repository every git entry is, before a package is built:
+    /// the first dependency that leads to an entry builds its package, and the package must not
+    /// depend on which one that is.
+    ///
+    /// npm (11 and 12) keeps `::path:` in `resolved` only when the dependency names a full commit.
+    /// For a branch or a tag it writes the commit alone and installs the root of the repository
+    /// (npm/pacote#513). The migration does not follow npm there: the package.json asks for the
+    /// directory, and the root of a repository under the name of one of its packages is what
+    /// `path:` must never install. So a directory is named by `resolved`, by every dependent with
+    /// a git specifier (its `::path:`, or the root without one) and by every override of the
+    /// entry's name with one. A dependent with a version or a range names none: npm links it to
+    /// the entry by the version of the entry, whatever the entry was resolved from.
+    fn name_git_directories(
+        &mut self,
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+    ) -> Result<(), Error> {
+        let entries = self.entries;
+        let overridden = self.directories_named_by_overrides();
+        for (j, entry) in entries.iter().enumerate() {
+            let pkg = entry_object(entry);
+            if self.link_entries.is_set(j) || pkg_flag_is_true(pkg, b"extraneous") {
+                continue;
+            }
+            let key = entry.key.slice();
+            let resolved = pkg.get(b"resolved").and_then(|resolved| resolved.as_str());
+            if let Some(path) = resolved.and_then(directory_of_resolved) {
+                self.name_git_directory(j as u32, Names::Directory(path.into()), log, source)?;
+            }
+            let name = package_name_from_path(key);
+            for (_, names) in overridden.iter().filter(|(of, _)| &**of == name) {
+                self.name_git_directory(j as u32, names.clone(), log, source)?;
+            }
+            for group in DEPENDENCY_GROUPS {
+                let Some(deps) = pkg.get(group.prop()).and_then(|deps| deps.as_object()) else {
+                    continue;
+                };
+                for prop in deps.properties() {
+                    let Some(spec) = prop.value.as_str() else {
+                        continue;
+                    };
+                    let names = directory_named_by(spec);
+                    if matches!(names, Names::Nothing) {
+                        continue;
+                    }
+                    if let Some((t, _)) = self.find_target(key, prop.key.slice()) {
+                        self.name_git_directory(t, names, log, source)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn name_git_directory(
+        &mut self,
+        j: u32,
+        names: Names,
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+    ) -> Result<(), Error> {
+        let entry = &self.entries[j as usize];
+        let is_git = (entry_object(entry).get(b"resolved"))
+            .and_then(|resolved| resolved.as_str())
+            .is_some_and(|resolved| {
+                matches!(DepTag::infer(resolved), DepTag::Git | DepTag::Github)
+            });
+        let path = match names {
+            Names::Nothing => return Ok(()),
+            _ if !is_git => return Ok(()),
+            Names::RefusedDirectory => {
+                self.git_directories.insert(j, GitDirectory::Refused);
+                return Ok(());
+            }
+            Names::Directory(path) => path,
+        };
+        match self.git_directories.get(&j) {
+            None => {
+                self.git_directories.insert(j, GitDirectory::Named(path));
+            }
+            Some(GitDirectory::Named(named)) if **named != *path => {
+                let shown = |path: &[u8]| match path {
+                    b"" => "the root".to_owned(),
+                    path => format!("\"{}\"", bun_core::fmt::escape_control_chars(path)),
+                };
+                log.add_error_fmt(
+                    Some(source),
+                    entry.key_loc,
+                    format_args!(
+                        "{} entry \"{}\" is in more than one directory of a git repository, which bun does not install: {} and {}",
+                        self.lockfile_name,
+                        bun_core::fmt::escape_control_chars(entry.key.slice()),
+                        shown(named),
+                        shown(&path),
+                    ),
+                );
+                return Err(Error::InvalidNPMLockfile);
+            }
+            Some(GitDirectory::Named(_) | GitDirectory::Refused) => {}
+        }
+        Ok(())
+    }
+
+    /// What the `overrides` of the root package.json name for the dependencies that they replace.
+    /// npm resolves such a dependency from the rule and not from the specifier of the dependent.
+    /// A rule counts for every entry of its name: which dependencies a rule with a parent or with
+    /// a range reaches depends on packages that are not built yet.
+    fn directories_named_by_overrides(&mut self) -> Vec<(Box<[u8]>, Names)> {
+        let mut named: Vec<(Box<[u8]>, Names)> = Vec::new();
+        let Some(path) = crate::lockfile_real::join_top_level_dir(&[b"package.json"]) else {
+            return named;
+        };
+        // The nodes of the lockfile are in the store.
+        let options = crate::GetJsonOptions {
+            init_reset_store: false,
+            ..Default::default()
+        };
+        // `apply_root_overrides` reports a package.json that cannot be read.
+        let unreported = bun_ast::Log::init();
+        let crate::GetJsonResult::Entry(manifest) =
+            (self.json_cache).get_with_path(&unreported, &path, options)
+        else {
+            return named;
+        };
+        let root = manifest.root;
+        let Some((_, rules)) = override_map::Field::of(&root) else {
+            return named;
+        };
+        let mut add = |name: &[u8], value: &[u8]| {
+            // `$name` stands for the specifier that the root declares for `name`.
+            let referenced = value.strip_prefix(b"$").and_then(|name| {
+                DEPENDENCY_GROUPS
+                    .iter()
+                    .find_map(|group| root.get(group.prop())?.get(name))
+            });
+            let value = match &referenced {
+                Some(declared) => declared.as_utf8_string_literal().unwrap_or(value),
+                None => value,
+            };
+            match directory_named_by(value) {
+                Names::Nothing => {}
+                names => named.push((name.into(), names)),
+            }
+        };
+        rules.expr.for_each_property(|key, _, value| {
+            if let Some(value) = value.as_utf8_string_literal() {
+                if let Ok(selector) = parse_selector(key) {
+                    add(selector.target.name, value);
+                }
+                return;
+            }
+            let Ok(parent) = parse_package_segment(key) else {
+                return;
+            };
+            value.for_each_property(|child_key, _, child_value| {
+                let Some(child_value) = child_value.as_utf8_string_literal() else {
+                    return;
+                };
+                if child_key == b"." {
+                    add(parent.name, child_value);
+                } else if let Ok(selector) = parse_selector(child_key) {
+                    add(selector.target.name, child_value);
+                }
+            });
+        });
+        named
     }
 
     fn build_or_get(&mut self, j: u32, via_link: bool, hint: DepTag) -> Result<PackageID, Error> {
@@ -590,7 +817,7 @@ impl<'a> Migrator<'a> {
 
             let tag = DepTag::infer(r);
             if tag == DepTag::Git || tag == DepTag::Github {
-                return self.git_resolution(r, tag, name_string, name_hash, hint);
+                return self.git_resolution(j, r, tag, name_string, name_hash, hint);
             }
 
             if let Some(local) = r.strip_prefix(b"file:") {
@@ -676,6 +903,7 @@ impl<'a> Migrator<'a> {
 
     fn git_resolution(
         &mut self,
+        j: u32,
         r: &[u8],
         tag: DepTag,
         name_string: SemverString,
@@ -710,7 +938,14 @@ impl<'a> Migrator<'a> {
         let is_github = github_repo.is_some();
         let mut repo = match github_repo {
             Some(repo) => repo,
-            None => Repository::parse_append_git(r, &mut self.this.string_buf())?,
+            None => {
+                Repository::parse_append_git(r, &mut self.this.string_buf()).map_err(|err| {
+                    match err {
+                        ParseRepositoryError::OutOfMemory => Error::Alloc(bun_alloc::AllocError),
+                        ParseRepositoryError::Fragment(_) => Error::InvalidNPMLockfile,
+                    }
+                })?
+            }
         };
 
         {
@@ -722,6 +957,14 @@ impl<'a> Migrator<'a> {
         }
         repo.resolved = repo.committish;
         repo.package_name = name_string;
+        match self.git_directories.get(&j) {
+            Some(GitDirectory::Named(path)) if !path.is_empty() => {
+                repo.path = self.this.string_buf().append(path);
+            }
+            Some(GitDirectory::Named(_)) | None => {}
+            // `link_package` leaves out every dependency on the entry.
+            Some(GitDirectory::Refused) => return Err(Error::InvalidNPMLockfile),
+        }
 
         Ok(Resolution::init(if is_github {
             ResTagged::Github(repo)
@@ -783,8 +1026,12 @@ impl<'a> Migrator<'a> {
                     Dependency::parse(dep_name, Some(name_hash), sliced.slice, &sliced, None, None)
                         .map(|version| (dep_name, version))
                 };
-                let Some((dep_name, version)) = version.filter(|(_, v)| v.tag() != DepTag::Catalog)
-                else {
+                // A `::path:` that bun refuses names no directory that can be installed, and the
+                // entry of the dependency is not the root of its repository.
+                let Some((dep_name, version)) = version.filter(|(_, v)| {
+                    let buf = self.this.buffers.string_bytes.as_slice();
+                    v.tag() != DepTag::Catalog && dependency::RefusedFragment::of(v, buf).is_none()
+                }) else {
                     if !self.options.log_level.is_silent() {
                         bun_core::warn!(
                             "skipping \"{}@{}\" from {}: unsupported version specifier",
@@ -830,6 +1077,20 @@ impl<'a> Migrator<'a> {
                     && version_tag == DepTag::Folder
                     && self.local_declared.is_set(j as usize);
                 let mut found = self.find_target(key, name);
+                if let Some((t, _)) = found
+                    && matches!(self.git_directories.get(&t), Some(GitDirectory::Refused))
+                {
+                    if !self.options.log_level.is_silent() {
+                        bun_core::warn!(
+                            "skipping \"{}@{}\" from {}: \"{}\" is in a directory of a git repository that bun does not install",
+                            bun_core::fmt::escape_control_chars(name),
+                            bun_core::fmt::for_terminal(bstr::BStr::new(spec)),
+                            self.lockfile_name,
+                            bun_core::fmt::escape_control_chars(entries[t as usize].key.slice()),
+                        );
+                    }
+                    continue;
+                }
                 if let Some((t, false)) = found
                     && self.is_copied_folder(t)
                 {

@@ -286,6 +286,36 @@ bun add "git+ssh://git@example.com/acme/design-system.git#semver:~2.4"
 
 The range follows the rules of a registry dependency, so a prerelease tag such as `v2.0.0-beta.1` is only picked by a range that names a prerelease of the same version. The lockfile records the commit the tag points to; `bun update` reads the tags again and moves to a newer version in the range. For a `github:` dependency Bun lists the tags with `git ls-remote`, so `git` has to be installed to resolve one that is not in the lockfile yet.
 
+### A package in a directory of the repository
+
+To install a package that is not in the root of its repository, such as one package of a monorepo, add `path:<directory>`. It goes after the branch, tag, commit or `semver:` range, joined by `&` as in pnpm or by `::` as in npm, or it stands alone:
+
+```sh terminal icon="terminal"
+bun add "github:acme/monorepo#main&path:packages/ui"
+bun add "git+ssh://git@example.com/acme/monorepo.git#semver:^2.0.0&path:packages/ui"
+bun add "github:acme/monorepo#v2.1.0::path:packages/ui"
+bun add "github:acme/monorepo#path:packages/ui"
+```
+
+```json package.json icon="file-json"
+{
+  "dependencies": {
+    "@acme/ui": "github:acme/monorepo#main&path:packages/ui",
+    "@acme/icons": "github:acme/monorepo#main&path:packages/icons"
+  }
+}
+```
+
+Bun installs that directory and nothing else of the repository. The `package.json` in it names the package and lists its dependencies, and two directories of one repository are two packages. The path starts at the root of the repository, and its components are joined by `/`. A `/` in front of it or behind it is ignored. A `&` or a `::` ends the path, so a directory with one of them in its name cannot be named.
+
+The dependency fails for a path with a `.` or `..` component, a backslash, a `:`, a `%` or a `#`, and for a path that is not a directory of the commit or that has no file to install. For an optional dependency that is a warning.
+
+- The directory is installed as the repository has it. Bun applies no `files` list and no `.npmignore`, and it builds nothing: a package whose `main` is build output that is not committed needs a `prepare` script, and a `prepare` script runs only for a [trusted dependency](/pm/lifecycle#trusteddependencies). It runs in the installed directory.
+- A dependency of the package on another directory of the repository (`workspace:*`, `catalog:`, `file:../sibling`) cannot be resolved. Bun does not read the workspaces and the catalogs of the repository that a git dependency comes from, and the other directories are not installed. The error names the package that declares the dependency, and a note gives the `overrides` entry that installs the sibling from its own directory. A `file:` folder inside the directory is installed.
+- A git URL and `github:` differ in two cases, because a `github:` dependency is installed from GitHub's archive of the commit. A symbolic link in the directory is a copy of its target for a git URL, if the target is in the directory too, and it is not installed from `github:`. A directory that `.gitattributes` marks `export-ignore` is not in the archive.
+- Each directory of a `github:` repository is one download of the archive, of which Bun writes the files of that directory. One install reads a branch once: the packages that it resolves from one branch of a repository, its root too, are of one commit. A package that the lockfile has keeps its commit.
+- Bun writes a lockfile that has such a package as `lockfileVersion` 4 (a `bun.lockb` as format 4), which older versions of Bun cannot read.
+
 ## Tarball dependencies
 
 A package name can correspond to a `.tgz` file at a URL. Bun downloads and installs the package from that tarball URL rather than from the package registry.

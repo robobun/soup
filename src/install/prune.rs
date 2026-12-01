@@ -30,6 +30,7 @@ use crate::package_manager::Options::{Enable, LogLevel};
 use crate::package_manager::WorkspaceFilter;
 use crate::package_manager::patch_package::{isolated_store_folders, package_for_folder};
 use crate::package_manager::workspace_selection::{self, RootSelection};
+use crate::repository::InstallTag;
 use crate::{
     DependencyID, Features, OptionalDependencyID, OptionalPackageID, PackageID, PackageManager,
     ResolutionKind, ResolutionTag,
@@ -1103,8 +1104,9 @@ impl<'a> HoistedTree<'a> {
                     && without_build(&version) == without_build(expected.as_bytes())
             }
             ResolutionKind::Git(repo) | ResolutionKind::Github(repo) => {
-                sys::File::read_from(package.fd(), b".bun-tag")
-                    .is_ok_and(|tag| tag.as_slice() == repo.resolved.slice(buf))
+                sys::File::read_from(package.fd(), b".bun-tag").is_ok_and(|tag| {
+                    InstallTag::matches(&tag, repo.resolved.slice(buf), repo.path.slice(buf))
+                })
             }
             ResolutionKind::Folder(_)
             | ResolutionKind::LocalTarball(_)

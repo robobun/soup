@@ -42,3 +42,6 @@ const mySecurityScanner: Bun.Security.Scanner = {
 };
 
 expectType(mySecurityScanner).toBeDefined();
+
+// every version that a bun.lock can have
+expectType<Bun.BunLockFile["lockfileVersion"]>().is<0 | 1 | 2 | 3 | 4>();

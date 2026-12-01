@@ -32,6 +32,7 @@ use bun_threading::{Guarded, Mutex, thread_pool};
 use crate::NetworkTask;
 use crate::bun_fs::FileSystem;
 use crate::cache_publish::UnfinishedEntry;
+use crate::extract_tarball::{Subdirectory, write_github_tag};
 use crate::integrity::{self, Integrity};
 use crate::network_task::Streaming;
 use crate::package_manager_real::{INBOX, PackageManager, THREAD_POOL};
@@ -119,9 +120,14 @@ struct Extraction {
     staging: Option<UnfinishedEntry>,
 
     origin: Origin,
+    /// For a GitHub package that is a directory of its repository.
+    subdirectory: Option<Subdirectory>,
 
     /// Compressed bytes the decoder has consumed so far.
     bytes_consumed: usize,
+    /// The archive has an entry.
+    has_entries: bool,
+    /// How many files were written.
     entry_count: u32,
     /// The decoder's message for `fail == Some(Fail)`.
     fail_detail: Vec<u8>,
@@ -163,7 +169,8 @@ impl TarballStream {
                 ResolutionTag::Github | ResolutionTag::RemoteTarball | ResolutionTag::LocalTarball
             );
 
-        let origin = match (tarball.resolution.tag, tarball.github_resolved) {
+        let (github_resolved, github_path) = tarball.github();
+        let origin = match (tarball.resolution.tag, github_resolved) {
             (ResolutionTag::Github, []) => Origin::GithubUnnamed,
             // An existing lockfile bun-tag keys the cache lookup; prefer it over the root dir name.
             (ResolutionTag::Github, resolved) => Origin::Github(resolved),
@@ -193,7 +200,9 @@ impl TarballStream {
                     dest: None,
                     staging: None,
                     origin,
+                    subdirectory: (!github_path.is_empty()).then(|| Subdirectory::new(github_path)),
                     bytes_consumed: 0,
+                    has_entries: false,
                     entry_count: 0,
                     fail_detail: Vec::new(),
                     invalid_name: false,
@@ -405,8 +414,13 @@ impl Extraction {
                 Event::EndOfEntry { size } => self.finish_output_file(size)?,
                 Event::EndOfArchive => {
                     // A body that is not an archive also ends here, because the tar
-                    // reader skips every block that is not a valid header.
-                    if self.entry_count == 0 {
+                    // reader skips every block that is not a valid header. An archive
+                    // that has no file of the directory is for `Subdirectory::check`.
+                    let is_empty = match self.subdirectory {
+                        Some(_) => !self.has_entries,
+                        None => self.entry_count == 0,
+                    };
+                    if is_empty {
                         self.fail_detail = b"archive is empty".to_vec();
                         return Err(crate::Error::Fail);
                     }
@@ -462,6 +476,7 @@ impl Extraction {
     /// directory). With `out` left empty, the entry's data is skipped.
     fn begin_entry(&mut self, entry: &tar::Entry) -> crate::Result<()> {
         debug_assert!(self.out.is_none());
+        self.has_entries = true;
         let mut os_path_buf: Vec<OSPathChar> = Vec::new();
         let pathname: &[OSPathChar] = bun_archive::os_path(entry, &mut os_path_buf)?;
 
@@ -485,12 +500,21 @@ impl Extraction {
         // Strip the leading `package/` (or `<repo>-<sha>/` for GitHub) and
         // normalise. Same transformation as Archiver.extractToDir so both
         // paths produce identical on-disk layouts.
-        let Some(rest) = bun_archive::skip_path_components(pathname, 1) else {
+        let Some(mut rest) = bun_archive::skip_path_components(pathname, 1) else {
             return Ok(());
         };
         let destination = match self.origin {
             Origin::Npm => bun_archive::npm_entry_destination(entry)?,
             Origin::GithubUnnamed | Origin::Github(_) => {
+                if let Some(subdirectory) = &mut self.subdirectory {
+                    let Some(inside) = bun_archive::skip_path_components(entry.path(), 1)
+                        .and_then(|path| subdirectory.entry(path, kind))
+                        .and_then(|depth| bun_archive::skip_path_components(rest, depth))
+                    else {
+                        return Ok(());
+                    };
+                    rest = inside;
+                }
                 bun_archive::unrooted_entry_destination(rest)
             }
         };
@@ -651,19 +675,12 @@ impl DrainState {
             Origin::Github(name) => name,
             Origin::Npm | Origin::GithubUnnamed => b"",
         };
+        if let Some(subdirectory) = &self.extraction.subdirectory {
+            subdirectory.check(self.extraction.entry_count)?;
+        }
         if !resolved.is_empty() {
             let dest = self.extraction.dest.as_ref().unwrap().fd();
-            if File::openat(
-                dest,
-                bun_core::zstr!(".bun-tag"),
-                O::WRONLY | O::CREAT | O::TRUNC | if cfg!(windows) { 0 } else { O::NOFOLLOW },
-                0o664,
-            )
-            .and_then(|f| f.write_all(resolved))
-            .is_err()
-            {
-                let _ = bun_sys::unlinkat(dest, bun_core::zstr!(".bun-tag"));
-            }
+            write_github_tag(dest, resolved, tarball.github().1);
         }
 
         // Close the temp dir handle before renaming so Windows can move it.

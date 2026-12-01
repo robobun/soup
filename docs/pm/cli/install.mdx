@@ -258,6 +258,7 @@ Bun supports installing dependencies from Git, GitHub, local or remotely-hosted 
     "moment": "git@github.com:moment/moment.git",
     "zod": "github:colinhacks/zod",
     "uWebSockets.js": "github:uNetworking/uWebSockets.js#semver:^20.31.0",
+    "@acme/ui": "github:acme/monorepo#main&path:packages/ui",
     "react": "https://registry.npmjs.org/react/-/react-18.2.0.tgz",
     "bun-types": "npm:@types/bun",
     "@std/path": "jsr:^1.1.0"
@@ -362,7 +363,7 @@ With the setting on, Bun resolves a git, GitHub or tarball URL dependency only w
 
 - in the `package.json` of the root, of a workspace, or of a `file:` folder or tarball that they depend on
 - in [`overrides`](/pm/overrides) or `resolutions`, in a [catalog](/pm/catalogs), or in [`packageExtensions`](/pm/package-extensions)
-- in an installed package, if the project asks for the same source itself: in the `package.json` of the root or of a workspace, in `overrides`, in a catalog or in `packageExtensions`, under any name
+- in an installed package, if the project asks for the same source itself: in the `package.json` of the root or of a workspace, in `overrides`, in a catalog or in `packageExtensions`, under any name. The same source is the same directory of the same repository: with `path:`, another directory or the root of a repository that the project uses is another source
 
 A dependency that an installed package declares on its own stops the install with exit code 1. Bun refuses it before it asks anything of the source, so no request reaches the git host or the server of the tarball.
 
@@ -868,7 +869,7 @@ Bun leaves the `pnpm` field of `package.json` as it is. pnpm reads its configura
 - Workspace packages must have a `name` field in their `package.json`
 - All catalog entries referenced by dependencies must exist in the catalogs definition
 - Every workspace in `pnpm-lock.yaml` must have its `package.json` on disk (in Docker, copy them in before `bun install`)
-- Git dependencies with a sub-directory (`resolution.path`) are not supported
+- A package in a directory of its repository (`resolution.path`) keeps that directory when the repository is a git repository or a GitHub tarball. With the tarball of another host it is not supported
 - If migration fails for any of these reasons, Bun prints why and resolves from scratch instead. The `pnpm-workspace.yaml` settings above are still migrated, so workspaces, catalogs and overrides are not lost
 
 Once nobody on the repository uses pnpm anymore, you can remove `pnpm-lock.yaml`, `pnpm-workspace.yaml`, and the `pnpm` field of `package.json`.
@@ -887,7 +888,7 @@ For Yarn Berry lockfiles the migration handles:
 - ranges in `package.json` that spell out Yarn's default protocol: `npm:^1.0.0` and `npm:next` are rewritten to `^1.0.0` and `next`
 - workspaces (from the `workspaces` globs of the root `package.json`) and `workspace:` ranges
 - `patch:` dependencies: patches in your project (for example `.yarn/patches`) are added to `patchedDependencies` in `package.json` for npm, git and tarball packages, and `patch:` ranges in `package.json` are rewritten to the plain range they patch. Yarn's builtin compatibility patches are dropped
-- `file:` folders and tarballs, tarball URLs, and git / `github:` dependencies (pinned to the locked commit)
+- `file:` folders and tarballs, tarball URLs, and git / `github:` dependencies (pinned to the locked commit), also a package in a directory of its repository (`#cwd=`). The fragments of git ranges in `package.json` that only Yarn reads are rewritten to the ones Bun reads: `#commit=<v>`, `#head=<v>` and `#tag=<v>` to `#<v>`, `#semver=<range>` to `#semver:<range>`, and `cwd=<directory>` to `path:<directory>`
 - `link:` dependencies, which stay links. `link:dir` is rewritten to `link:./dir`, because to Bun a bare name after `link:` is a package registered with [`bun link`](/pm/cli/link)
 - `portal:` dependencies, which are installed like `file:` dependencies. Bun does not have this protocol, so the ranges are rewritten to `file:` and a warning reports that the folder is now copied instead of linked
 - optional dependencies and peer dependencies (`dependenciesMeta` / `peerDependenciesMeta`), and `conditions` (`os` / `cpu` / `libc`)
