@@ -21,6 +21,7 @@ use crate::_folder_resolver::{
 use crate::dedupe::NpmRange;
 use crate::dependency;
 use crate::dependency::{DependencyExt as _, TagExt as _, VersionExt as _};
+use crate::extract_tarball::FolderKey;
 use crate::lockfile::package::Package;
 use crate::lockfile::reachable;
 use crate::lockfile_real as Lockfile;
@@ -37,6 +38,7 @@ use crate::package_manager_real::{
 use crate::package_manager_task as Task;
 use crate::package_manifest_map::Freshness;
 use crate::patch_install::{Callback as PatchTaskCallback, EnqueueAfterState};
+use crate::repository::{InstallTag, RepositoryExt as _};
 use crate::resolution::{
     Kind as ResolutionKind, NpmVersionInfo as ResolutionNpmValue, Tag as ResolutionTag,
     TaggedValue as ResolutionTagged,
@@ -311,6 +313,9 @@ fn enqueue_download(
         _ => None,
     };
     let task_id = match (&github_url, resolution.kind()) {
+        (Some(url), ResolutionKind::Github(github)) => {
+            Task::Id::for_github_tarball(url, this.lockfile.str(&github.path))
+        }
         (Some(url), _) => Task::Id::for_tarball(url),
         (None, ResolutionKind::Npm(npm)) => {
             Task::Id::for_npm_package(this.lockfile.str(&name), npm.version)
@@ -402,7 +407,10 @@ fn enqueue_git_for_checkout(
     let alias = this.lockfile.buffers.dependencies[dependency_id].name;
     let url = this.lockfile.str(&repository.repo);
     let clone_id = Task::Id::for_git_clone(url);
-    let checkout_id = Task::Id::for_git_checkout(url, this.lockfile.str(&repository.resolved));
+    let checkout_id = Task::Id::for_git_checkout(
+        url,
+        &repository.install_tag(this.lockfile.buffers.string_bytes.as_slice()),
+    );
     let is_cloned = this.git_repositories.contains_key(&clone_id);
     let requirement = if is_cloned || this.is_package_required(dependency_id, package_id) {
         Requirement::Required
@@ -991,7 +999,9 @@ fn is_from_source(
         dependency::Value::Github(asks) => matches!(
             locked.kind(),
             ResolutionKind::Github(locked)
-                if locked.owner.eql(asks.owner, buf, buf) && locked.repo.eql(asks.repo, buf, buf)
+                if locked.owner.eql(asks.owner, buf, buf)
+                    && locked.repo.eql(asks.repo, buf, buf)
+                    && locked.path.eql(asks.path, buf, buf)
         ),
         dependency::Value::Git(git) => {
             let asks = git.repo.slice(buf);
@@ -1001,6 +1011,7 @@ fn is_from_source(
                 locked.kind(),
                 ResolutionKind::Git(locked)
                     if locked.repo.slice(buf) == recorded.as_deref().unwrap_or(asks)
+                        && locked.path.eql(git.path, buf, buf)
             )
         }
         dependency::Value::Tarball(tarball) => match &tarball.uri {
@@ -1328,6 +1339,9 @@ fn request_remote_package_ahead(
             && !asked.version_was_replaced
             && dependency::is_exotic_source(asked.version)
             && this.lockfile.foreign_declarer(id).is_some())
+        // A fragment that `GitFragment` refuses is reported at its turn.
+        || dependency::RefusedFragment::of(asked.version, &this.lockfile.buffers.string_bytes)
+            .is_some()
         || match &asked.version.value {
             dependency::Value::Tarball(tarball) => match &tarball.uri {
                 // Whether another package may name a tarball in the project is decided at its turn.
@@ -2003,7 +2017,14 @@ pub(crate) fn bind_row(
                         Err(err) => {
                             let log_mark = this.log.msgs.len();
                             report_resolve_error(
-                                this, id, dependency, name, version, err, asked_by,
+                                this,
+                                id,
+                                dependency,
+                                name,
+                                version,
+                                version_was_replaced,
+                                err,
+                                asked_by,
                             )?;
                             // The manifest is loaded and doesn't have that version.
                             if version.tag().is_npm() {
@@ -2223,6 +2244,12 @@ fn bind_row_without_manifest(
         return Ok(());
     }
 
+    // In front of every task for the dependency too: nothing is asked of its repository.
+    if dependency::RefusedFragment::of(version, &this.lockfile.buffers.string_bytes).is_some() {
+        report_refused_fragment(this, id, dependency, version);
+        return Ok(());
+    }
+
     match &version.value {
         &dependency::Value::Git(dep) => {
             let res = Resolution::init(ResolutionTagged::Git(dep));
@@ -2291,7 +2318,10 @@ fn bind_row_without_manifest(
                         return Ok(());
                     }
                 };
-                let checkout_id = Task::Id::for_git_checkout(url, &resolved);
+                let checkout_id = Task::Id::for_git_checkout(
+                    url,
+                    &InstallTag::new(&resolved, this.lockfile.str(&dep.path)),
+                );
 
                 if needs_ctx {
                     if let Some(pkg_id) = resolve_from_appended_task(this, checkout_id, id) {
@@ -2402,6 +2432,13 @@ fn bind_row_without_manifest(
                         bun_fmt::escape_control_chars(this.lockfile.str(&name)),
                     ),
                 );
+            } else if dependency_tag == dependency::version::Tag::Workspace
+                && !version_was_replaced
+                && let Some(declarer) = this.lockfile.declarer_in_directory(id)
+            {
+                if requirement == Requirement::Required {
+                    reject_sibling_dependency(this, declarer, dependency, Sibling::Workspace);
+                }
             } else if dependency_tag == dependency::version::Tag::Workspace {
                 run_tasks::add_error_or_warning_pretty!(
                     this.log,
@@ -2449,7 +2486,7 @@ fn bind_row_without_manifest(
                         declarer,
                         dependency,
                         "local tarballs are only allowed in this project's package.json files",
-                        false,
+                        WayOut::DeclareInRoot,
                     );
                 }
                 return Ok(());
@@ -2465,6 +2502,7 @@ fn bind_row_without_manifest(
                 return Ok(());
             }
 
+            let mut first_of_ref = None;
             let github_url = match res.kind() {
                 ResolutionKind::Github(dep) => {
                     // The tarball API takes a ref, which a `semver:` range is not: a `git ls-remote`
@@ -2523,16 +2561,49 @@ fn bind_row_without_manifest(
                             }
                         }
                     } else {
-                        this.alloc_github_url(dep)
+                        // A branch or a tag can move between two requests for it. One install has
+                        // one commit of it: the archive of the first download names the commit,
+                        // and the other packages of the ref, the root of the repository too, are
+                        // downloaded by that commit. `run_tasks` fills `git_commits` and re-enters
+                        // here.
+                        let url = this.alloc_github_url(dep);
+                        let own_id =
+                            Task::Id::for_github_tarball(&url, this.lockfile.str(&dep.path));
+                        match run_tasks::github_ref_id(this, dep) {
+                            None => url,
+                            // Two names for one directory are one download, which the first of
+                            // them has started.
+                            Some(_) if this.network_dedupe_map.contains_key(&own_id) => url,
+                            Some(ref_id) => match this.git_commits.get(&ref_id) {
+                                Some(commit) => {
+                                    run_tasks::alloc_github_url_for_ref(this, dep, commit)
+                                }
+                                // A deferred peer starts no download, and waits for none.
+                                None if dependency.behavior.is_peer() && !install_peer => url,
+                                None if this.network_dedupe_map.contains_key(&ref_id) => {
+                                    wait_for_remote_task(this, ref_id, waiter());
+                                    return Ok(());
+                                }
+                                None => {
+                                    first_of_ref = Some(ref_id);
+                                    url
+                                }
+                            },
+                        }
                     })
                 }
                 _ => None,
             };
-            let task_id = Task::Id::for_tarball(match (&github_url, res.kind()) {
-                (Some(url), _) => url,
-                (None, ResolutionKind::LocalTarball(tarball)) => this.lockfile.str(tarball),
-                (None, _) => this.lockfile.str(res.remote_tarball()),
-            });
+            let task_id = match (&github_url, res.kind()) {
+                (Some(url), ResolutionKind::Github(github)) => {
+                    Task::Id::for_github_tarball(url, this.lockfile.str(&github.path))
+                }
+                (Some(url), _) => Task::Id::for_tarball(url),
+                (None, ResolutionKind::LocalTarball(tarball)) => {
+                    Task::Id::for_tarball(this.lockfile.str(tarball))
+                }
+                (None, _) => Task::Id::for_tarball(this.lockfile.str(res.remote_tarball())),
+            };
 
             if this.lockfile.awaits_resolve(id) {
                 if let Some(pkg_id) = resolve_from_appended_task(this, task_id, id) {
@@ -2584,7 +2655,24 @@ fn bind_row_without_manifest(
                 other => other?,
             };
             if let Some(network_task) = network_task {
+                // From here on the other dependencies on the ref wait for this download.
+                if let Some(ref_id) = first_of_ref {
+                    let _ =
+                        this.has_created_network_task(ref_id, dependency.behavior.requirement());
+                }
                 enqueue_network_task(this, network_task);
+            }
+            Ok(())
+        }
+        // `CatalogMap::strip_reference` left a `catalog:` dependency of a package outside the
+        // project without a version.
+        dependency::Value::Uninitialized => {
+            let literal = dependency::trim_literal(this.lockfile.str(&version.literal));
+            if dependency.behavior.is_required()
+                && literal.starts_with(b"catalog:")
+                && let Some(declarer) = this.lockfile.declarer_in_directory(id)
+            {
+                reject_sibling_dependency(this, declarer, dependency, Sibling::Catalog);
             }
             Ok(())
         }
@@ -2659,6 +2747,7 @@ fn report_resolve_error(
     dependency: &Dependency,
     name: SemverString,
     version: &dependency::Version,
+    version_was_replaced: bool,
     err: crate::Error,
     asked_by: AskedBy,
 ) -> crate::Result<()> {
@@ -2681,6 +2770,14 @@ fn report_resolve_error(
         E::MissingPackageJSON => {}
         _ if asked_by == AskedBy::PackageJson => return Err(err),
         _ => {}
+    }
+    // A path that a rule of the project wrote is read in the project.
+    if !version_was_replaced
+        && let (E::MissingPackageJSON, &dependency::Value::Folder(folder)) = (err, &version.value)
+        && let Some((declarer, directory)) = sibling_directory(&this.lockfile, id, folder)
+    {
+        reject_sibling_dependency(this, declarer, dependency, Sibling::Folder(&directory));
+        return Ok(());
     }
     let buf = this.lockfile.buffers.string_bytes.as_slice();
     let name = escape(name.slice(buf));
@@ -2780,7 +2877,20 @@ fn warn_unmet_peer_dependency(
     }
 }
 
-/// Reports a dependency whose source only a package.json of the project may name. `rule` says which sources those are. `is_locked_against_rule`: bun.lock has it from before a rule of the project that replaces it.
+/// What the note under a dependency that `reject_dependency_of_remote_package` refuses says.
+#[derive(Clone, Copy)]
+enum WayOut<'a> {
+    /// The root package.json can declare the dependency itself.
+    DeclareInRoot,
+    /// bun.lock has the dependency from before a rule of the project that replaces it.
+    ResolveAgain,
+    /// An `overrides` entry of the root package.json with this value installs it.
+    Override(&'a dyn core::fmt::Display),
+}
+
+/// Reports a dependency of a package outside the project that is not resolved as that package
+/// declares it. `rule` says why: most often, only a package.json of the project may name its
+/// source.
 #[cold]
 #[inline(never)]
 fn reject_dependency_of_remote_package(
@@ -2788,33 +2898,33 @@ fn reject_dependency_of_remote_package(
     declarer: PackageID,
     dependency: &Dependency,
     rule: &str,
-    is_locked_against_rule: bool,
+    way_out: WayOut<'_>,
 ) {
     let buf = this.lockfile.buffers.string_bytes.as_slice();
     let packages = &this.lockfile.packages;
     let name = bun_fmt::escape_control_chars(dependency.name.slice(buf));
     let literal = bun_fmt::escape_control_chars(dependency.version.literal.slice(buf));
     let declarer_name = bun_fmt::escape_control_chars(packages.items_name()[declarer].slice(buf));
-    // A bundled dependency ships inside the package that declares it, so adding it to the root
-    // wouldn't help.
-    let notes: Box<[bun_ast::Data]> = if is_locked_against_rule {
+    let note = |text: core::fmt::Arguments<'_>| -> Box<[bun_ast::Data]> {
         Box::new([bun_ast::range_data(
             None,
             bun_ast::Range::NONE,
-            bun_ast::alloc_print(format_args!(
-                "the root package.json has a rule for \"{name}\" that bun.lock does not follow: run `bun update {name}` to resolve it again",
-            )),
+            bun_ast::alloc_print(text),
         )])
-    } else if dependency.behavior.is_bundled() {
-        Box::new([])
-    } else {
-        Box::new([bun_ast::range_data(
-            None,
-            bun_ast::Range::NONE,
-            bun_ast::alloc_print(format_args!(
-                "add \"{name}\": \"{literal}\" to the root package.json to install it for {declarer_name} too",
-            )),
-        )])
+    };
+    let notes = match way_out {
+        WayOut::ResolveAgain => note(format_args!(
+            "the root package.json has a rule for \"{name}\" that bun.lock does not follow: run `bun update {name}` to resolve it again",
+        )),
+        // A bundled dependency ships inside the package that declares it, so adding it to the
+        // root wouldn't help.
+        WayOut::DeclareInRoot if dependency.behavior.is_bundled() => Box::new([]),
+        WayOut::DeclareInRoot => note(format_args!(
+            "add \"{name}\": \"{literal}\" to the root package.json to install it for {declarer_name} too",
+        )),
+        WayOut::Override(value) => note(format_args!(
+            "to install it, add \"overrides\": {{ \"{name}\": \"{value}\" }} to the root package.json",
+        )),
     };
     this.log.add_range_error_fmt_with_notes(
         None,
@@ -2827,6 +2937,90 @@ fn reject_dependency_of_remote_package(
             ),
         ),
     );
+}
+
+/// What a dependency of a package in a directory of a repository asks for outside of that
+/// directory.
+#[derive(Clone, Copy)]
+enum Sibling<'a> {
+    /// `workspace:`: a directory that the workspaces of the repository name.
+    Workspace,
+    /// `catalog:`: a version that the catalog of the repository has.
+    Catalog,
+    /// `file:`: this directory of the repository. Empty for its root.
+    Folder(&'a [u8]),
+}
+
+/// Refuses a dependency of `declarer`, a package in a directory of a repository (`path:`), on the
+/// rest of that repository: only the directory is installed. The note has the `overrides` entry
+/// that installs the dependency from its own directory.
+#[cold]
+#[inline(never)]
+fn reject_sibling_dependency(
+    this: &PackageManager,
+    declarer: PackageID,
+    dependency: &Dependency,
+    sibling: Sibling<'_>,
+) {
+    let buf = this.lockfile.buffers.string_bytes.as_slice();
+    let name = bun_fmt::escape_control_chars(dependency.name.slice(buf));
+    // The repository at the commit of `declarer`, without its directory.
+    let mut repository = this.lockfile.packages.items_resolution()[declarer];
+    match repository.tag {
+        ResolutionTag::Git => repository.git_mut().path = SemverString::default(),
+        _ => repository.github_mut().path = SemverString::default(),
+    }
+    let repository = bun_fmt::for_terminal(repository.fmt(buf, bun_fmt::PathSep::Posix));
+    let rule = match sibling {
+        Sibling::Workspace => {
+            "the package is one directory of a repository, and its \"workspace:\" dependencies are the other directories, which are not installed"
+        }
+        Sibling::Catalog => {
+            "the package is one directory of a repository, and its \"catalog:\" dependencies are in the catalog of the repository, which is not read"
+        }
+        Sibling::Folder(_) => {
+            "the package is one directory of a repository, and its \"file:\" dependency is another directory of it, which is not installed"
+        }
+    };
+    let value: &dyn core::fmt::Display = match sibling {
+        Sibling::Workspace => &format_args!("{repository}&path:<directory of {name}>"),
+        Sibling::Catalog => &format_args!("<what the catalog has for {name}>"),
+        Sibling::Folder([]) => &repository,
+        Sibling::Folder(directory) => &format_args!(
+            "{repository}&path:{}",
+            bun_fmt::escape_control_chars(directory)
+        ),
+    };
+    reject_dependency_of_remote_package(this, declarer, dependency, rule, WayOut::Override(value));
+}
+
+/// Returns the package that declares the `file:` dependency `id`, whose path `folder` the resolver
+/// refused for leaving that package, and the directory of the repository that the path leads
+/// to, if the package is in a directory of a repository. `None` for a path that leaves the
+/// repository too.
+fn sibling_directory(
+    lockfile: &Lockfile::Lockfile,
+    id: DependencyID,
+    folder: SemverString,
+) -> Option<(PackageID, Vec<u8>)> {
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    let folder = from_portable(folder.slice(buf));
+    if bun_paths::is_absolute(&folder) {
+        return None;
+    }
+    let declarer = lockfile.declarer_in_directory(id)?;
+    let (ResolutionKind::Git(repository) | ResolutionKind::Github(repository)) =
+        lockfile.packages.items_resolution()[declarer].kind()
+    else {
+        return None;
+    };
+    let joined = Path::join(&[repository.path.slice(buf), &folder]).into_portable();
+    let directory = match bun_paths::without_trailing_sep(&joined) {
+        b"." => &b""[..],
+        directory => directory,
+    };
+    let directory = crate::repository::GitFragment::checked_path(directory).ok()?;
+    Some((declarer, directory.to_vec()))
 }
 
 /// `install.blockExoticSubdeps` on the resolved tree, before anything is linked: reports each git or tarball URL dependency of a package outside the project that the install needs and the project did not ask for, and ends the install. The resolver left those unresolved. bun.lock can have one bound, and that is not resolved again.
@@ -2900,7 +3094,11 @@ pub(crate) fn refuse_exotic_subdependencies(this: &mut PackageManager) {
                 declarer,
                 &dependency,
                 dependency::EXOTIC_SOURCE_RULE,
-                is_locked_against_rule,
+                if is_locked_against_rule {
+                    WayOut::ResolveAgain
+                } else {
+                    WayOut::DeclareInRoot
+                },
             );
             refused = true;
         }
@@ -2951,6 +3149,14 @@ fn requires_local_target(
     id: DependencyID,
     dependency: &Dependency,
 ) -> bool {
+    !omits_unresolved(this, id, dependency) && dependency.behavior.is_required()
+}
+
+/// Returns true if this install omits the group of `dependency`, which cannot be resolved. Then
+/// nothing is said of it, and no lockfile is saved unless bun.lock can list it without a package
+/// (`may_stay_unresolved`).
+#[cold]
+fn omits_unresolved(this: &mut PackageManager, id: DependencyID, dependency: &Dependency) -> bool {
     let declarer = match this.lockfile.get_parent_pkg_of_dependency(id) {
         Some(declarer) => this.lockfile.packages.items_resolution()[declarer].tag,
         None => ResolutionTag::Root,
@@ -2959,7 +3165,47 @@ fn requires_local_target(
     if omitted && !Lockfile::bun_lock::may_stay_unresolved(dependency) {
         (this.options.do_).remove(Do::SAVE_LOCKFILE | Do::SAVE_YARN_LOCK);
     }
-    !omitted && dependency.behavior.is_required()
+    omitted
+}
+
+/// Reports a git or GitHub dependency whose fragment `GitFragment` refuses: an error for a
+/// dependency that the install needs, as for any other that cannot be installed. `version` is the
+/// declared specifier, or the one that a rule of the project supplied.
+#[cold]
+#[inline(never)]
+fn report_refused_fragment(
+    this: &mut PackageManager,
+    id: DependencyID,
+    dependency: &Dependency,
+    version: &dependency::Version,
+) {
+    if omits_unresolved(this, id, dependency) {
+        return;
+    }
+    let lockfile = &*this.lockfile;
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    let Some(mut refused) = dependency::RefusedFragment::of(version, buf) else {
+        return;
+    };
+    let packages = &lockfile.packages;
+    let declarer = lockfile
+        .get_parent_pkg_of_dependency(id)
+        .filter(|&declarer| packages.items_resolution()[declarer].tag != ResolutionTag::Root)
+        .map(|declarer| {
+            format!(
+                "{}@{}",
+                bun_fmt::escape_control_chars(packages.items_name()[declarer].slice(buf)),
+                bun_fmt::for_terminal(
+                    packages.items_resolution()[declarer].fmt(buf, bun_fmt::PathSep::Posix)
+                ),
+            )
+        });
+    refused.declarer = declarer.as_ref().map(|declarer| declarer as _);
+    add_error_or_warning(
+        this.log,
+        dependency.behavior.requirement(),
+        format_args!("{refused}"),
+    );
 }
 
 fn tarball_to_extract(this: &PackageManager, network: &NetworkTask) -> ExtractTarball {
@@ -3063,6 +3309,7 @@ pub fn enqueue_git_checkout(
             name: stored_string(this.lockfile.str(&name)),
             url: stored_string(this.lockfile.str(&resolution.git().repo)),
             resolved,
+            path: stored_string(this.lockfile.str(&resolution.git().path)),
             apply_patch_task: patch.map(|(pkg_id, h, patch_hash)| {
                 let mut pt = PatchTask::new_apply_patch_hash(this, pkg_id, patch_hash, h);
                 pt.callback.apply_mut().task_id = Some(task_id);
@@ -3108,7 +3355,7 @@ fn enqueue_local_tarball(
 
     let job = Task::Job::Extract {
         tarball: ExtractTarball {
-            registry: None,
+            folder: FolderKey::Registry(None),
             name: stored_string(this.lockfile.str(&name)),
             resolution: *resolution,
             temp_dir,
@@ -3118,7 +3365,6 @@ fn enqueue_local_tarball(
             url: stored_string(path),
             skip_verify: false,
             in_trusted_dependencies: false,
-            github_resolved: b"",
         },
         source: Task::TarballSource::Local {
             path: tarball_path,
@@ -4005,6 +4251,11 @@ fn get_or_put_resolved_package(
                     dependency.name.slice(buf),
                     buf,
                 ) {
+                    // It names another directory of the repository, which a workspace of the
+                    // project with the same name is not.
+                    if this.lockfile.declarer_in_directory(dependency_id).is_some() {
+                        return Err(crate::Error::MissingPackageJSON);
+                    }
                     let workspace_id = root_workspace_package_id(&this.lockfile, name_hash)
                         .ok_or(crate::Error::MissingPackageJSON)?;
                     return Ok(bind_existing(this, dependency_id, workspace_id, success_fn));

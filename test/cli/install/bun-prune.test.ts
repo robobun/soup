@@ -279,13 +279,21 @@ const gitEnv = {
   GIT_COMMITTER_EMAIL: "test@example.com",
 };
 
-async function gitDependency(dir: string, name: string) {
+// The repository has the package `name` in its root, and in each of `directories` a package named after the directory.
+async function gitDependency(dir: string, name: string, directories: string[] = []) {
   const repo = join(dir, "repos", name);
   mkdirSync(repo, { recursive: true });
   writeFileSync(join(repo, "package.json"), JSON.stringify({ name, version: "1.0.0" }));
+  for (const directory of directories) {
+    mkdirSync(join(repo, directory), { recursive: true });
+    writeFileSync(
+      join(repo, directory, "package.json"),
+      JSON.stringify({ name: basename(directory), version: "1.0.0" }),
+    );
+  }
   for (const args of [
     ["init", "-q"],
-    ["add", "package.json"],
+    ["add", "package.json", ...directories],
     ["commit", "-q", "-m", "init", "--no-gpg-sign"],
   ]) {
     await using proc = Bun.spawn({ cmd: ["git", ...args], cwd: repo, env: gitEnv, stdout: "ignore", stderr: "pipe" });
@@ -3927,6 +3935,133 @@ test.concurrent(
     expect(exitCode).toBe(0);
     expect(existsSync(nested)).toBeFalse();
     expect(existsSync(join(nm, "git-pkg", "package.json"))).toBeTrue();
+  },
+);
+
+// Dependencies on two directories of one commit of a repository: two packages. A package in a directory has the
+// `.bun-tag` `<commit>_p<key of the directory>`, the third element of its bun.lock row. The package in the root of the
+// repository has `<commit>`.
+async function gitDirectories(dir: string) {
+  const repo = await gitDependency(dir, "mono", ["packages/a", "packages/b"]);
+  return { a: `${repo}#path:packages/a`, b: `${repo}#path:packages/b` };
+}
+
+const tagPath = (dir: string, name: string) => join(dir, "node_modules", name, ".bun-tag");
+
+test.concurrent.each(linkers)(
+  "%s: two directories of one git repository are two installed packages, nothing to prune",
+  async linker => {
+    const { packageDir: dir, packageJson } = await registry.createTestDir({ bunfigOpts: { linker } });
+    const dependencies = await gitDirectories(dir);
+    await write(packageJson, JSON.stringify({ name: "foo", dependencies }));
+    await install(dir, "--linker", linker);
+    const [a, b] = await Promise.all([file(tagPath(dir, "a")).text(), file(tagPath(dir, "b")).text()]);
+    const [commit] = a.split("_p");
+    const tagOfDirectory = expect.stringMatching(new RegExp(`^${commit}_p[0-9a-f]{32}$`));
+    expect({ a, b }).toEqual({ a: tagOfDirectory, b: tagOfDirectory });
+    expect(a).not.toBe(b);
+    const lockBefore = await lock(dir);
+    const { packages } = Bun.JSONC.parse(lockBefore) as { packages: Record<string, unknown[]> };
+    expect(packages).toEqual({
+      a: [`a@${dependencies.a.replace("#", `#${commit}&`)}`, {}, a],
+      b: [`b@${dependencies.b.replace("#", `#${commit}&`)}`, {}, b],
+    });
+    if (linker === "isolated") {
+      expect(storeEntries(dir)).toStrictEqual([expect.stringMatching(/^a@git\+/), expect.stringMatching(/^b@git\+/)]);
+    }
+    const installed = nodeModulesTree(dir, { storeBins: true });
+
+    const { stdout, stderr, exitCode } = await prune(dir, "--linker", linker);
+    expect(stderr).toBe("");
+    // isolated counts the store entry and the node_modules link of each package
+    expect(lines(stdout)).toStrictEqual([BANNER, "", linker === "hoisted" ? NOTHING(2, 1) : NOTHING(4, 2)]);
+    expect(exitCode).toBe(0);
+    expect(nodeModulesTree(dir, { storeBins: true })).toEqual(installed);
+    expect(await lock(dir)).toBe(lockBefore);
+  },
+);
+
+test.concurrent(
+  "hoisted: a nested copy of a package in a directory of a git repository is removed only once the root copy's .bun-tag is the tag of that directory",
+  async () => {
+    const { packageDir: dir, packageJson } = await registry.createTestDir({ bunfigOpts: { linker: "hoisted" } });
+    await write(packageJson, JSON.stringify({ name: "foo", dependencies: await gitDirectories(dir) }));
+    await install(dir, "--linker", "hoisted");
+    const nm = join(dir, "node_modules");
+    const rootTag = tagPath(dir, "a");
+    const [tag, tagOfB] = await Promise.all([file(rootTag).text(), file(tagPath(dir, "b")).text()]);
+    expect(tag).toMatch(/^[0-9a-f]{40}_p[0-9a-f]{32}$/);
+    expect(tagOfB).not.toBe(tag);
+    expect(await lock(dir)).toContain(tag);
+    const nested = plant(dir, "node_modules/b/node_modules/a");
+
+    // The tag of another directory of the commit, then the tag of the root of the repository.
+    for (const wrong of [tagOfB, tag.split("_p")[0]]) {
+      writeFileSync(rootTag, wrong);
+      const stale = await prune(dir, "--linker", "hoisted");
+      expect(lines(stale.stdout)).toStrictEqual([BANNER, "", NOTHING(3, 2)]);
+      expect(out(stale.stderr)).toBe(`${WARN("node_modules/a", "node_modules/b/node_modules/a")}\n${NOTE}`);
+      expect(stale.exitCode).toBe(0);
+      expect(existsSync(nested)).toBeTrue();
+    }
+
+    writeFileSync(rootTag, tag);
+    const { stdout, stderr, exitCode } = await prune(dir, "--linker", "hoisted");
+    expect(stderr).toBe("");
+    expect(lines(stdout)).toStrictEqual([BANNER, "", "- a (node_modules/b/node_modules)", REMOVED(1, 3)]);
+    expect(exitCode).toBe(0);
+    expect(existsSync(nested)).toBeFalse();
+    expect(existsSync(join(nm, "a", "package.json"))).toBeTrue();
+  },
+);
+
+// With the isolated linker a package is installed in a store entry that is named after its repository, its commit and
+// its directory, and `bun prune` goes by that name: it reads no `.bun-tag` there. `pkg` is the root of a repository,
+// then a directory of it, then another one. Each is a package `same` of one commit, and an install leaves the entry
+// that `pkg` had before.
+test.concurrent(
+  "isolated: the store entries of the root and of another directory of a git repository are removed, the one in bun.lock is kept",
+  async () => {
+    const { packageDir: dir, packageJson } = await registry.createTestDir({ bunfigOpts: { linker: "isolated" } });
+    const repo = await gitDependency(dir, "same", ["x/same", "y/same"]);
+    const entries: string[] = [];
+    const tags: string[] = [];
+    for (const fragment of ["", "#path:x/same", "#path:y/same"]) {
+      await write(packageJson, JSON.stringify({ name: "foo", dependencies: { pkg: repo + fragment } }));
+      await install(dir, "--linker", "isolated");
+      entries.push(...storeEntries(dir).filter(entry => !entries.includes(entry)));
+      tags.push(await file(tagPath(dir, "pkg")).text());
+    }
+    const entryOfSame = expect.stringMatching(/^same@git\+/);
+    expect(entries).toStrictEqual([entryOfSame, entryOfSame, entryOfSame]);
+    expect(storeEntries(dir)).toStrictEqual(entries.toSorted());
+    const [rootEntry, xEntry, yEntry] = entries;
+    const [commit, tagOfX, tagOfY] = tags;
+    const tagOfDirectory = expect.stringMatching(new RegExp(`^${commit}_p[0-9a-f]{32}$`));
+    expect(tags).toEqual([expect.stringMatching(/^[0-9a-f]{40}$/), tagOfDirectory, tagOfDirectory]);
+    expect(tagOfX).not.toBe(tagOfY);
+
+    const { stdout, stderr, exitCode } = await prune(dir, "--linker", "isolated");
+    expect(stderr).toBe("");
+    expect(lines(stdout)).toStrictEqual([
+      BANNER,
+      "",
+      ...[rootEntry, xEntry].toSorted().map(entry => `- ${entry}`),
+      REMOVED(2, 4),
+    ]);
+    expect(exitCode).toBe(0);
+    expect(storeEntries(dir)).toStrictEqual([yEntry]);
+    expect(await file(tagPath(dir, "pkg")).text()).toBe(tagOfY);
+
+    // The tag of the other directory, then the tag of the root of the repository, in the entry that is left.
+    for (const wrong of [tagOfX, commit]) {
+      writeFileSync(tagPath(dir, "pkg"), wrong);
+      const kept = await prune(dir, "--linker", "isolated");
+      expect(kept.stderr).toBe("");
+      expect(lines(kept.stdout)).toStrictEqual([BANNER, "", NOTHING(2, 2)]);
+      expect(kept.exitCode).toBe(0);
+      expect(storeEntries(dir)).toStrictEqual([yEntry]);
+    }
   },
 );
 

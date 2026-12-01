@@ -102,6 +102,8 @@ When a project has lockfiles of several package managers, Bun migrates the first
 
 Bun does not migrate an npm lockfile from npm 6 or older (`lockfileVersion` 1); it prints a warning and, when there is no other lockfile, resolves from `package.json` instead.
 
+A git package that a dependency asks for with `::path:<directory>` is migrated as the package in that directory. npm installs the directory only when the dependency names a full commit, and the root of the repository for a branch or a tag, so `node_modules` can hold the directory after the migration where npm had the root. When two dependencies name different directories for one entry of `package-lock.json`, Bun does not migrate the lockfile and says which entry it is.
+
 Bun preserves the original lockfile. You can remove it manually after verification.
 
 Bun writes the migrated `bun.lock` only when the command saves a lockfile. `bun install --frozen-lockfile` (and `bun ci`), `--dry-run`, `--no-save`, and read-only commands such as `bun outdated` use the migrated lockfile in memory and write nothing. Under `--frozen-lockfile`, Bun prints a `note:` asking you to run `bun install` and commit the result. To migrate without installing, run `bun pm migrate` or `bun install --lockfile-only`.

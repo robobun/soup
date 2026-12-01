@@ -9,11 +9,13 @@ import {
   libcFamily,
   nodeModulesPackages,
   normalizeBunSnapshot,
+  tempDir,
   toBeValidBin,
   unprivilegedSpawnOptions,
 } from "harness";
 import { join } from "path";
 import { TestRegistry } from "registry";
+import { pathToFileURL } from "url";
 import { yamlAliasChain } from "./migration-harness";
 
 // Migration of yarn 2+ ("berry") lockfiles. Every fixture pins versions that are
@@ -99,6 +101,23 @@ async function expectFrozenInstall(dir: string) {
   expect(stderr).not.toContain("error:");
   expect(stderr).not.toContain("migrated lockfile");
   expect(exitCode).toBe(0);
+}
+
+// Git reads neither the system nor the user's config, so a signing or hook setting cannot fail the commit.
+async function git(cwd: string, ...args: string[]) {
+  const env = {
+    ...bunEnv,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: join(cwd, "no-gitconfig"),
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+  await using proc = Bun.spawn({ cmd: ["git", ...args], cwd, env, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  if (exitCode !== 0) throw new Error(`git ${args.join(" ")} failed in ${cwd}:\n${stderr}`);
+  return stdout.trim();
 }
 
 describe("yarn berry migration", () => {
@@ -1182,6 +1201,346 @@ describe("yarn berry migration", () => {
     );
   });
 
+  // `cwd=<directory>`: the package is in that directory of the repository. Yarn percent-encodes it in `resolution`.
+  test.concurrent("a git resolution with cwd= keeps the directory of the package", async () => {
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    const { packageDir: dir } = await testRegistry.createTestDir({
+      bunfigOpts: { linker: "hoisted" },
+      files: {
+        "package.json": JSON.stringify({
+          name: "berry-cwd",
+          dependencies: { sub: "git+ssh://git@example.com/org/mono.git#cwd=packages/sub" },
+        }),
+        "yarn.lock": yarnLock({
+          "berry-cwd@workspace:.": [
+            `resolution: "berry-cwd@workspace:."`,
+            `dependencies:`,
+            `  sub: "git+ssh://git@example.com/org/mono.git#cwd=packages/sub"`,
+          ],
+          "sub@git+ssh://git@example.com/org/mono.git#cwd=packages/sub": [
+            `version: 1.0.0`,
+            `resolution: "sub@git+ssh://git@example.com/org/mono.git#cwd=packages%2Fsub&commit=${commit}"`,
+          ],
+        }),
+      },
+    });
+
+    // the git host does not exist, so only migrate
+    const { stderr, exitCode } = await run(dir, "pm", "migrate");
+    expect(stderr).toContain("migrated lockfile from yarn.lock");
+    expect(stderr).not.toContain("error:");
+    const lock = Bun.JSONC.parse(await bunLockOf(dir)) as {
+      lockfileVersion: number;
+      packages: Record<string, unknown[]>;
+    };
+    expect(lock.packages).toEqual({
+      sub: [
+        `sub@git+ssh://git@example.com/org/mono.git#${commit}&path:packages/sub`,
+        {},
+        `${commit}_p${new Bun.CryptoHasher("sha256").update("packages/sub").digest("hex").slice(0, 32)}`,
+      ],
+    });
+    expect(lock.lockfileVersion).toBe(4);
+    expect(exitCode).toBe(0);
+  });
+
+  // Yarn writes the fragment of a git range as `key=value` pairs, and to bun `cwd=packages/a` is the name of a branch.
+  // The migration writes each range into package.json the way bun reads it, so the project resolves again when
+  // `bun update` runs and when bun.lock is made anew.
+  test.concurrent("git ranges with key=value fragments are written to package.json as bun reads them", async () => {
+    const filesAt = (version: string) => ({
+      "package.json": JSON.stringify({ name: "mono-root", version }),
+      "index.js": `mono-root ${version}`,
+      ...Object.fromEntries(
+        ["a", "b", "c", "d"].flatMap(name => [
+          [`packages/${name}/package.json`, JSON.stringify({ name, version })],
+          [`packages/${name}/index.js`, `${name} ${version}`],
+        ]),
+      ),
+    });
+    using repoDir = tempDir("berry-git-mono", filesAt("1.0.0"));
+    const repo = String(repoDir);
+    await git(repo, "-c", "init.defaultBranch=main", "init", "--quiet");
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "--quiet", "-m", "1.0.0");
+    await git(repo, "tag", "v1.0.0");
+    const pinned = await git(repo, "rev-parse", "HEAD");
+    // What `main` and `^1.0.0` are today. yarn.lock pins the commit before it.
+    for (const [path, contents] of Object.entries(filesAt("1.1.0"))) await Bun.write(join(repo, path), contents);
+    await git(repo, "commit", "--quiet", "-a", "-m", "1.1.0");
+    await git(repo, "tag", "v1.1.0");
+    const newer = await git(repo, "rev-parse", "HEAD");
+
+    const url = `git+${pathToFileURL(repo).href}`;
+    // name -> the range as Yarn reads it, as bun reads it, and the directory of the package
+    const ranges: Record<string, { yarn: string; bun: string; directory: string }> = {
+      a: { yarn: `${url}#cwd=packages/a`, bun: `${url}#path:packages/a`, directory: "packages/a" },
+      b: { yarn: `${url}#head=main&cwd=packages%2Fb`, bun: `${url}#main&path:packages/b`, directory: "packages/b" },
+      // in the order of a `resolution` of yarn.lock
+      c: {
+        yarn: `${url}#cwd=packages/c&commit=${pinned}`,
+        bun: `${url}#${pinned}&path:packages/c`,
+        directory: "packages/c",
+      },
+      d: { yarn: `${url}#tag=v1.0.0&cwd=packages/d`, bun: `${url}#v1.0.0&path:packages/d`, directory: "packages/d" },
+      "mono-root": { yarn: `${url}#semver=^1.0.0`, bun: `${url}#semver:^1.0.0`, directory: "" },
+    };
+    const names = Object.keys(ranges);
+    const { packageDir: dir } = await testRegistry.createTestDir({
+      bunfigOpts: { linker: "hoisted" },
+      files: {
+        "package.json": JSON.stringify({
+          name: "berry-git",
+          dependencies: Object.fromEntries(names.map(name => [name, ranges[name].yarn])),
+        }),
+        "yarn.lock": yarnLock({
+          "berry-git@workspace:.": [
+            `resolution: "berry-git@workspace:."`,
+            `dependencies:`,
+            ...names.map(name => `  ${name}: ${JSON.stringify(ranges[name].yarn)}`),
+          ],
+          ...Object.fromEntries(
+            names.map(name => {
+              const cwd = ranges[name].directory && `cwd=${encodeURIComponent(ranges[name].directory)}&`;
+              return [
+                `${name}@${ranges[name].yarn}`,
+                [`version: 1.0.0`, `resolution: "${name}@${url}#${cwd}commit=${pinned}"`],
+              ];
+            }),
+          ),
+        }),
+      },
+    });
+
+    const forBun = Object.fromEntries(names.map(name => [name, ranges[name].bun]));
+    const pathKey = (path: string) => `_p${new Bun.CryptoHasher("sha256").update(path).digest("hex").slice(0, 32)}`;
+    const rowsAt = (commits: Record<string, string>) =>
+      Object.fromEntries(
+        names.map(name => {
+          const { directory } = ranges[name];
+          return [
+            name,
+            directory
+              ? [`${name}@${url}#${commits[name]}&path:${directory}`, {}, commits[name] + pathKey(directory)]
+              : [`${name}@${url}#${commits[name]}`, {}, commits[name]],
+          ];
+        }),
+      );
+    const allAt = (commit: string) => Object.fromEntries(names.map(name => [name, commit]));
+    const lockOf = async () =>
+      Bun.JSONC.parse(await Bun.file(join(dir, "bun.lock")).text()) as {
+        lockfileVersion: number;
+        workspaces: Record<string, { dependencies: Record<string, string> }>;
+        packages: Record<string, unknown[]>;
+      };
+    const installed = async () =>
+      Object.fromEntries(
+        await Promise.all(
+          names.map(async name => [name, await Bun.file(join(dir, "node_modules", name, "index.js")).text()]),
+        ),
+      );
+
+    const migrating = await run(dir, "install");
+    expect(migrating.stderr).toContain("migrated lockfile from yarn.lock");
+    expect(migrating.stderr).not.toContain("error:");
+    expect((await Bun.file(join(dir, "package.json")).json()).dependencies).toEqual(forBun);
+    expect(migrating.stderr).toContain("rewrote commit=/head=/tag=/semver=/cwd= of git ranges in package.json");
+    const migrated = await lockOf();
+    expect(migrated.workspaces[""].dependencies).toEqual(forBun);
+    expect(migrated.packages).toEqual(rowsAt(allAt(pinned)));
+    expect(migrated.lockfileVersion).toBe(4);
+    expect(await installed()).toEqual(Object.fromEntries(names.map(name => [name, `${name} 1.0.0`])));
+    expect(migrating.exitCode).toBe(0);
+    await expectFrozenInstall(dir);
+
+    // package.json is written before bun.lock. Without a bun.lock the next migration reads the ranges that it
+    // wrote, and still finds what yarn.lock pins for them.
+    await rm(join(dir, "bun.lock"));
+    const again = await run(dir, "install");
+    expect(again.stderr).toContain("migrated lockfile from yarn.lock");
+    expect(again.stderr).not.toContain("error:");
+    expect((await lockOf()).packages).toEqual(migrated.packages);
+    expect(again.exitCode).toBe(0);
+
+    // `bun update` resolves the ranges of package.json: the branch and the version range have moved on, the commit
+    // and the tag have not.
+    const moved = { a: newer, b: newer, c: pinned, d: pinned, "mono-root": newer };
+    const update = await run(dir, "update");
+    expect(update.stderr).not.toContain("error:");
+    expect((await lockOf()).packages).toEqual(rowsAt(moved));
+    expect(await installed()).toEqual({
+      a: "a 1.1.0",
+      b: "b 1.1.0",
+      c: "c 1.0.0",
+      d: "d 1.0.0",
+      "mono-root": "mono-root 1.1.0",
+    });
+    expect(update.exitCode).toBe(0);
+
+    // and so does an install that has no lockfile at all
+    await Promise.all(["bun.lock", "yarn.lock", "node_modules"].map(path => rm(join(dir, path), { recursive: true })));
+    const fresh = await run(dir, "install");
+    expect(fresh.stderr).not.toContain("error:");
+    expect((await lockOf()).packages).toEqual(rowsAt(moved));
+    expect((await Bun.file(join(dir, "package.json")).json()).dependencies).toEqual(forBun);
+    expect(fresh.exitCode).toBe(0);
+  });
+
+  // The hosts do not exist, so this only migrates.
+  test.concurrent("git ranges: the key=value fragments that are rewritten, and the ones that are not", async () => {
+    const sha = (n: number) => Buffer.alloc(38, "0").toString() + String(n).padStart(2, "0");
+    const ssh = (name: string) => `git+ssh://git@example.com/org/${name}.git`;
+    // name -> the range in package.json, the range after the migration, and the `resolution` of yarn.lock
+    const ranges: Record<string, { yarn: string; bun: string; resolution: string }> = {
+      "by-head": { yarn: `${ssh("by-head")}#head=main`, bun: `${ssh("by-head")}#main`, resolution: ssh("by-head") },
+      "by-tag": { yarn: `${ssh("by-tag")}#tag=v1.0.0`, bun: `${ssh("by-tag")}#v1.0.0`, resolution: ssh("by-tag") },
+      // Yarn decodes a value
+      "by-semver": {
+        yarn: `${ssh("by-semver")}#semver=%5E1.2.3`,
+        bun: `${ssh("by-semver")}#semver:^1.2.3`,
+        resolution: ssh("by-semver"),
+      },
+      encoded: {
+        yarn: `${ssh("encoded")}#tag=%40scope%2Fpkg%401.0.0&cwd=packages%2Fpkg`,
+        bun: `${ssh("encoded")}#@scope/pkg@1.0.0&path:packages/pkg`,
+        resolution: `${ssh("encoded")}#cwd=packages%2Fpkg`,
+      },
+      // and reads a `+` as a space
+      spaced: {
+        yarn: `${ssh("spaced")}#cwd=my+dir`,
+        bun: `${ssh("spaced")}#path:my dir`,
+        resolution: `${ssh("spaced")}#cwd=my%20dir`,
+      },
+      // Of several refs Yarn takes the commit, then the branch, then the tag.
+      "commit-first": {
+        yarn: `${ssh("commit-first")}#tag=v1&head=main&commit=${sha(1)}`,
+        bun: `${ssh("commit-first")}#${sha(1)}`,
+        resolution: ssh("commit-first"),
+      },
+      // the root of the repository
+      "no-directory": {
+        yarn: `${ssh("no-directory")}#cwd=`,
+        bun: ssh("no-directory"),
+        resolution: ssh("no-directory"),
+      },
+      // the other ways to name a repository
+      shorthand: {
+        yarn: `org/shorthand#commit=${sha(2)}&cwd=packages/shorthand`,
+        bun: `org/shorthand#${sha(2)}&path:packages/shorthand`,
+        resolution: "https://github.com/org/shorthand.git#cwd=packages%2Fshorthand",
+      },
+      hub: {
+        yarn: "github:org/hub#head=main",
+        bun: "github:org/hub#main",
+        resolution: "https://github.com/org/hub.git",
+      },
+      scp: {
+        yarn: "git@example.com:org/scp.git#tag=v1",
+        bun: "git@example.com:org/scp.git#v1",
+        resolution: "git@example.com:org/scp.git",
+      },
+    };
+    // Ranges that bun has no fragment for stay as they are.
+    for (const [name, fragment] of Object.entries({
+      // not a key that Yarn reads
+      "other-key": `foo=bar&commit=${sha(3)}`,
+      "same-key-twice": "head=a&head=b",
+      // bun cuts the range at its last `#`
+      "hash-in-ref": "head=a%23b",
+      // the next migration would read `a=b` as a key and a value
+      "key-in-ref": "head=a%3Db",
+      // not key=value: bun reads it as Yarn does
+      "only-a-ref": "v1",
+    })) {
+      ranges[name] = { yarn: `${ssh(name)}#${fragment}`, bun: `${ssh(name)}#${fragment}`, resolution: ssh(name) };
+    }
+    const names = Object.keys(ranges);
+    const commitOf = (name: string) => sha(10 + names.indexOf(name));
+    const lockedAs = (name: string) => {
+      const { resolution } = ranges[name];
+      return `${name}@${resolution}${resolution.includes("#") ? "&" : "#"}commit=${commitOf(name)}`;
+    };
+    const byBoth = (spelling: "yarn" | "bun") => Object.fromEntries(names.map(name => [name, ranges[name][spelling]]));
+    const { packageDir: dir } = await testRegistry.createTestDir({
+      bunfigOpts: { linker: "hoisted" },
+      files: {
+        "package.json": JSON.stringify({
+          name: "berry-git-fragments",
+          dependencies: byBoth("yarn"),
+          // one-dep asks for no-deps@1.0.1, and gets a directory of a repository
+          devDependencies: { "one-dep": "1.0.0" },
+          resolutions: { "no-deps": `${ssh("redirected")}#tag=v2&cwd=packages/no-deps` },
+        }),
+        "yarn.lock": yarnLock({
+          "berry-git-fragments@workspace:.": [
+            `resolution: "berry-git-fragments@workspace:."`,
+            `dependencies:`,
+            ...names.map(name => `  ${name}: ${JSON.stringify(ranges[name].yarn)}`),
+            `  one-dep: "npm:1.0.0"`,
+          ],
+          ...Object.fromEntries(
+            names.map(name => [`${name}@${ranges[name].yarn}`, [`resolution: ${JSON.stringify(lockedAs(name))}`]]),
+          ),
+          "one-dep@npm:1.0.0": [`resolution: "one-dep@npm:1.0.0"`, `dependencies:`, `  no-deps: "npm:1.0.1"`],
+          [`no-deps@${ssh("redirected")}#tag=v2&cwd=packages/no-deps`]: [
+            `resolution: "no-deps@${ssh("redirected")}#cwd=packages%2Fno-deps&commit=${sha(4)}"`,
+          ],
+        }),
+      },
+    });
+
+    const lockOf = async () =>
+      Bun.JSONC.parse(await bunLockOf(dir)) as {
+        workspaces: Record<string, { dependencies: Record<string, string> }>;
+        overrides: Record<string, string>;
+        packages: Record<string, unknown[]>;
+      };
+    const pathKey = (path: string) => `_p${new Bun.CryptoHasher("sha256").update(path).digest("hex").slice(0, 32)}`;
+    const redirected = `${ssh("redirected")}#v2&path:packages/no-deps`;
+
+    const { stderr, exitCode } = await run(dir, "pm", "migrate");
+    expect(stderr).toContain("migrated lockfile from yarn.lock");
+    expect(stderr).not.toContain("error:");
+    const manifest = await Bun.file(join(dir, "package.json")).json();
+    expect(manifest.dependencies).toEqual(byBoth("bun"));
+    expect(manifest.resolutions).toEqual({ "no-deps": redirected });
+    // nothing of the other kinds was rewritten
+    expect(stderr).toContain("\nrewrote commit=/head=/tag=/semver=/cwd= of git ranges in package.json\n");
+    const lock = await lockOf();
+    expect(lock.workspaces[""].dependencies).toEqual(byBoth("bun"));
+    expect(lock.overrides).toEqual({ "no-deps": redirected });
+    // each is the commit of its own entry, in the directory that the entry names
+    const row = (name: string, repository: string, directory = "") =>
+      directory
+        ? [`${name}@${repository}#${commitOf(name)}&path:${directory}`, {}, commitOf(name) + pathKey(directory)]
+        : [`${name}@${repository}#${commitOf(name)}`, {}, commitOf(name)];
+    expect(lock.packages).toEqual({
+      ...Object.fromEntries(names.map(name => [name, row(name, ssh(name))])),
+      encoded: row("encoded", ssh("encoded"), "packages/pkg"),
+      spaced: row("spaced", ssh("spaced"), "my dir"),
+      shorthand: row("shorthand", "git+https://github.com/org/shorthand.git", "packages/shorthand"),
+      hub: row("hub", "git+https://github.com/org/hub.git"),
+      scp: row("scp", "git+ssh://git@example.com:org/scp.git"),
+      "no-deps": [
+        `no-deps@${ssh("redirected")}#${sha(4)}&path:packages/no-deps`,
+        {},
+        sha(4) + pathKey("packages/no-deps"),
+      ],
+      "one-dep": ["one-dep@1.0.0", expect.any(String), { dependencies: { "no-deps": "1.0.1" } }, expect.any(String)],
+    });
+    expect(exitCode).toBe(0);
+
+    // Without a bun.lock the next migration reads the ranges that it wrote, and finds the same entries for them.
+    await rm(join(dir, "bun.lock"));
+    const again = await run(dir, "pm", "migrate");
+    expect(again.stderr).toContain("migrated lockfile from yarn.lock");
+    expect(again.stderr).not.toContain("error:");
+    expect(again.stderr).not.toContain("rewrote");
+    expect((await lockOf()).packages).toEqual(lock.packages);
+    expect(await Bun.file(join(dir, "package.json")).json()).toEqual(manifest);
+    expect(again.exitCode).toBe(0);
+  });
+
   test.concurrent(
     "__archiveUrl under the configured registry keeps its URL and gets the manifest's integrity",
     async () => {
@@ -1471,7 +1830,8 @@ catalogs:
       error: () => `error: yarn.lock is not valid YAML`,
     },
     {
-      name: "a package inside a git repository",
+      // the name of a workspace says nothing of where its directory is
+      name: "a workspace of a git repository",
       manifest: { dependencies: { sub: "git@example.com:org/mono.git#workspace=sub" } },
       lock: () =>
         yarnLock({
@@ -1481,7 +1841,47 @@ catalogs:
           ],
         }),
       error: () =>
-        `error: yarn.lock entry "sub@git@example.com:org/mono.git#workspace=sub&commit=0123456789abcdef0123456789abcdef01234567" is a package inside a git repository, which bun does not support`,
+        `error: yarn.lock entry "sub@git@example.com:org/mono.git#workspace=sub&commit=0123456789abcdef0123456789abcdef01234567" is a workspace of a git repository, which bun installs only by its directory ("cwd=" in Yarn, "path:" in bun)`,
+    },
+    {
+      name: "a directory that leaves its git repository",
+      manifest: { dependencies: { sub: "git@example.com:org/mono.git#cwd=../sub" } },
+      lock: () =>
+        yarnLock({
+          "berry-reject@workspace:.": rootEntry([`  sub: "git@example.com:org/mono.git#cwd=../sub"`]),
+          "sub@git@example.com:org/mono.git#cwd=../sub": [
+            `resolution: "sub@git@example.com:org/mono.git#cwd=..%2Fsub&commit=0123456789abcdef0123456789abcdef01234567"`,
+          ],
+        }),
+      error: () =>
+        `error: yarn.lock entry "sub@git@example.com:org/mono.git#cwd=..%2Fsub&commit=0123456789abcdef0123456789abcdef01234567" is in a directory of a git repository that bun does not install: the path has a ".." component in "../sub"`,
+    },
+    {
+      // `&` ends the value of `path:` in a bun.lock row, so the row of this directory could not be read back
+      name: "a directory of a git repository with & in its name",
+      manifest: { dependencies: { sub: "git@example.com:org/mono.git#cwd=packages/R%26D" } },
+      lock: () =>
+        yarnLock({
+          "berry-reject@workspace:.": rootEntry([`  sub: "git@example.com:org/mono.git#cwd=packages/R%26D"`]),
+          "sub@git@example.com:org/mono.git#cwd=packages/R%26D": [
+            `resolution: "sub@git@example.com:org/mono.git#cwd=packages%2FR%26D&commit=0123456789abcdef0123456789abcdef01234567"`,
+          ],
+        }),
+      error: () =>
+        `error: yarn.lock entry "sub@git@example.com:org/mono.git#cwd=packages%2FR%26D&commit=0123456789abcdef0123456789abcdef01234567" is in a directory of a git repository that bun does not install: the path has a "&" in "packages/R&D"`,
+    },
+    {
+      name: "a directory of a git repository with a name that is not UTF-8",
+      manifest: { dependencies: { sub: "git@example.com:org/mono.git#cwd=packages/%FF" } },
+      lock: () =>
+        yarnLock({
+          "berry-reject@workspace:.": rootEntry([`  sub: "git@example.com:org/mono.git#cwd=packages/%FF"`]),
+          "sub@git@example.com:org/mono.git#cwd=packages/%FF": [
+            `resolution: "sub@git@example.com:org/mono.git#cwd=packages%2F%FF&commit=0123456789abcdef0123456789abcdef01234567"`,
+          ],
+        }),
+      error: () =>
+        `error: yarn.lock entry "sub@git@example.com:org/mono.git#cwd=packages%2F%FF&commit=0123456789abcdef0123456789abcdef01234567" is in a directory of a git repository that bun does not install: the path is not valid UTF-8 in "packages/\uFFFD"`,
     },
     {
       name: "a patch on a folder dependency",
