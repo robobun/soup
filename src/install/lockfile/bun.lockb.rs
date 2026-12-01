@@ -16,6 +16,7 @@ use crate::config_version::ConfigVersion;
 use crate::dependency;
 use crate::dependency::{Behavior, Dependency};
 use crate::package_manager_real::Options as PackageManagerOptions;
+use crate::repository::{GitFragment, InstallTag};
 use crate::resolution_real::Tag as ResolutionTag;
 use bun_ast::Log;
 use bun_collections::{ArrayHashMap, ArrayIdentityContextU64};
@@ -149,6 +150,11 @@ pub(crate) fn save(
     let mut stream = StreamType { bytes };
 
     stream.write_all(HEADER_BYTES)?;
+    this.format = if this.has_package_in_directory() {
+        FormatVersion::V4
+    } else {
+        FormatVersion::current()
+    };
     stream.write_int_le::<u32>(this.format.0)?;
 
     stream.write_all(&this.meta_hash)?;
@@ -334,7 +340,7 @@ pub(crate) fn load(
 
     let mut migrate_from_v2 = false;
     let format = stream.read_int_le::<u32>()?;
-    if format > FormatVersion::current().0 {
+    if format > FormatVersion::newest().0 {
         return Err(crate::Error::UnexpectedLockfileVersion);
     }
 
@@ -347,7 +353,7 @@ pub(crate) fn load(
         migrate_from_v2 = true;
     }
 
-    lockfile.format = FormatVersion::current();
+    lockfile.format = FormatVersion(format.max(FormatVersion::current().0));
 
     let _ = stream.read_all(&mut lockfile.meta_hash)?;
 
@@ -599,6 +605,45 @@ pub(crate) fn load(
                     ),
                 );
                 return Err(crate::Error::InvalidLockfile);
+            }
+
+            if format >= FormatVersion::V4.0 && !resolution.repository().path.is_empty() {
+                let path = lockfile.str(&resolution.repository().path);
+                if GitFragment::checked_path(path).ok() != Some(path) {
+                    log.add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "Invalid git dependency path \"{}\" in bun.lockb",
+                            bun_core::fmt::escape_control_chars(path)
+                        ),
+                    );
+                    return Err(crate::Error::InvalidLockfile);
+                }
+            } else if InstallTag::before_path_key(resolved).is_some() {
+                // A bun that does not read `path:` saves the tag of a package in a directory as
+                // the commit of a repository root.
+                log.add_range_error_fmt_with_notes(
+                    None,
+                    bun_ast::Range::NONE,
+                    Box::new([bun_ast::range_data(
+                        None,
+                        bun_ast::Range::NONE,
+                        InstallTag::SAVED_WITHOUT_PATH_NOTE,
+                    )]),
+                    format_args!(
+                        "a git dependency without a path has the tag of a package in a directory: \"{}\" in bun.lockb",
+                        bun_core::fmt::escape_control_chars(resolved)
+                    ),
+                );
+                return Err(crate::Error::InvalidLockfile);
+            } else if format < FormatVersion::V4.0 {
+                // No `path` was written there, and a bun before v1.2.23 did not write zeros.
+                let locked = &mut lockfile.packages.items_resolution_mut()[id];
+                match resolution.tag {
+                    ResolutionTag::Git => locked.git_mut().path = Default::default(),
+                    _ => locked.github_mut().path = Default::default(),
+                }
             }
         }
 

@@ -14645,6 +14645,11 @@ describe.concurrent("file: tarballs declared by a package installed from the cac
 // that it names.
 describe.concurrent("blockExoticSubdeps", () => {
   const quxManifest = { name: "qux", version: "1.0.0" };
+  // The git repository and the GitHub repository of `qux` hold two more packages, each in a directory (`#path:`).
+  const quxDirectories = {
+    "packages/sub": { name: "sub", version: "1.0.0" },
+    "packages/other": { name: "other", version: "1.0.0" },
+  };
   const RULE = "blockExoticSubdeps allows git and tarball URL dependencies only in this project's package.json files";
   const kinds = ["a tarball URL", "a git repository", "a GitHub repository"] as const;
   type Kind = (typeof kinds)[number];
@@ -14662,10 +14667,16 @@ describe.concurrent("blockExoticSubdeps", () => {
   // Whatever else is in `root` is served too.
   async function serveQux(root: string, kind: Kind = "a tarball URL") {
     const hasRepository = kind === "a git repository";
-    if (hasRepository) await write(join(root, "work", "package.json"), JSON.stringify(quxManifest));
+    const repository: Record<string, string> = { "package.json": JSON.stringify(quxManifest) };
+    for (const [directory, manifest] of Object.entries(quxDirectories)) {
+      repository[`${directory}/package.json`] = JSON.stringify(manifest);
+    }
+    if (hasRepository) {
+      await Promise.all(Object.entries(repository).map(([path, text]) => write(join(root, "work", path), text)));
+    }
     const [sha, github] = await Promise.all([
       hasRepository ? createDumbHttpGitRepo(root, {}) : "",
-      githubTarball("exotic-qux-abc1234", { "package.json": JSON.stringify(quxManifest) }),
+      githubTarball("exotic-qux-abc1234", repository),
       packManifest(join(root, "qux.tgz"), quxManifest),
     ]);
     const requests: string[] = [];
@@ -15155,6 +15166,143 @@ describe.concurrent("blockExoticSubdeps", () => {
       expect(await installedPackages(root)).toEqual(["bar", "other", "qux"]);
       expect(exitCode).toBe(0);
       await expectAllowedFromLockfile(root, qux.env);
+    });
+  });
+
+  // A directory of a repository (`#path:`) is a source of its own: what the project accepts is the package of that
+  // directory. The registry package asks for the one in `packages/sub`.
+  describe.each(["a git repository", "a GitHub repository"] as const)("a directory of %s", kind => {
+    type Directory = keyof typeof quxDirectories;
+    const inDirectory = (repository: string, directory: Directory) => `${repository}#path:${directory}`;
+    // What bun.lock has for the package in `directory`, made from what it has for the repository.
+    const lockedIn = (locked: string, directory: Directory) =>
+      `${quxDirectories[directory].name}@${locked.slice("qux@".length)}&path:${directory}`;
+
+    for (const [what, declared] of [
+      ["the repository", (repository: string) => repository],
+      ["another directory of it", (repository: string) => inDirectory(repository, "packages/other")],
+    ] as const) {
+      it(`is still refused when the root package.json declares ${what} under the same name`, async () => {
+        await withContext(defaultOpts, async ctx => {
+          using dir = tempDir("exotic-subdep-other-directory-in-root", {});
+          const root = String(dir);
+          using qux = await serveQux(root, kind);
+          const spec = inDirectory(qux.specs[kind], "packages/sub");
+          await writeProject(
+            ctx,
+            root,
+            { dependencies: { qux: spec } },
+            { dependencies: { qux: declared(qux.specs[kind]) } },
+          );
+
+          const { err, exitCode } = await install(root, qux.env);
+          expect(diagnostics(err)).toEqual(refusal(spec));
+          expect(await exists(join(root, "project", "node_modules"))).toBe(false);
+          expect(await exists(join(root, "project", "bun.lock"))).toBe(false);
+          expect(exitCode).toBe(1);
+        });
+      });
+    }
+
+    // The path names the directory, however the specifier spells it.
+    it("is installed when the root package.json declares the same directory in another spelling", async () => {
+      await withContext(defaultOpts, async ctx => {
+        using dir = tempDir("exotic-subdep-same-directory-in-root", {});
+        const root = String(dir);
+        using qux = await serveQux(root, kind);
+        await writeProject(
+          ctx,
+          root,
+          { dependencies: { qux: inDirectory(qux.specs[kind], "packages/sub") } },
+          { dependencies: { qux: `${qux.specs[kind]}#::path:/packages/sub/` } },
+        );
+
+        const { err, out, exitCode } = await install(root, qux.env);
+        expect(diagnostics(err)).toEqual([]);
+        expect(out).toContain("2 packages installed");
+        expect(await installedPackages(root)).toEqual(["bar", "qux"]);
+        expect(await file(join(root, "project", "node_modules", "qux", "package.json")).json()).toEqual(
+          quxDirectories["packages/sub"],
+        );
+        const lockfile = await file(join(root, "project", "bun.lock")).text();
+        expect(lockfile).toContain(`"qux": ["${lockedIn(qux.locked[kind], "packages/sub")}"`);
+        expect(lockfile).not.toContain('"bar/qux"');
+        expect(exitCode).toBe(0);
+        await expectAllowedFromLockfile(root, qux.env);
+      });
+    });
+
+    // bun.lock is not resolved again, and it can give the dependency the package of a directory that the project
+    // accepts for another dependency. This one is made from the bun.lock of an install that the setting allows.
+    it("is refused when bun.lock has the package of another directory for it", async () => {
+      await withContext(defaultOpts, async ctx => {
+        using dir = tempDir("exotic-subdep-other-directory-locked", {});
+        const root = String(dir);
+        using qux = await serveQux(root, kind);
+        const spec = inDirectory(qux.specs[kind], "packages/sub");
+        const other = inDirectory(qux.specs[kind], "packages/other");
+        await writeProject(ctx, root, { dependencies: { qux: spec } }, { dependencies: { qux: spec, other } });
+        const first = await install(root, qux.env);
+        expect(diagnostics(first.err)).toEqual([]);
+        expect(await installedPackages(root)).toEqual(["bar", "other", "qux"]);
+        expect(first.exitCode).toBe(0);
+
+        const lockfile = join(root, "project", "bun.lock");
+        const locked = Bun.JSONC.parse(await file(lockfile).text()) as { packages: Record<string, unknown[]> };
+        expect({ qux: locked.packages.qux[0], other: locked.packages.other[0] }).toEqual({
+          qux: lockedIn(qux.locked[kind], "packages/sub"),
+          other: lockedIn(qux.locked[kind], "packages/other"),
+        });
+        // Written again as it is, it is allowed. The row alone makes the difference.
+        await write(lockfile, JSON.stringify(locked));
+        await expectAllowedFromLockfile(root, qux.env);
+        locked.packages.qux = locked.packages.other;
+        const edited = JSON.stringify(locked);
+        await write(lockfile, edited);
+
+        for (const args of [[], ["--frozen-lockfile"]]) {
+          await Promise.all([
+            rm(join(root, "project", "node_modules"), { recursive: true, force: true }),
+            rm(join(root, "cache"), { recursive: true, force: true }),
+          ]);
+          qux.requests.length = 0;
+
+          const { err, exitCode } = await install(root, qux.env, ...args);
+          // The note asks for the entry that the root package.json has already, so the error alone is compared.
+          expect(diagnostics(err).filter(line => line.startsWith("error:"))).toEqual([refusal(spec)[0]]);
+          expect(qux.requests).toEqual([]);
+          expect(await exists(join(root, "project", "node_modules"))).toBe(false);
+          expect(await file(lockfile).text()).toBe(edited);
+          expect(exitCode).toBe(1);
+        }
+      });
+    });
+
+    // The rule names the directory that it puts on the dependency, so that directory is what the project asked for.
+    it("installs the directory that a root override puts in the place of another directory", async () => {
+      await withContext(defaultOpts, async ctx => {
+        using dir = tempDir("exotic-subdep-overridden-to-directory", {});
+        const root = String(dir);
+        using qux = await serveQux(root, kind);
+        await writeProject(
+          ctx,
+          root,
+          { dependencies: { qux: inDirectory(qux.specs[kind], "packages/sub") } },
+          { overrides: { qux: inDirectory(qux.specs[kind], "packages/other") } },
+        );
+
+        const { err, out, exitCode } = await install(root, qux.env);
+        expect(diagnostics(err)).toEqual([]);
+        expect(out).toContain("2 packages installed");
+        expect(await file(join(root, "project", "node_modules", "qux", "package.json")).json()).toEqual(
+          quxDirectories["packages/other"],
+        );
+        expect(await file(join(root, "project", "bun.lock")).text()).toContain(
+          `"qux": ["${lockedIn(qux.locked[kind], "packages/other")}"`,
+        );
+        expect(exitCode).toBe(0);
+        await expectAllowedFromLockfile(root, qux.env);
+      });
     });
   });
 

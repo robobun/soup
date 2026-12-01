@@ -12,7 +12,9 @@ use bun_semver::string::Buf as StringBuf;
 use bun_semver::version::VersionInt;
 
 use crate::dependency::{self, TagExt as _};
-use crate::repository::{Repository, RepositoryExt as _, is_safe_resolved_tag};
+use crate::repository::{
+    ParseRepositoryError, Repository, RepositoryExt as _, is_safe_resolved_tag,
+};
 use crate::versioned_url::VersionedURLType;
 
 pub type Resolution = ResolutionType<u64>;
@@ -1101,9 +1103,21 @@ pub enum FromTextLockfileError {
     OutOfMemory,
     #[error("unexpected resolution")]
     UnexpectedResolution,
+    /// The rule that the `#fragment` of a git or GitHub resolution breaks.
+    #[error("{0}")]
+    GitFragment(&'static str),
 }
 
 bun_core::oom_from_alloc!(FromTextLockfileError);
+
+impl From<ParseRepositoryError> for FromTextLockfileError {
+    fn from(err: ParseRepositoryError) -> Self {
+        match err {
+            ParseRepositoryError::OutOfMemory => Self::OutOfMemory,
+            ParseRepositoryError::Fragment(rule) => Self::GitFragment(rule),
+        }
+    }
+}
 
 #[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
 pub enum FromPnpmLockfileError {
@@ -1114,3 +1128,12 @@ pub enum FromPnpmLockfileError {
 }
 
 bun_core::oom_from_alloc!(FromPnpmLockfileError);
+
+impl From<ParseRepositoryError> for FromPnpmLockfileError {
+    fn from(err: ParseRepositoryError) -> Self {
+        match err {
+            ParseRepositoryError::OutOfMemory => Self::OutOfMemory,
+            ParseRepositoryError::Fragment(_) => Self::InvalidPnpmLockfile,
+        }
+    }
+}

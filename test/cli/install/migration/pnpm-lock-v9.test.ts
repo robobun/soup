@@ -3728,27 +3728,159 @@ snapshots:
   });
 
   describe("git sub-directory dependencies", () => {
-    // pnpm/pnpm#8243: `repo#commit&path:sub/dir` has no bun equivalent; refuse instead of installing the repo root
-    test.concurrent("type: git resolution with path: is rejected naming the package", async () => {
+    // The end of the tag that bun.lock has for a package in `path` of a repository.
+    const pathKey = (path: string) => `_p${new Bun.CryptoHasher("sha256").update(path).digest("hex").slice(0, 32)}`;
+
+    // pnpm/pnpm#8243: `repo#commit&path:sub/dir` is the package in that directory of the repository
+    test.concurrent("type: git resolution with path: keeps the directory", async () => {
       using dir = fixture("v9-git-subdirectory");
 
       const { stderr, exitCode } = await migrate(String(dir));
 
+      expect(stderr).toContain("migrated lockfile from pnpm-lock.yaml");
+      const commit = "cba04669e621b85fbdb33371604de1a2898e68e9";
+      const lock = Bun.JSONC.parse(await bunLockOf(String(dir))) as {
+        lockfileVersion: number;
+        packages: Record<string, unknown[]>;
+      };
+      expect(lock.packages).toEqual({
+        pkg: [
+          `pkg@git+ssh://git@example.com:org/monorepo.git#${commit}&path:packages/pkg`,
+          {},
+          commit + pathKey("packages/pkg"),
+        ],
+      });
+      // a bun that reads no `path:` does not load the file
+      expect(lock.lockfileVersion).toBe(4);
+      expect(exitCode).toBe(0);
+    });
+
+    const githubTarball = "https://codeload.github.com/o/mono/tar.gz/777e8a3e78cc89bbf41fb3fd9f6cf922d5463313";
+
+    // `path` is what the resolution records for the dependency on `/packages/pkg`.
+    const gitHostedLock = (
+      path: string,
+      tarball = githubTarball,
+      specifier = "github:o/mono#beta&path:/packages/pkg",
+    ) => {
+      // shape from pnpm11/resolving/git-resolver/test/index.ts "with both sub folder and branch"
+      const id = `${tarball}#path:${path}`;
+      return {
+        id,
+        files: {
+          "package.json": JSON.stringify({
+            name: "git-hosted-subdirectory",
+            dependencies: { pkg: specifier },
+          }),
+          "pnpm-lock.yaml": `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      pkg:
+        specifier: ${specifier}
+        version: ${id}
+
+packages:
+
+  pkg@${id}:
+    resolution: {gitHosted: true, path: ${path}, tarball: ${tarball}}
+    version: 1.0.0
+
+snapshots:
+
+  pkg@${id}: {}
+`,
+        },
+      };
+    };
+
+    test.concurrent("git-hosted tarball resolution with path: keeps the directory", async () => {
+      using dir = tempDir("pnpm-v9-git-hosted-subdirectory", gitHostedLock("/packages/pkg").files);
+
+      const { stderr, exitCode } = await migrate(String(dir));
+
+      expect(stderr).toContain("migrated lockfile from pnpm-lock.yaml");
+      const commit = "777e8a3e78cc89bbf41fb3fd9f6cf922d5463313";
+      expect((Bun.JSONC.parse(await bunLockOf(String(dir))) as { packages: object }).packages).toEqual({
+        pkg: [`pkg@github:o/mono#${commit}&path:packages/pkg`, {}, commit + pathKey("packages/pkg")],
+      });
+      expect(exitCode).toBe(0);
+    });
+
+    // pnpm takes a `path:` that starts with `./`, and bun refuses it where it resolves the dependency. The package
+    // that is migrated is the directory that the resolution records.
+    test.concurrent("a specifier with a path: that bun refuses keeps the directory of its resolution", async () => {
+      const specifier = "github:o/mono#beta&path:./packages/pkg";
+      using dir = tempDir(
+        "pnpm-v9-git-hosted-subdirectory-specifier",
+        gitHostedLock("/packages/pkg", githubTarball, specifier).files,
+      );
+
+      const { stderr, exitCode } = await migrate(String(dir));
+
+      expect(stderr).toContain("migrated lockfile from pnpm-lock.yaml");
+      const commit = "777e8a3e78cc89bbf41fb3fd9f6cf922d5463313";
+      const lock = Bun.JSONC.parse(await bunLockOf(String(dir))) as {
+        workspaces: Record<string, { dependencies: object }>;
+        packages: object;
+      };
+      expect(lock.workspaces[""].dependencies).toEqual({ pkg: specifier });
+      expect(lock.packages).toEqual({
+        pkg: [`pkg@github:o/mono#${commit}&path:packages/pkg`, {}, commit + pathKey("packages/pkg")],
+      });
+      expect(exitCode).toBe(0);
+    });
+
+    // A path that `path:` does not accept is refused with the rule that it breaks. `&` ends the value of `path:` in
+    // a bun.lock row, so the row of such a directory could not be read back.
+    test.concurrent.each([
+      ["leaves the repository", "/packages/../../pkg", `the path has a ".." component`],
+      ["has &", "/packages/R&D", `the path has a "&"`],
+    ])("a path: that %s is rejected naming the package and the rule", async (_, path, rule) => {
+      const { id, files } = gitHostedLock(path);
+      using dir = tempDir("pnpm-v9-git-hosted-subdirectory-refused", files);
+
+      const { stderr, exitCode } = await migrate(String(dir));
+
       expect(stderr).toContain(
-        "pnpm-lock.yaml package 'pkg@git+ssh://git@example.com/org/monorepo.git#cba04669e621b85fbdb33371604de1a2898e68e9&path:packages/pkg' is a git sub-directory dependency",
+        `error: pnpm-lock.yaml package 'pkg@${id}' has a resolution.path that bun does not install: ${rule}\n`,
+      );
+      expect(stderr).not.toContain("migrated lockfile from pnpm-lock.yaml");
+      expect(exitCode).toBe(1);
+      expect(existsSync(join(String(dir), "bun.lock"))).toBe(false);
+    });
+
+    test.concurrent("a path: in the tarball of another host is rejected naming the package", async () => {
+      const { id, files } = gitHostedLock(
+        "/packages/pkg",
+        "https://gitlab.com/o/mono/-/archive/777e8a3e78cc89bbf41fb3fd9f6cf922d5463313/mono-777e8a3e78cc89bbf41fb3fd9f6cf922d5463313.tar.gz",
+      );
+      using dir = tempDir("pnpm-v9-git-hosted-subdirectory-other-host", files);
+
+      const { stderr, exitCode } = await migrate(String(dir));
+
+      expect(stderr).toContain(
+        `error: pnpm-lock.yaml package 'pkg@${id}' has a resolution.path that bun does not install: it has to be a directory inside a git repository or a GitHub tarball\n`,
       );
       expect(exitCode).toBe(1);
       expect(existsSync(join(String(dir), "bun.lock"))).toBe(false);
     });
 
-    test.concurrent("git-hosted tarball resolution with path: is rejected naming the package", async () => {
-      // shape from pnpm11/resolving/git-resolver/test/index.ts "with both sub folder and branch"
-      const id =
-        "https://codeload.github.com/o/mono/tar.gz/777e8a3e78cc89bbf41fb3fd9f6cf922d5463313#path:/packages/pkg";
-      using dir = tempDir("pnpm-v9-git-hosted-subdirectory", {
+    test.concurrent("bun install checks out the directory of a git resolution", async () => {
+      const url = "https://git.example.com/org/mono.git";
+      using repo = await hostedGitRepository([url], {
+        "package.json": JSON.stringify({ name: "mono-root", version: "1.0.0", private: true }),
+        "packages/pkg/package.json": JSON.stringify({ name: "pkg", version: "1.0.0" }),
+        "packages/pkg/index.js": "module.exports = 'pkg';\n",
+        "packages/other/package.json": JSON.stringify({ name: "other", version: "1.0.0" }),
+      });
+      const id = `git+${url}#${repo.sha}&path:packages/pkg`;
+      using dir = tempDir("pnpm-v9-git-subdirectory-install", {
         "package.json": JSON.stringify({
-          name: "git-hosted-subdirectory",
-          dependencies: { pkg: "github:o/mono#beta&path:/packages/pkg" },
+          name: "git-subdirectory-install",
+          dependencies: { pkg: `git+${url}#path:packages/pkg` },
         }),
         "pnpm-lock.yaml": `lockfileVersion: '9.0'
 
@@ -3757,13 +3889,13 @@ importers:
   .:
     dependencies:
       pkg:
-        specifier: github:o/mono#beta&path:/packages/pkg
+        specifier: git+${url}#path:packages/pkg
         version: ${id}
 
 packages:
 
   pkg@${id}:
-    resolution: {gitHosted: true, path: /packages/pkg, tarball: https://codeload.github.com/o/mono/tar.gz/777e8a3e78cc89bbf41fb3fd9f6cf922d5463313}
+    resolution: {commit: ${repo.sha}, path: packages/pkg, repo: ${url}, type: git}
     version: 1.0.0
 
 snapshots:
@@ -3772,11 +3904,26 @@ snapshots:
 `,
       });
 
-      const { stderr, exitCode } = await migrate(String(dir));
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "install"],
+        cwd: String(dir),
+        env: { ...repo.env, BUN_INSTALL_CACHE_DIR: join(String(dir), ".bun-cache") },
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-      expect(stderr).toContain(`pnpm-lock.yaml package 'pkg@${id}' is a git sub-directory dependency`);
-      expect(exitCode).toBe(1);
-      expect(existsSync(join(String(dir), "bun.lock"))).toBe(false);
+      expect(stderr.split("\n").filter(line => line.startsWith("error"))).toEqual([]);
+      expect(stderr).toContain("migrated lockfile from pnpm-lock.yaml");
+      expect(await bunLockOf(String(dir))).toContain(
+        `"pkg": ["pkg@git+${url}#${repo.sha}&path:packages/pkg", {}, "${repo.sha}${pathKey("packages/pkg")}"]`,
+      );
+      expect(readdirSync(join(String(dir), "node_modules", "pkg")).sort()).toEqual([
+        ".bun-tag",
+        "index.js",
+        "package.json",
+      ]);
+      expect(exitCode).toBe(0);
     });
   });
 

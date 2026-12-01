@@ -5,7 +5,7 @@ use bun_semver as Semver;
 use bun_semver::{SlicedString, String};
 
 use crate::hosted_git_info;
-use crate::repository::Repository;
+use crate::repository::{GitFragment, GitFragmentError, Repository};
 use crate::{PackageManager, PackageNameHash};
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -372,27 +372,31 @@ pub(crate) fn is_github_tarball_path(dependency: &[u8]) -> bool {
         return true;
     }
 
-    let mut parts = strings::split(dependency, b"/");
-
-    let mut n_parts: usize = 0;
-
-    while let Some(part) = parts.next() {
-        n_parts += 1;
-        if n_parts == 3 {
-            return part == b"tarball";
-        }
-    }
-
-    false
+    let third_is_tarball =
+        |path: &[u8]| strings::split(path, b"/").nth(2) == Some(b"tarball".as_slice());
+    third_is_tarball(dependency) && third_is_tarball(without_git_path(dependency))
 }
 
 // This won't work for query string params, but I'll let someone file an issue
 // before I add that.
 #[inline]
 fn is_tarball(dependency: &[u8]) -> bool {
-    has_suffix_ignore_ascii_case(dependency, b".tgz")
-        || has_suffix_ignore_ascii_case(dependency, b".tar.gz")
-        || has_suffix_ignore_ascii_case(dependency, b".tar")
+    let has_suffix = |name: &[u8]| {
+        has_suffix_ignore_ascii_case(name, b".tgz")
+            || has_suffix_ignore_ascii_case(name, b".tar.gz")
+            || has_suffix_ignore_ascii_case(name, b".tar")
+    };
+    has_suffix(dependency) && has_suffix(without_git_path(dependency))
+}
+
+/// `org/mono#path:dist/pkg.tgz` is the directory `dist/pkg.tgz` of a repository, so a fragment
+/// with a `path:` is not a part of what tells a tarball from a repository.
+#[cold]
+fn without_git_path(dependency: &[u8]) -> &[u8] {
+    match strings::split_once_char(dependency, b'#') {
+        Some((before, fragment)) if GitFragment::has_path(fragment) => before,
+        _ => dependency,
+    }
 }
 
 #[inline]
@@ -589,10 +593,15 @@ pub(crate) fn fallback_package_name(location: &[u8]) -> &[u8] {
         _ => location,
     };
     let basename = bun_paths::basename(path);
-    let name = strings::without_suffix_comptime(
+    lockfile_name_or_unnamed(strings::without_suffix_comptime(
         strings::without_suffix_comptime(basename, b".tgz"),
         b".tar.gz",
-    );
+    ))
+}
+
+/// `name` for a package that has none of its own, or `unnamed-package` if a bun.lock row cannot
+/// have that name.
+pub(crate) fn lockfile_name_or_unnamed(name: &[u8]) -> &[u8] {
     if is_safe_lockfile_package_name(name) {
         name
     } else {
@@ -1233,6 +1242,63 @@ pub(crate) fn nameless_npm_alias(literal: &[u8]) -> Option<&[u8]> {
     is_scoped_package_name(name).is_err().then_some(name)
 }
 
+/// Splits the fragment of a git or GitHub dependency. One that `GitFragment` refuses stays whole,
+/// as the committish: the dependency is still one on its repository, and `RefusedFragment` tells
+/// the rule where the dependency is resolved.
+fn git_fragment(fragment: &[u8]) -> GitFragment<'_> {
+    GitFragment::parse(fragment).unwrap_or(GitFragment {
+        committish: fragment,
+        path: b"",
+    })
+}
+
+/// A git or GitHub dependency whose fragment `GitFragment` refuses. Nothing is asked of its
+/// repository.
+pub(crate) struct RefusedFragment<'a> {
+    literal: &'a [u8],
+    refused: GitFragmentError<'a>,
+    /// The package that declares the dependency, unless the project itself does.
+    pub(crate) declarer: Option<&'a dyn core::fmt::Display>,
+}
+
+impl<'a> RefusedFragment<'a> {
+    pub(crate) fn of(version: &'a Version, buf: &'a [u8]) -> Option<Self> {
+        let (Value::Git(repository) | Value::Github(repository)) = &version.value else {
+            return None;
+        };
+        // A fragment that was split has no `path:` left in its committish.
+        let refused = GitFragment::parse(repository.committish.slice(buf)).err()?;
+        Some(Self {
+            literal: trim_literal(version.literal.slice(buf)),
+            refused,
+            declarer: None,
+        })
+    }
+}
+
+impl core::fmt::Display for RefusedFragment<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "invalid git dependency \"{}\"",
+            bun_core::fmt::for_terminal(bstr::BStr::new(self.literal))
+        )?;
+        if let Some(declarer) = self.declarer {
+            write!(f, " declared by {declarer}")?;
+        }
+        write!(f, ": {}", self.refused)
+    }
+}
+
+/// `part` is empty or a part of the text that `sliced` is of.
+fn sub_or_empty(sliced: &SlicedString, part: &[u8]) -> String {
+    if part.is_empty() {
+        String::default()
+    } else {
+        sliced.sub(part).value()
+    }
+}
+
 pub(crate) fn parse_with_tag(
     alias: String,
     alias_hash: Option<PackageNameHash>,
@@ -1333,24 +1399,19 @@ pub(crate) fn parse_with_tag(
             if input.starts_with(b"git+") {
                 input = &input[b"git+".len()..];
             }
-            let hash_index = strings::last_index_of_char(input, b'#');
+            let (repo, fragment) = match strings::last_index_of_char(input, b'#') {
+                Some(index) => (&input[..index], &input[index + 1..]),
+                None => (input, &input[input.len()..]),
+            };
+            let fragment = git_fragment(fragment);
 
             Some(Version {
                 literal: sliced.value(),
                 value: Value::Git(Repository {
                     owner: String::from(b""),
-                    repo: sliced
-                        .sub(if let Some(index) = hash_index {
-                            &input[0..index]
-                        } else {
-                            input
-                        })
-                        .value(),
-                    committish: if let Some(index) = hash_index {
-                        sliced.sub(&input[index + 1..]).value()
-                    } else {
-                        String::from(b"")
-                    },
+                    repo: sliced.sub(repo).value(),
+                    committish: sub_or_empty(sliced, fragment.committish),
+                    path: sub_or_empty(sliced, fragment.path),
                     ..Default::default()
                 }),
             })
@@ -1371,14 +1432,20 @@ pub(crate) fn parse_with_tag(
                 let at = strings::index_of(before_fragment, part)?;
                 Some(sliced.sub(&before_fragment[at..at + part.len()]).value())
             };
-            let committish = match info.committish() {
-                None => String::default(),
+            let (committish, path) = match info.committish() {
+                None => (String::default(), String::default()),
                 // `/tree/<committish>`
-                Some(in_path) if fragment.is_empty() => find(in_path)?,
+                Some(in_path) if fragment.is_empty() => (find(in_path)?, String::default()),
                 // The URL parser drops these, and they must not end up in the request either.
                 Some(_) if contains_control_character(fragment) => return None,
-                // The fragment goes into the request as written, and GitHub decodes it.
-                Some(_) => sliced.sub(fragment).value(),
+                // The committish goes into the request as written, and GitHub decodes it.
+                Some(_) => {
+                    let fragment = git_fragment(fragment);
+                    (
+                        sub_or_empty(sliced, fragment.committish),
+                        sub_or_empty(sliced, fragment.path),
+                    )
+                }
             };
 
             Some(Version {
@@ -1387,6 +1454,7 @@ pub(crate) fn parse_with_tag(
                     owner: find(info.user().unwrap_or(b""))?,
                     repo: find(info.project())?,
                     committish,
+                    path,
                     ..Default::default()
                 }),
             })

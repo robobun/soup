@@ -7,7 +7,7 @@ use crate::lockfile_real::package::{
 };
 use crate::lockfile_real::{self as lockfile, LoadResult, Lockfile};
 use crate::migration::{sbuf, string_hash};
-use crate::repository::{Repository, github_tarball_tag};
+use crate::repository::{GitFragment, GitFragmentError, Repository, github_tarball_tag};
 use crate::resolution_real::{Resolution, TaggedValue as ResolutionValue};
 use crate::versioned_url::VersionedURL;
 use crate::{Error, Features, GetJsonResult};
@@ -45,6 +45,11 @@ pub struct Entry<'a> {
     /// In `DEPENDENCY_SECTIONS` order.
     pub(crate) dependencies: [Option<StringHashMap<&'a [u8]>>; 4],
     pub(crate) commit: Option<&'a [u8]>,
+    /// The directory of the package in its repository. `bun install --yarn` writes it after the
+    /// commit, as `&path:<directory>`.
+    pub(crate) git_path: &'a [u8],
+    /// Why `GitFragment` does not read what follows the `#` of a git entry.
+    refused_git_fragment: Option<GitFragmentError<'a>>,
     pub(crate) workspace: bool,
     pub(crate) file: Option<Box<[u8]>>,
     /// The directory that a `link:` spec points to. yarn writes it relative to yarn.lock, even when
@@ -94,7 +99,8 @@ impl<'a> Entry<'a> {
     /// by repository.
     pub(crate) fn dedupe_name(&self) -> &[u8] {
         match &self.git_repo_name {
-            Some(repo_name) if !self.has_direct_url_spec() => repo_name,
+            // Two directories of one repository are two packages.
+            Some(repo_name) if !self.has_direct_url_spec() && self.git_path.is_empty() => repo_name,
             _ => self.name,
         }
     }
@@ -217,7 +223,16 @@ impl<'a> Entry<'a> {
     /// A `github:` shorthand resolves to its `https://github.com/` URL.
     fn set_git_source(&mut self, version: &'a [u8]) {
         let url = version.strip_prefix(b"git+").unwrap_or(version);
-        self.commit = strings::split_once_char(url, b'#').map(|(_, commit)| commit);
+        self.commit = strings::split_once_char(url, b'#').map(|(_, fragment)| fragment);
+        (self.git_path, self.refused_git_fragment) = (b"", None);
+        match self.commit.map(GitFragment::parse) {
+            Some(Ok(fragment)) => {
+                self.commit = Some(fragment.committish);
+                self.git_path = fragment.path;
+            }
+            Some(Err(refused)) => self.refused_git_fragment = Some(refused),
+            None => {}
+        }
         let url = Entry::url_without_hash(url);
         if let Some(github_path) = version.strip_prefix(b"github:") {
             let path = Entry::url_without_hash(github_path);
@@ -426,6 +441,8 @@ impl<'a> YarnLock<'a> {
             resolved,
             b"\n",
             commit,
+            b"\n",
+            new_entry.git_path,
         ]
         .concat();
         let index = *self
@@ -646,7 +663,7 @@ pub(crate) fn migrate_yarn_lockfile(
 
         let resolved_url: Option<&[u8]> = entry.resolved.as_deref().map(Entry::url_without_hash);
         let name_to_use: &[u8] = match (entry.commit, entry.git_repo_name.as_deref()) {
-            (Some(_), Some(repo_name)) => repo_name,
+            (Some(_), Some(repo_name)) if entry.git_path.is_empty() => repo_name,
             _ => resolved_url
                 .filter(|_| is_direct_url_dep)
                 .and_then(Entry::get_package_name_from_default_registry_url)
@@ -674,7 +691,9 @@ pub(crate) fn migrate_yarn_lockfile(
             } else if let Some(link) = entry.link.as_deref() {
                 break 'blk Resolution::init(ResolutionValue::Symlink(sbuf!(this).append(link)?));
             } else if let Some(commit) = entry.commit {
-                let Some(resolved) = entry.resolved.as_deref() else {
+                let Some(resolved) =
+                    (entry.resolved.as_deref()).filter(|_| entry.refused_git_fragment.is_none())
+                else {
                     break 'blk Resolution::default();
                 };
                 let mut owner_str: &[u8] = b"";
@@ -699,6 +718,7 @@ pub(crate) fn migrate_yarn_lockfile(
                     committish: sbuf!(this).append(committish)?,
                     resolved: SemverString::default(),
                     package_name: sbuf!(this).append(package_name)?,
+                    path: sbuf!(this).append(entry.git_path)?,
                 };
                 // `resolved` names the cache folder, and is the commit that a git checkout uses.
                 let value = if is_github {
@@ -762,7 +782,9 @@ pub(crate) fn migrate_yarn_lockfile(
 
         if resolution.tag == crate::resolution::Tag::Uninitialized {
             if verbose {
-                let reason: Cow<str> = if entry.version.is_empty() {
+                let reason: Cow<str> = if let Some(refused) = &entry.refused_git_fragment {
+                    refused.to_string().into()
+                } else if entry.version.is_empty() {
                     "missing \"version\" field".into()
                 } else if !Semver::Version::parse_utf8(entry.version).valid {
                     format!(

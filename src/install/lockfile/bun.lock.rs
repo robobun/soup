@@ -17,7 +17,7 @@ use crate::config_version::ConfigVersion;
 use crate::extract_tarball as ExtractTarball;
 use crate::integrity::Integrity;
 use crate::npm::Negatable;
-use crate::repository::RepositoryExt as _;
+use crate::repository::{InstallTag, RepositoryExt as _};
 use crate::{
     DependencyID, Npm, Origin, PackageID, PackageManager, PackageNameHash, Repository, Resolution,
     TruncatedPackageNameHash,
@@ -103,10 +103,13 @@ pub enum Version {
 
     /// `overrides` values may be objects holding scoped rules (parent-scoped or `name@range` targets); stamped while such rules exist and the package walk in `Stringifier::version_to_write` is v2-clean (object rows themselves parse at every version)
     V3 = 3,
+
+    /// A git or GitHub package can be a directory of its repository (`#<commit>&path:<directory>` in its resolution); stamped while the lockfile has such a package and the same walk is v2-clean, so a bun that would read the `path:` as a part of the commit does not load the file and write it back without it (the rows themselves parse at every version, and their `.bun-tag` names the directory)
+    V4 = 4,
 }
 
 impl Version {
-    pub(crate) const CURRENT: Version = Version::V3;
+    pub(crate) const CURRENT: Version = Version::V4;
 
     #[inline]
     pub(crate) const fn current() -> Version {
@@ -119,6 +122,7 @@ impl Version {
             1 => Some(Version::V1),
             2 => Some(Version::V2),
             3 => Some(Version::V3),
+            4 => Some(Version::V4),
             _ => None,
         }
     }
@@ -192,10 +196,15 @@ impl Stringifier {
     /// are actually serialized are considered, not every entry in the in-memory
     /// `pkg_resolutions` buffer (migration can leave pruned/unreferenced entries
     /// there that never reach the written `packages` object).
+    ///
+    /// A package in a directory of a git repository is stamped v4 by the rule of
+    /// v3: a lockfile that has one (`Lockfile::has_package_in_directory`) is
+    /// walked whatever version was loaded, and is v4 if the walk is clean.
     fn version_to_write(lockfile: &BinaryLockfile) -> Version {
         let loaded = lockfile.text_lockfile_version;
         let has_scoped = lockfile.overrides.has_scoped();
-        if !has_scoped && !loaded.at_least(Version::V3) {
+        let has_path = lockfile.has_package_in_directory();
+        if !has_scoped && !has_path && !loaded.at_least(Version::V3) {
             return if loaded.at_least(Version::V1) {
                 loaded
             } else {
@@ -263,7 +272,13 @@ impl Stringifier {
                 }
             }
         }
-        if has_scoped { Version::V3 } else { Version::V2 }
+        if has_path {
+            Version::V4
+        } else if has_scoped {
+            Version::V3
+        } else {
+            Version::V2
+        }
     }
 
     pub(crate) fn save_from_binary(
@@ -724,8 +739,12 @@ impl Stringifier {
                     // workspace   -> [ "name@workspace:path" ] // workspace is only path
                     // tarball     -> [ "name@tarball", INFO ]
                     // root        -> [ "name@root:", { bin, binDir } ]
-                    // git         -> [ "name@git+repo", INFO, .bun-tag string (TODO: remove this) ]
-                    // github      -> [ "name@github:user/repo", INFO, .bun-tag string (TODO: remove this) ]
+                    // git         -> [ "name@git+repo#commit", INFO, commit ]
+                    // github      -> [ "name@github:user/repo#commit", INFO, "user-repo-commit" ]
+                    //
+                    // A git or github package in a directory of its repository has
+                    // `&path:<directory>` after the commit of its resolution, and its third
+                    // element ends with `_p` and 32 hex digits, a key of the directory.
 
                     macro_rules! write_info {
                         () => {
@@ -881,10 +900,16 @@ impl Stringifier {
 
                             write_info!();
 
+                            // The tag of a directory of the repository is one that a bun
+                            // without `path:` finds no commit and no cache folder for.
+                            let tag = repo.install_tag(buf);
                             write!(
                                 writer,
                                 ", {}",
-                                repo.resolved.fmt_json(buf, Default::default())
+                                bun_core::fmt::format_json_string_utf8(
+                                    tag.as_bytes(),
+                                    bun_core::fmt::JSONFormatterUTF8Options { quote: true }
+                                )
                             )?;
                             if pkg_meta.integrity.tag.is_supported() {
                                 write!(writer, ", \"{}\"]", pkg_meta.integrity)?;
@@ -2444,6 +2469,18 @@ pub(crate) fn parse_into_binary_lockfile(
                     );
                     return Err(ParseError::UnexpectedResolution);
                 }
+                Err(crate::resolution::FromTextLockfileError::GitFragment(rule)) => {
+                    log.add_error_fmt(
+                        source,
+                        at_item(key_loc, res_info_idx),
+                        format_args!(
+                            "Invalid git resolution: {} in \"{}\"",
+                            rule,
+                            bun_core::fmt::escape_control_chars(res_str)
+                        ),
+                    );
+                    return Err(ParseError::UnexpectedResolution);
+                }
             };
 
             let mut npm_url_needs_integrity = false;
@@ -2705,6 +2742,39 @@ pub(crate) fn parse_into_binary_lockfile(
                         );
                     };
 
+                    // The tag of a package in a directory of the repository ends with the key
+                    // of that directory. What is in front of it is `resolved`. A bun that does
+                    // not read `path:` saves such a row without the path, and what it leaves is
+                    // not a repository root.
+                    let has_path = !res.repository().path.is_empty();
+                    let resolved_str = match (InstallTag::before_path_key(bun_tag_str), has_path) {
+                        (Some(resolved), true) => resolved,
+                        (None, false) => bun_tag_str,
+                        (None, true) => fail!(
+                            InvalidPackageInfo,
+                            at_item(key_loc, bun_tag_idx),
+                            b"the tag of a git dependency with \"path:\" must end with \"_p\" and 32 hex digits"
+                        ),
+                        (Some(_), false) => {
+                            log.add_range_error_fmt_with_notes(
+                                Some(source),
+                                bun_ast::Range {
+                                    loc: at_item(key_loc, bun_tag_idx),
+                                    ..Default::default()
+                                },
+                                Box::new([bun_ast::range_data(
+                                    None,
+                                    bun_ast::Range::NONE,
+                                    InstallTag::SAVED_WITHOUT_PATH_NOTE,
+                                )]),
+                                format_args!(
+                                    "a git dependency without \"path:\" has the tag of a package in a directory"
+                                ),
+                            );
+                            return Err(ParseError::InvalidPackageInfo);
+                        }
+                    };
+
                     // Reject an unsafe `.bun-tag`. For `git`, `Repository::checkout`
                     // re-validates with the same guard before building any cache
                     // path or invoking `git`, so this parse-time check is gated to
@@ -2718,7 +2788,7 @@ pub(crate) fn parse_into_binary_lockfile(
                     let too_long = bun_tag_str.len() > crate::repository::MAX_RESOLVED_TAG_LEN;
                     if too_long
                         || (enforce_safe_tag
-                            && !crate::repository::is_safe_resolved_tag(bun_tag_str))
+                            && !crate::repository::is_safe_resolved_tag(resolved_str))
                     {
                         fail!(
                             InvalidPackageInfo,
@@ -2727,7 +2797,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         );
                     }
 
-                    let resolved = sbuf!(lockfile).append(bun_tag_str)?;
+                    let resolved = sbuf!(lockfile).append(resolved_str)?;
                     if tag == ResolutionTag::Git {
                         res.git_mut().resolved = resolved;
                     } else {

@@ -308,6 +308,14 @@ impl UpdateRequest {
             .filter(|_| dependency::nameless_npm_alias(value).is_none()) else {
                 return Err(unrecognised_format(log, positional, fatal));
             };
+            // No dependency is resolved for an argument: the rule of `path:` that it breaks is
+            // told here.
+            if let Some(refused) = dependency::RefusedFragment::of(&version, input) {
+                if fatal {
+                    Output::err_generic("{}", (refused,));
+                }
+                return Err(crate::Error::UnrecognizedDependencyFormat);
+            }
             // scp-style `user@host:path/repo`, where `user` was split off as the alias
             if alias.is_some_and(|alias| !strings::contains_char(alias, b'/'))
                 && version.tag() == dependency::version::Tag::Git

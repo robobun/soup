@@ -31,6 +31,7 @@ use bun_threading::{Guarded, thread_pool};
 use crate::NetworkTask;
 use crate::bun_fs::FileSystem;
 use crate::cache_publish::UnfinishedEntry;
+use crate::extract_tarball::{Subdirectory, write_github_tag};
 use crate::integrity::{self, Integrity};
 use crate::package_manager_real::{INBOX, PackageManager, THREAD_POOL};
 
@@ -107,10 +108,15 @@ struct Extraction {
     /// `.bun-tag` and used for the cache folder name).
     resolved_github_dirname: &'static [u8],
     want_first_dirname: bool,
+    /// For a GitHub package that is a directory of its repository.
+    subdirectory: Option<Subdirectory>,
     npm_mode: bool,
 
     /// Compressed bytes the decoder has consumed so far.
     bytes_consumed: usize,
+    /// The archive has an entry.
+    has_entries: bool,
+    /// How many files were written.
     entry_count: u32,
     /// The decoder's message for `fail == Some(Fail)`.
     fail_detail: Vec<u8>,
@@ -173,7 +179,7 @@ impl TarballStream {
 
         let npm_mode = tarball.resolution.tag != ResolutionTag::Github;
         // An existing lockfile bun-tag keys the cache lookup; prefer it over the root dir name.
-        let resolved_github_dirname = tarball.github_resolved;
+        let (resolved_github_dirname, github_path) = tarball.github();
         let want_first_dirname =
             tarball.resolution.tag == ResolutionTag::Github && resolved_github_dirname.is_empty();
         let hasher = integrity::Streaming::init(
@@ -199,8 +205,10 @@ impl TarballStream {
                 staging: None,
                 resolved_github_dirname,
                 want_first_dirname,
+                subdirectory: (!github_path.is_empty()).then(|| Subdirectory::new(github_path)),
                 npm_mode,
                 bytes_consumed: 0,
+                has_entries: false,
                 entry_count: 0,
                 fail_detail: Vec::new(),
                 invalid_name: false,
@@ -488,8 +496,13 @@ impl Extraction {
                 Event::EndOfEntry { size } => self.finish_output_file(size)?,
                 Event::EndOfArchive => {
                     // A body that is not an archive also ends here, because the tar
-                    // reader skips every block that is not a valid header.
-                    if self.entry_count == 0 {
+                    // reader skips every block that is not a valid header. An archive
+                    // that has no file of the directory is for `Subdirectory::check`.
+                    let is_empty = match self.subdirectory {
+                        Some(_) => !self.has_entries,
+                        None => self.entry_count == 0,
+                    };
+                    if is_empty {
                         self.fail_detail = b"archive is empty".to_vec();
                         return Err(crate::Error::Fail);
                     }
@@ -547,6 +560,7 @@ impl Extraction {
     /// directory). With `out` left empty, the entry's data is skipped.
     fn begin_entry(&mut self, entry: &tar::Entry) -> crate::Result<()> {
         debug_assert!(self.out.is_none());
+        self.has_entries = true;
         let mut os_path_buf: Vec<OSPathChar> = Vec::new();
         let pathname: &[OSPathChar] = bun_archive::os_path(entry, &mut os_path_buf)?;
 
@@ -583,12 +597,21 @@ impl Extraction {
         // Strip the leading `package/` (or `<repo>-<sha>/` for GitHub) and
         // normalise. Same transformation as Archiver.extractToDir so both
         // paths produce identical on-disk layouts.
-        let Some(rest) = bun_archive::skip_path_components(pathname, 1) else {
+        let Some(mut rest) = bun_archive::skip_path_components(pathname, 1) else {
             return Ok(());
         };
         let destination = if self.npm_mode {
             bun_archive::npm_entry_destination(entry)?
         } else {
+            if let Some(subdirectory) = &mut self.subdirectory {
+                let Some(inside) = bun_archive::skip_path_components(entry.path(), 1)
+                    .and_then(|path| subdirectory.entry(path, kind))
+                    .and_then(|depth| bun_archive::skip_path_components(rest, depth))
+                else {
+                    return Ok(());
+                };
+                rest = inside;
+            }
             bun_archive::unrooted_entry_destination(rest)
         };
         let Some(path) = destination else {
@@ -784,22 +807,13 @@ impl TarballStream {
         }
 
         if tarball.resolution.tag == ResolutionTag::Github {
-            'insert_tag: {
-                if self.extraction.resolved_github_dirname.is_empty() {
-                    break 'insert_tag;
-                }
+            let path = tarball.github().1;
+            if let Some(subdirectory) = &self.extraction.subdirectory {
+                subdirectory.check(self.extraction.entry_count)?;
+            }
+            if !self.extraction.resolved_github_dirname.is_empty() {
                 let dest = self.extraction.dest.as_ref().unwrap().fd();
-                if File::openat(
-                    dest,
-                    bun_core::zstr!(".bun-tag"),
-                    O::WRONLY | O::CREAT | O::TRUNC | if cfg!(windows) { 0 } else { O::NOFOLLOW },
-                    0o664,
-                )
-                .and_then(|f| f.write_all(self.extraction.resolved_github_dirname))
-                .is_err()
-                {
-                    let _ = bun_sys::unlinkat(dest, bun_core::zstr!(".bun-tag"));
-                }
+                write_github_tag(dest, self.extraction.resolved_github_dirname, path);
             }
         }
 

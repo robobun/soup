@@ -1221,6 +1221,16 @@ impl Lockfile {
             || self.packages.items_resolution()[id as usize].tag == ResolutionTag::LocalTarball
     }
 
+    /// The package that declares dependency `id`, if it is a git or GitHub package in a directory
+    /// of its repository (`path:`). Nothing else of that repository is installed with it.
+    pub(crate) fn declarer_in_directory(&self, id: DependencyID) -> Option<PackageID> {
+        self.foreign_declarer(id).filter(|&declarer| {
+            let resolution = &self.packages.items_resolution()[declarer as usize];
+            matches!(resolution.tag, ResolutionTag::Git | ResolutionTag::Github)
+                && !resolution.repository().path.is_empty()
+        })
+    }
+
     /// `install.blockExoticSubdeps`: whether the project asks for the git repository or the tarball URL of `dependency` itself, under any name: in `overrides`, a catalog, `packageExtensions`, or the package.json of the root or of a workspace. Those are read before anything is resolved, so the answer does not depend on the order of the resolve.
     pub(crate) fn names_exotic_source(&self, dependency: &Dependency) -> bool {
         use dependency::VersionExt as _;
@@ -2203,6 +2213,13 @@ impl Lockfile {
         }
 
         Some(*self.packages.get(0))
+    }
+
+    /// Whether a package is a directory of its git or GitHub repository (`Repository::path`). A
+    /// lockfile that has one is saved in the version that only a bun that reads `path:` loads.
+    pub(crate) fn has_package_in_directory(&self) -> bool {
+        (self.packages.items_resolution().iter())
+            .any(|res| res.tag.is_git() && !res.repository().path.is_empty())
     }
 
     /// The integrity hash that the lockfile records for the registry package `name@version`.
@@ -3233,9 +3250,19 @@ impl FormatVersion {
     pub(crate) const V2: Self = Self(2);
     /// Changed semver major/minor/patch to each use u64 instead of u32
     pub(crate) const V3: Self = Self(3);
+    /// A git or GitHub resolution can have a `path`, in bytes that v3 does not read. Written
+    /// only for a lockfile that has such a package, so that a bun without `path:` does not load
+    /// it and install the root of the repository.
+    pub(crate) const V4: Self = Self(4);
 
+    /// What a lockfile without a `path` is written as.
     pub(crate) const fn current() -> Self {
         FormatVersion::V3
+    }
+
+    /// The newest format that is read.
+    pub(crate) const fn newest() -> Self {
+        FormatVersion::V4
     }
 }
 

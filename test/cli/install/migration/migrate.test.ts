@@ -1456,6 +1456,267 @@ describe("package-lock.json migration fixes", () => {
     await frozen(dir);
   });
 
+  const pathKey = (path: string) => `_p${new Bun.CryptoHasher("sha256").update(path).digest("hex").slice(0, 32)}`;
+  // The row of a package that is the directory `path` of a repository. A `github:` dependency makes a `github:`
+  // row. A range leads to the `resolved` of npm, which has the ssh URL of a GitHub repository.
+  const inDirectory = (name: string, commit: string, path: string, repository = "github:user/mono") => [
+    `${name}@${repository}#${commit}&path:${path}`,
+    {},
+    commit + pathKey(path),
+  ];
+  const monoOverSsh = "git+ssh://git@github.com/user/mono.git";
+
+  // For a branch or a tag, npm (11 and 12) writes the commit alone into `resolved` and installs the root of the
+  // repository (npm/pacote#513). Only for a full commit does it keep `::path:` there and install the directory. The
+  // migration takes the directory from the dependency in both cases: package.json asks for the directory, and the
+  // root of a repository under the name of one of its packages is what `path:` must never install. So for a branch
+  // or a tag the migrated package is not what npm had on disk.
+  test.concurrent("a git package is the directory that the ::path: of the dependency on it names", async () => {
+    const dependencies = {
+      sub: "github:user/mono#main::path:packages/sub",
+      other: "git+https://gitlab.com/user/mono.git#v1::path:packages/other",
+      root: "github:user/mono#main",
+      // a full commit: `resolved` has the directory too
+      pinned: `github:user/mono#${sha(3)}::path:packages/pinned`,
+      "pinned-git": `git+https://gitlab.com/user/mono.git#${sha(4)}::path:packages/pinned-git`,
+      // nothing but `resolved` names the directory
+      "from-resolved": "^1.0.0",
+    };
+    using dir = synthetic("npm-migrate-git-path", {
+      "package.json": JSON.stringify({ name: "git-path", dependencies }),
+      "package-lock.json": JSON.stringify({
+        name: "git-path",
+        lockfileVersion: 3,
+        requires: true,
+        packages: {
+          "": { name: "git-path", dependencies },
+          "node_modules/from-resolved": {
+            version: "1.0.0",
+            resolved: `git+ssh://git@github.com/user/mono.git#${sha(5)}::path:packages/from-resolved`,
+          },
+          "node_modules/other": { version: "1.0.0", resolved: `git+https://gitlab.com/user/mono.git#${sha(2)}` },
+          "node_modules/pinned": {
+            version: "1.0.0",
+            resolved: `git+ssh://git@github.com/user/mono.git#${sha(3)}::path:packages/pinned`,
+          },
+          "node_modules/pinned-git": {
+            version: "1.0.0",
+            resolved: `git+https://gitlab.com/user/mono.git#${sha(4)}::path:packages/pinned-git`,
+          },
+          "node_modules/root": { version: "1.0.0", resolved: `git+ssh://git@github.com/user/mono.git#${sha(1)}` },
+          "node_modules/sub": { version: "1.0.0", resolved: `git+ssh://git@github.com/user/mono.git#${sha(1)}` },
+        },
+      }),
+    });
+
+    const { lock } = await migrate(dir);
+    expect(lock.packages).toEqual({
+      "from-resolved": inDirectory("from-resolved", sha(5), "packages/from-resolved", monoOverSsh),
+      other: [
+        `other@git+https://gitlab.com/user/mono.git#${sha(2)}&path:packages/other`,
+        {},
+        sha(2) + pathKey("packages/other"),
+      ],
+      pinned: inDirectory("pinned", sha(3), "packages/pinned"),
+      "pinned-git": [
+        `pinned-git@git+https://gitlab.com/user/mono.git#${sha(4)}&path:packages/pinned-git`,
+        {},
+        sha(4) + pathKey("packages/pinned-git"),
+      ],
+      root: [`root@github:user/mono#${sha(1)}`, {}, sha(1)],
+      sub: inDirectory("sub", sha(1), "packages/sub"),
+    });
+    expect(lock.lockfileVersion).toBe(4);
+    await frozen(dir);
+  });
+
+  // The first dependency that leads to an entry builds its package. npm links a range to the entry by the version
+  // of the entry, so both workspaces have the one package, and it is the directory whichever of them comes first.
+  test.concurrent.each([
+    ["the range", { a: "^1.0.0", b: "git+https://gitlab.com/user/mono.git#main::path:packages/sub" }],
+    ["the directory", { a: "git+https://gitlab.com/user/mono.git#main::path:packages/sub", b: "^1.0.0" }],
+  ])("a git package is the directory that one dependent names when %s comes first", async (_, ranges) => {
+    const a = { name: "a", version: "1.0.0", dependencies: { sub: ranges.a } };
+    const b = { name: "b", version: "1.0.0", dependencies: { sub: ranges.b } };
+    using dir = synthetic("npm-migrate-git-path-order", {
+      "package.json": JSON.stringify({ name: "git-path-order", workspaces: ["packages/*"] }),
+      "packages/a/package.json": JSON.stringify(a),
+      "packages/b/package.json": JSON.stringify(b),
+      "package-lock.json": npmLock("git-path-order", {
+        "": { name: "git-path-order", workspaces: ["packages/*"] },
+        "node_modules/a": { resolved: "packages/a", link: true },
+        "node_modules/b": { resolved: "packages/b", link: true },
+        "node_modules/sub": { version: "1.0.0", resolved: `git+https://gitlab.com/user/mono.git#${sha(1)}` },
+        "packages/a": a,
+        "packages/b": b,
+      }),
+    });
+
+    const { lock } = await migrate(dir);
+    expect(lock.packages).toEqual({
+      a: ["a@workspace:packages/a"],
+      b: ["b@workspace:packages/b"],
+      sub: inDirectory("sub", sha(1), "packages/sub", "git+https://gitlab.com/user/mono.git"),
+    });
+    expect(lock.lockfileVersion).toBe(4);
+    await frozen(dir);
+  });
+
+  // One entry is one package, and a package is one directory. What names another one for the same entry cannot
+  // have it, so nothing is migrated and bun resolves each dependency by itself.
+  test.concurrent.each([
+    [
+      "two dependents name two directories",
+      "github:user/mono#main::path:packages/other",
+      `git+ssh://git@github.com/user/mono.git#${sha(1)}`,
+      `"packages/sub" and "packages/other"`,
+    ],
+    [
+      "a dependent names the root of the repository",
+      "github:user/mono#main",
+      `git+ssh://git@github.com/user/mono.git#${sha(1)}`,
+      `"packages/sub" and the root`,
+    ],
+    [
+      "resolved names another directory than the dependents",
+      "github:user/mono#main::path:packages/sub",
+      `git+ssh://git@github.com/user/mono.git#${sha(1)}::path:packages/other`,
+      `"packages/other" and "packages/sub"`,
+    ],
+  ])("a git entry is not migrated when %s", async (_, second, resolved, directories) => {
+    const a = { name: "a", version: "1.0.0", dependencies: { sub: "github:user/mono#main::path:packages/sub" } };
+    const b = { name: "b", version: "1.0.0", dependencies: { sub: second } };
+    using dir = synthetic("npm-migrate-git-path-disagree", {
+      "package.json": JSON.stringify({ name: "git-path-disagree", workspaces: ["packages/*"] }),
+      "packages/a/package.json": JSON.stringify(a),
+      "packages/b/package.json": JSON.stringify(b),
+      "package-lock.json": npmLock("git-path-disagree", {
+        "": { name: "git-path-disagree", workspaces: ["packages/*"] },
+        "node_modules/a": { resolved: "packages/a", link: true },
+        "node_modules/b": { resolved: "packages/b", link: true },
+        "node_modules/sub": { version: "1.0.0", resolved },
+        "packages/a": a,
+        "packages/b": b,
+      }),
+    });
+
+    const { stderr, exitCode } = await run(dir, "pm", "migrate");
+    expect(stderr).toContain(
+      `error: package-lock.json entry "node_modules/sub" is in more than one directory of a git repository, which bun does not install: ${directories}\n`,
+    );
+    expect(stderr).toContain("InvalidNPMLockfile");
+    expect(fs.existsSync(join(String(dir), "bun.lock"))).toBeFalse();
+    expect(exitCode).toBe(1);
+  });
+
+  // npm resolves an overridden dependency from the rule, and the dependents keep their own ranges in the lockfile.
+  test.concurrent.each([
+    ["a rule for the name", { sub: "github:user/mono#main::path:packages/sub" }],
+    ["a rule for the name under a parent", { x: { sub: "github:user/mono#main::path:packages/sub" } }],
+  ])("a git package is the directory that an override names: %s", async (_, overrides) => {
+    const dependencies = { x: "1.0.0" };
+    using dir = synthetic("npm-migrate-git-path-override", {
+      "package.json": JSON.stringify({ name: "git-path-override", dependencies, overrides }),
+      "package-lock.json": npmLock("git-path-override", {
+        "": { name: "git-path-override", dependencies },
+        "node_modules/sub": { version: "1.0.0", resolved: `git+ssh://git@github.com/user/mono.git#${sha(1)}` },
+        "node_modules/x": {
+          version: "1.0.0",
+          resolved: `${OFFLINE_REGISTRY}x/-/x-1.0.0.tgz`,
+          integrity: `sha512-${Buffer.alloc(64, 1).toString("base64")}`,
+          dependencies: { sub: "^1.0.0" },
+        },
+      }),
+    });
+
+    const { lock } = await migrate(dir);
+    expect(lock.overrides).toEqual(overrides);
+    expect(lock.packages.sub).toEqual(inDirectory("sub", sha(1), "packages/sub", monoOverSsh));
+    expect(lock.packages.x[2]).toEqual({ dependencies: { sub: "^1.0.0" } });
+    expect(lock.lockfileVersion).toBe(4);
+    await frozen(dir);
+  });
+
+  test.concurrent("a git entry is not migrated when an override names another directory than a dependent", async () => {
+    const dependencies = { sub: "github:user/mono#main::path:packages/sub" };
+    using dir = synthetic("npm-migrate-git-path-override-disagree", {
+      "package.json": JSON.stringify({
+        name: "git-path-override",
+        dependencies,
+        overrides: { sub: "github:user/mono#main::path:packages/other" },
+      }),
+      "package-lock.json": npmLock("git-path-override", {
+        "": { name: "git-path-override", dependencies },
+        "node_modules/sub": { version: "1.0.0", resolved: `git+ssh://git@github.com/user/mono.git#${sha(1)}` },
+      }),
+    });
+
+    const { stderr, exitCode } = await run(dir, "pm", "migrate");
+    expect(stderr).toContain(
+      `error: package-lock.json entry "node_modules/sub" is in more than one directory of a git repository, which bun does not install: "packages/sub" and "packages/other"\n`,
+    );
+    expect(fs.existsSync(join(String(dir), "bun.lock"))).toBeFalse();
+    expect(exitCode).toBe(1);
+  });
+
+  // A `::path:` that bun refuses names no directory. The entry that npm locked for the dependency is the root
+  // of the repository, which is not what the dependency is: it is left out, and `bun install` resolves it and
+  // says what is wrong with it.
+  test.concurrent("a git package is not the root of its repository for a ::path: that bun refuses", async () => {
+    const dependencies = {
+      sub: "github:user/mono#main::path:./packages/sub",
+      root: "github:user/mono#main",
+    };
+    using dir = synthetic("npm-migrate-git-path-refused", {
+      "package.json": JSON.stringify({ name: "git-path", dependencies }),
+      "package-lock.json": JSON.stringify({
+        name: "git-path",
+        lockfileVersion: 3,
+        requires: true,
+        packages: {
+          "": { name: "git-path", dependencies },
+          "node_modules/root": { version: "1.0.0", resolved: `git+ssh://git@github.com/user/mono.git#${sha(1)}` },
+          "node_modules/sub": { version: "1.0.0", resolved: `git+ssh://git@github.com/user/mono.git#${sha(1)}` },
+        },
+      }),
+    });
+
+    const { stderr, lock } = await migrate(dir);
+    expect(stderr).toContain(
+      `skipping "sub@github:user/mono#main::path:./packages/sub" from package-lock.json: unsupported version specifier`,
+    );
+    expect(lock.packages).toEqual({ root: [`root@github:user/mono#${sha(1)}`, {}, sha(1)] });
+  });
+
+  // The entry is left out for every dependent: the workspace with a range comes first, and would build the root of
+  // the repository of it.
+  test.concurrent("a git entry with a ::path: that bun refuses is left out for its other dependents too", async () => {
+    const a = { name: "a", version: "1.0.0", dependencies: { sub: "^1.0.0" } };
+    const b = { name: "b", version: "1.0.0", dependencies: { sub: "github:user/mono#main::path:./packages/sub" } };
+    using dir = synthetic("npm-migrate-git-path-refused-order", {
+      "package.json": JSON.stringify({ name: "git-path-refused", workspaces: ["packages/*"] }),
+      "packages/a/package.json": JSON.stringify(a),
+      "packages/b/package.json": JSON.stringify(b),
+      "package-lock.json": npmLock("git-path-refused", {
+        "": { name: "git-path-refused", workspaces: ["packages/*"] },
+        "node_modules/a": { resolved: "packages/a", link: true },
+        "node_modules/b": { resolved: "packages/b", link: true },
+        "node_modules/sub": { version: "1.0.0", resolved: `git+ssh://git@github.com/user/mono.git#${sha(1)}` },
+        "packages/a": a,
+        "packages/b": b,
+      }),
+    });
+
+    const { stderr, lock } = await migrate(dir);
+    expect(stderr).toContain(
+      `skipping "sub@^1.0.0" from package-lock.json: "node_modules/sub" is in a directory of a git repository that bun does not install`,
+    );
+    expect(stderr).toContain(
+      `skipping "sub@github:user/mono#main::path:./packages/sub" from package-lock.json: unsupported version specifier`,
+    );
+    expect(lock.packages).toEqual({ a: ["a@workspace:packages/a"], b: ["b@workspace:packages/b"] });
+  });
+
   // Minimal codeload-style tarball: a single root directory that wraps the
   // package contents. GitHub names it `<Owner>-<repo>-<short sha>`, which a
   // package-lock.json migration cannot know ahead of the download.

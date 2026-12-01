@@ -63,12 +63,12 @@ const gitEnv = {
   GIT_COMMITTER_EMAIL: "test@example.com",
 };
 
-async function gitRepo(manifest: Record<string, unknown>) {
-  const repoDir = tempDir("sbom-git-repo", { "package.json": JSON.stringify(manifest) });
+async function gitRepo(manifest: Record<string, unknown>, more: Files = {}) {
+  const repoDir = tempDir("sbom-git-repo", { "package.json": JSON.stringify(manifest), ...more });
   let commit = "";
   for (const args of [
     ["init", "-q"],
-    ["add", "package.json"],
+    ["add", "-A"],
     ["commit", "-q", "-m", "init", "--no-gpg-sign"],
     ["rev-parse", "HEAD"],
   ]) {
@@ -793,6 +793,66 @@ describe("bun pm sbom", () => {
     ]);
   });
 
+  // A package URL has the location of the repository as SPDX writes it: `<repository>@<commit>#<directory>`.
+  test.concurrent("describes a package in a directory of a git repository by that directory", async () => {
+    using repo = await gitRepo(
+      { name: "mono-root", version: "1.0.0" },
+      {
+        "packages/a/package.json": JSON.stringify({ name: "@mono/a", version: "1.0.0", license: "MIT" }),
+        "packages/b/package.json": JSON.stringify({ name: "@mono/b", version: "2.0.0", license: "ISC" }),
+        "packages/with space/package.json": JSON.stringify({ name: "@mono/c", version: "3.0.0" }),
+      },
+    );
+    const directories = { "@mono/a": "packages/a", "@mono/b": "packages/b", "@mono/c": "packages/with space" };
+    const directoriesDir = await setup({
+      "package.json": JSON.stringify({
+        name: "directories-fixture",
+        version: "1.0.0",
+        dependencies: {
+          ...Object.fromEntries(Object.entries(directories).map(([name, path]) => [name, `${repo.url}#path:${path}`])),
+          "mono-root": repo.url,
+        },
+      }),
+    });
+    const qualifier = (url: string) => encodeURIComponent(url).replaceAll("%3A", ":").replaceAll("%2F", "/");
+    // One commit of one repository: only the directory tells the three apart.
+    const locations = {
+      "@mono/a": `${repo.url}@${repo.commit}#packages/a`,
+      "@mono/b": `${repo.url}@${repo.commit}#packages/b`,
+      "@mono/c": `${repo.url}@${repo.commit}#packages/with%20space`,
+      "mono-root": `${repo.url}@${repo.commit}`,
+    };
+
+    const { components } = await cyclonedx(directoriesDir);
+    expect(components.map((component: any) => [component["bom-ref"], component.purl])).toEqual([
+      [
+        `@mono/a@${repo.url}#${repo.commit}&path:packages/a`,
+        `pkg:npm/%40mono/a@1.0.0?vcs_url=${qualifier(locations["@mono/a"])}`,
+      ],
+      [
+        `@mono/b@${repo.url}#${repo.commit}&path:packages/b`,
+        `pkg:npm/%40mono/b@2.0.0?vcs_url=${qualifier(locations["@mono/b"])}`,
+      ],
+      [
+        `@mono/c@${repo.url}#${repo.commit}&path:packages/with space`,
+        `pkg:npm/%40mono/c@3.0.0?vcs_url=${qualifier(locations["@mono/c"])}`,
+      ],
+      [`mono-root@${repo.url}#${repo.commit}`, `pkg:npm/mono-root@1.0.0?vcs_url=${qualifier(locations["mono-root"])}`],
+    ]);
+    // Each has the license of its own directory.
+    expect(components.map((component: any) => component.licenses?.[0].license.id)).toEqual([
+      "MIT",
+      "ISC",
+      undefined,
+      undefined,
+    ]);
+
+    const { packages } = await spdx(directoriesDir);
+    expect(Object.fromEntries(packages.slice(1).map((pkg: any) => [pkg.name, pkg.downloadLocation]))).toEqual(
+      locations,
+    );
+  });
+
   test.concurrent(
     "reads git and tarball dependencies from bun.lock, without the credentials of their URLs",
     async () => {
@@ -880,6 +940,78 @@ describe("bun pm sbom", () => {
       expect(asSpdx.exitCode).toBe(0);
     },
   );
+
+  // bun.lock has one hash for every package of a GitHub archive: the hash of the archive, which no directory has.
+  test.concurrent("describes a package in a directory of a GitHub repository by that directory", async () => {
+    const integrity = `sha512-${Buffer.alloc(64, 7).toString("base64")}`;
+    const pathKey = (path: string) => `_p${new Bun.CryptoHasher("sha256").update(path).digest("hex").slice(0, 32)}`;
+    const dependencies = {
+      "@mono/a": "github:owner/mono#v1&path:packages/a",
+      "@mono/b": "github:owner/mono#v1&path:packages/b",
+      "mono-root": "github:owner/mono#v1",
+    };
+    const inDirectory = (name: string, path: string) => [
+      `${name}@github:owner/mono#abc1234&path:${path}`,
+      {},
+      `owner-mono-abc1234${pathKey(path)}`,
+      integrity,
+    ];
+    using lockDir = tempDir("sbom-lock-directories", {
+      "package.json": JSON.stringify({ name: "lock-fixture", version: "1.0.0", dependencies }),
+      "bun.lock": JSON.stringify({
+        lockfileVersion: 4,
+        workspaces: { "": { name: "lock-fixture", dependencies } },
+        packages: {
+          "@mono/a": inDirectory("@mono/a", "packages/a"),
+          "@mono/b": inDirectory("@mono/b", "packages/b"),
+          "mono-root": ["mono-root@github:owner/mono#abc1234", {}, "owner-mono-abc1234", integrity],
+        },
+      }),
+    });
+
+    const [asCyclonedx, asSpdx] = await Promise.all([
+      sbom(String(lockDir)),
+      sbom(String(lockDir), "--sbom-format", "spdx"),
+    ]);
+    expect(
+      JSON.parse(asCyclonedx.stdout).components.map((component: any) => ({
+        ref: component["bom-ref"],
+        purl: component.purl,
+        hashes: component.hashes?.length,
+        references: component.externalReferences,
+      })),
+    ).toEqual([
+      {
+        ref: "@mono/a@github:owner/mono#abc1234&path:packages/a",
+        purl: "pkg:npm/%40mono/a?vcs_url=git%2Bhttps://github.com/owner/mono.git%40abc1234%23packages/a",
+        hashes: undefined,
+        references: [{ type: "vcs", url: "https://github.com/owner/mono" }],
+      },
+      {
+        ref: "@mono/b@github:owner/mono#abc1234&path:packages/b",
+        purl: "pkg:npm/%40mono/b?vcs_url=git%2Bhttps://github.com/owner/mono.git%40abc1234%23packages/b",
+        hashes: undefined,
+        references: [{ type: "vcs", url: "https://github.com/owner/mono" }],
+      },
+      {
+        ref: "mono-root@github:owner/mono#abc1234",
+        purl: "pkg:npm/mono-root?vcs_url=git%2Bhttps://github.com/owner/mono.git%40abc1234",
+        hashes: 1,
+        references: [{ type: "vcs", url: "https://github.com/owner/mono" }],
+      },
+    ]);
+    expect(asCyclonedx.exitCode).toBe(0);
+
+    expect(
+      JSON.parse(asSpdx.stdout).packages.map((pkg: any) => [pkg.name, pkg.downloadLocation, pkg.checksums?.length]),
+    ).toEqual([
+      ["lock-fixture", "NOASSERTION", undefined],
+      ["@mono/a", "git+https://github.com/owner/mono.git@abc1234#packages/a", undefined],
+      ["@mono/b", "git+https://github.com/owner/mono.git@abc1234#packages/b", undefined],
+      ["mono-root", "git+https://github.com/owner/mono.git@abc1234", undefined],
+    ]);
+    expect(asSpdx.exitCode).toBe(0);
+  });
 
   test.concurrent("reads the lockfile of pnpm when there is no bun.lock, and does not write one", async () => {
     const commit = "0123456789abcdef0123456789abcdef01234567";

@@ -6,6 +6,8 @@ pub enum Error {
     AccessDenied,
     #[error("NotDir")]
     NotDir,
+    #[error("NoFileToInstall")]
+    NoFileToInstall,
     #[error("NameTooLong")]
     NameTooLong,
     #[error("SymLinkLoop")]
@@ -238,6 +240,7 @@ impl Error {
             Self::FileNotFound => "FileNotFound",
             Self::AccessDenied => "AccessDenied",
             Self::NotDir => "NotDir",
+            Self::NoFileToInstall => "NoFileToInstall",
             Self::NameTooLong => "NameTooLong",
             Self::SymLinkLoop => "SymLinkLoop",
             Self::SystemFdQuotaExceeded => "SystemFdQuotaExceeded",

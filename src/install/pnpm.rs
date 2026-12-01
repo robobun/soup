@@ -21,7 +21,7 @@ use crate::npm::{self};
 use crate::package_manager_real::add_remove_with_filter::WorkspaceTarget;
 use crate::package_manager_real::package_json_write_back;
 use crate::package_manager_real::update_package_json_and_install::save_entry;
-use crate::repository::Repository;
+use crate::repository::{GitFragment, Repository};
 use crate::resolution::{self, Resolution, TaggedValue};
 use crate::yarn_berry::scalar_text;
 use crate::{DependencyID, INVALID_PACKAGE_ID, PackageID, PackageManager};
@@ -250,24 +250,39 @@ fn resolution_from_package_entry(
     string_buf: &mut semver::string::Buf<'_>,
 ) -> Result<Resolution, MigratePnpmLockfileError> {
     let tarball = resolution_expr.and_then(|obj| get_str(obj, b"tarball"));
+    let is_registry_package = res_str.first().is_some_and(u8::is_ascii_digit);
+    let github_tarball = tarball
+        .filter(|url| url.starts_with(b"https://codeload.github.com/") && !is_registry_package);
+    let git_repo = resolution_expr
+        .filter(|obj| get_str(obj, b"type") == Some(b"git"))
+        .and_then(|obj| get_str(obj, b"repo"));
+
+    // `path:` is pnpm's `repo#commit&path:sub/dir` on git and git-hosted tarball resolutions: the
+    // package is that directory of the repository. Only those two kinds become a `Repository`.
+    let path = match resolution_expr.and_then(|obj| get_str(obj, b"path")) {
+        Some(path) if git_repo.is_some() || github_tarball.is_some() => {
+            GitFragment::checked_path(path)
+                .map_err(|err| MigratePnpmLockfileError::PnpmLockfileGitSubdirectory(err.rule()))?
+        }
+        Some(_) => {
+            return Err(MigratePnpmLockfileError::PnpmLockfileGitSubdirectory(
+                "it has to be a directory inside a git repository or a GitHub tarball",
+            ));
+        }
+        None => b"",
+    };
 
     if let Some(obj) = resolution_expr {
         let ty = get_str(obj, b"type").unwrap_or_default();
 
-        // `path:` is pnpm's `repo#commit&path:sub/dir` on git and git-hosted tarball resolutions.
-        if get_str(obj, b"path").is_some() {
-            return Err(MigratePnpmLockfileError::PnpmLockfileGitSubdirectory);
-        }
-
-        if ty == b"git"
-            && let Some(repo) = get_str(obj, b"repo")
-        {
+        if let Some(repo) = git_repo {
             let commit = string_buf.append(get_str(obj, b"commit").unwrap_or_default())?;
             return Ok(Resolution::init(TaggedValue::Git(Repository {
                 repo: string_buf.append(strings::without_prefix(repo, b"git+"))?,
                 committish: commit,
                 // `resolved` is the commit that gets checked out, and it names the cache folder.
                 resolved: commit,
+                path: string_buf.append(path)?,
                 ..Default::default()
             })));
         }
@@ -288,14 +303,16 @@ fn resolution_from_package_entry(
     }
 
     // Registry packages: the caller decides whether a recorded `tarball:` is trusted.
-    if res_str.first().is_some_and(u8::is_ascii_digit) {
+    if is_registry_package {
         return Ok(Resolution::from_pnpm_lockfile(res_str, string_buf)?);
     }
 
+    if let Some(url) = github_tarball {
+        let mut github = Resolution::from_pnpm_lockfile(url, string_buf)?;
+        github.github_mut().path = string_buf.append(path)?;
+        return Ok(github);
+    }
     if let Some(url) = tarball {
-        if url.starts_with(b"https://codeload.github.com/") {
-            return Ok(Resolution::from_pnpm_lockfile(url, string_buf)?);
-        }
         return Ok(Resolution::init(TaggedValue::RemoteTarball(
             string_buf.append(url)?,
         )));
@@ -324,8 +341,9 @@ pub enum MigratePnpmLockfileError {
     YamlParseError,
     #[error("NonExistentWorkspaceDependency")]
     NonExistentWorkspaceDependency,
+    /// The rule that the `resolution.path` of a package breaks.
     #[error("PnpmLockfileGitSubdirectory")]
-    PnpmLockfileGitSubdirectory,
+    PnpmLockfileGitSubdirectory(&'static str),
 }
 
 bun_core::oom_from_alloc!(MigratePnpmLockfileError);
@@ -912,11 +930,12 @@ pub(crate) fn migrate_pnpm_lockfile(
                     for_terminal(BStr::new(key_str))
                 );
             }
-            Err(MigratePnpmLockfileError::PnpmLockfileGitSubdirectory) => {
+            Err(MigratePnpmLockfileError::PnpmLockfileGitSubdirectory(rule)) => {
                 bail!(
                     log,
-                    "pnpm-lock.yaml package '{}' is a git sub-directory dependency (resolution.path), which bun does not support",
-                    for_terminal(BStr::new(key_str))
+                    "pnpm-lock.yaml package '{}' has a resolution.path that bun does not install: {}",
+                    for_terminal(BStr::new(key_str)),
+                    rule
                 );
             }
             Err(err) => return Err(err),

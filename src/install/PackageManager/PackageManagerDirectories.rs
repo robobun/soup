@@ -4,7 +4,7 @@ use crate::Error;
 use crate::bun_fs::FileSystem;
 use crate::lockfile_real::package::PackageColumns;
 use crate::npm::registry::{FolderCacheKey, Scope};
-use crate::repository::Repository;
+use crate::repository::{InstallTag, Repository, RepositoryExt as _};
 use bun_core::ZStr;
 use bun_core::{Global, Output, ZBox, env_var, fmt as bun_fmt, strings};
 use bun_dotenv::Loader as DotEnvLoader;
@@ -523,12 +523,12 @@ impl<'a> ByteCursor<'a> {
 
 pub fn cached_git_folder_name_print<'a>(
     buf: &'a mut [u8],
-    resolved: &[u8],
+    tag: &InstallTag<'_>,
     patch_hash: Option<u64>,
 ) -> &'a ZStr {
     let mut w = ByteCursor::new(buf);
     w.put(b"@G@");
-    w.put(resolved);
+    w.put(tag.as_bytes());
     w.put_patch_hash(patch_hash);
     w.finish_z()
 }
@@ -539,7 +539,8 @@ pub fn cached_git_folder_name<'a>(
     repository: &Repository,
     patch_hash: Option<u64>,
 ) -> &'a ZStr {
-    cached_git_folder_name_print(buf, this.lockfile.str(&repository.resolved), patch_hash)
+    let string_buf = this.lockfile.buffers.string_bytes.as_slice();
+    cached_git_folder_name_print(buf, &repository.install_tag(string_buf), patch_hash)
 }
 
 pub fn cached_git_folder_name_print_auto<'a>(
@@ -554,9 +555,13 @@ pub fn cached_git_folder_name_print_auto<'a>(
 
     if !repository.repo.is_empty() && !repository.committish.is_empty() {
         let string_buf = this.lockfile.buffers.string_bytes.as_slice();
+        let tag = InstallTag::new(
+            repository.committish.slice(string_buf),
+            repository.path.slice(string_buf),
+        );
         let mut w = ByteCursor::new(buf);
         w.put(b"@G@");
-        w.put(repository.committish.slice(string_buf));
+        w.put(tag.as_bytes());
         w.put_cache_version(Some(CacheVersion::CURRENT));
         w.put_patch_hash(patch_hash);
         return w.finish_z();
@@ -567,12 +572,12 @@ pub fn cached_git_folder_name_print_auto<'a>(
 
 pub fn cached_github_folder_name_print<'a>(
     buf: &'a mut [u8],
-    resolved: &[u8],
+    tag: &InstallTag<'_>,
     patch_hash: Option<u64>,
 ) -> &'a ZStr {
     let mut w = ByteCursor::new(buf);
     w.put(b"@GH@");
-    w.put(resolved);
+    w.put(tag.as_bytes());
     w.put_cache_version(Some(CacheVersion::CURRENT));
     w.put_patch_hash(patch_hash);
     w.finish_z()
@@ -584,7 +589,8 @@ pub fn cached_github_folder_name<'a>(
     repository: &Repository,
     patch_hash: Option<u64>,
 ) -> &'a ZStr {
-    cached_github_folder_name_print(buf, this.lockfile.str(&repository.resolved), patch_hash)
+    let string_buf = this.lockfile.buffers.string_bytes.as_slice();
+    cached_github_folder_name_print(buf, &repository.install_tag(string_buf), patch_hash)
 }
 
 pub fn cached_github_folder_name_print_auto<'a>(
@@ -688,7 +694,13 @@ fn cached_github_folder_name_print_guess<'a>(
     w.put_byte(b'-');
     w.put(repository.repo.slice(string_buf));
     w.put_byte(b'-');
-    w.put(repository.committish.slice(string_buf));
+    w.put(
+        InstallTag::new(
+            repository.committish.slice(string_buf),
+            repository.path.slice(string_buf),
+        )
+        .as_bytes(),
+    );
     w.put_cache_version(Some(CacheVersion::CURRENT));
     w.put_patch_hash(patch_hash);
     w.finish_z()
