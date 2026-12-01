@@ -3245,7 +3245,10 @@ pub(crate) fn loader_for_path(
     loaders: &bun_ast::LoaderHashTable,
 ) -> Option<Loader> {
     if path.is_data_url() {
-        return Some(Loader::Dataurl);
+        return bun_resolver::DataURL::parse(path.text)
+            .ok()
+            .flatten()
+            .and_then(|url| url.loader());
     }
     let name = path.name();
     let ext = name.ext;

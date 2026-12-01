@@ -14578,6 +14578,75 @@ Files: `src/runtime/shell/builtin/test.rs`, `src/runtime/shell/Builtin.rs`,
 `test/js/bun/shell/commands/test.test.ts`, `test/js/bun/shell/commands/test-differential.ts`,
 `test/aot/the-shells-test-command-asks-the-executable-for-a-file-that-the-disk-lacks.test.ts`.
 
+### 2026-11-30: an import of a `data:` URL that is not code stays an import in a bundle
+
+This is a commit under the feature of the day. The `dataurl` loader below could not become real
+before it.
+
+`bun build` takes a `data:` URL as a module where its MIME type is JavaScript, CSS or JSON, and
+where the import names a loader for it `with { type }`. For a URL of any other type the resolver
+leaves the import in the output, which is what esbuild does. One group of types did not follow:
+a `text/` type other than `text/plain` and `text/html`, such as `text/csv`. `Path::loader` in
+`src/resolver/lib.rs` answered `Loader::Dataurl` for every `data:` path. It was a mark for "no
+loader is known yet", and that loader made an empty string. So this was `""` in a bundle, and a
+syntax error in `bun`, which runs such a URL as code:
+
+```ts
+import csv from "data:text/csv,a,b"; // bun build: var csv_a_b_default = "";
+```
+
+Now the import stays in the bundle as it is written, for Bun, for Node.js and for a browser.
+
+- `Path::loader`, and its copy `loader_for_path` in `src/runtime/jsc_hooks.rs`, answer the
+  loader that the MIME type names, or none. `DataURL::loader()` is that rule. It has the name
+  and the signature that oven-sh/bun#42636 gives it, which is open upstream and changes the
+  same lines.
+- `is_data_url_that_nothing_loads` in `src/bundler/bundle_v2.rs` is the test: a `data:` path,
+  no loader by its type, no `with { type }`, and no `onLoad` of a plugin that matches. The loop
+  over the import records asks it where it asks whether the resolver made the import external,
+  so both take one exit. An alias that names such a URL is written out by that exit, as
+  `--alias png=data:image/png;base64,...` was.
+- The import keeps its side effects. A bare `import "data:text/x-a,globalThis.x = 1"` runs in
+  Bun from the source and from the bundle, so the bundle keeps it, and it keeps an import that
+  nothing uses.
+- An entry point of such a URL is `Could not find the entry point "data:text/csv,a,b"`, the
+  error of `data:image/png`. It was built into a file with the name of the URL.
+- A CSS `url()` of such a URL stays as it is written. With a `#fragment`, or with a body that
+  is no base64, the build failed with `File not found`.
+- A loader that the import names still takes the body: `with { type: "text" }` on
+  `data:text/csv,a,b` is `"a,b"`.
+- An `onLoad` of a plugin in the namespace `dataurl` was told the loader `dataurl` for every
+  URL. It is told `js`, `css` or `json` by the type of the URL, and `js` for another type, as in
+  every namespace. Contents that it returns without a loader were an empty string, and are read
+  with that loader.
+- `composes` in a CSS module reads a file for a path that is a file only
+  (`src/bundler/css_module_graph.rs`). A `data:text/css` path has the CSS loader now.
+
+What changes for a build that works today. A bundle that had `""` for such an import has the
+import. Bun runs it as code when the bundle runs, as it does from the source. Node.js and a
+browser refuse the type of the URL. In a page of the dev server, an import that stays external
+fails with `Failed to load bundled module`, and that is older: `data:image/png` and an `https:`
+URL fail so. Such a URL had an empty string there, and now fails like them.
+
+Not done. The resolver still decides by the MIME type alone which `data:` URLs can be modules:
+code, JSON, and the `text/` types but two. So `with { type: "text" }` on `data:text/plain,a` or
+on `data:image/png;base64,...` stays an import. oven-sh/bun#42636 changes that side too.
+
+Tests: `test/bundler/bundler_edgecase.test.ts` has 7 cases: the import for three targets with
+the forms of an import, a bare import that runs, a type on the import, an alias, and a style
+sheet. `test/bundler/bundler_plugin.test.ts` has 2: an `onLoad` that answers with a loader and
+without one beside a URL that no filter matches, and one that declines.
+`test/bundler/bun-build-api.test.ts` has the entry point. On the release build of upstream that
+this machine has (1.4.3-canary.1), 8 of the 10 fail, and the two that pass say what does not
+change. On a debug build of this commit, 38 test files of the bundler, of CSS, of plugins and
+of the dev server pass (4,581 tests), but for the one case of `plugins.test.ts` that a debug
+build is too slow for.
+
+Files: `src/resolver/data_url.rs`, `src/resolver/lib.rs`, `src/runtime/jsc_hooks.rs`,
+`src/bundler/bundle_v2.rs`, `src/bundler/css_module_graph.rs`,
+`test/bundler/bundler_edgecase.test.ts`, `test/bundler/bundler_plugin.test.ts`,
+`test/bundler/bun-build-api.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

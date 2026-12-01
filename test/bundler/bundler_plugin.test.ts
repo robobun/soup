@@ -124,6 +124,50 @@ describe("bundler", () => {
     run: { stdout: "Uint8Array 0,1,2,254,255 h\u00e9llo" },
   });
 
+  // A `data:` URL that is not code is in the namespace "dataurl". An onLoad there can take it, with a loader or
+  // with contents alone, which are JavaScript as in every namespace. A URL that no filter matches stays an import.
+  itBundled("plugin/LoadDataUrlThatIsNotCode", {
+    target: "bun",
+    files: {
+      "/index.ts": /* ts */ `
+        import answered from "data:text/csv,answered";
+        import alone from "data:text/csv,contents-alone";
+        import "data:text/x-other,globalThis.missed = 1";
+        console.log(JSON.stringify(answered), alone, globalThis.missed);
+      `,
+    },
+    plugins(builder) {
+      builder.onLoad({ filter: /,answered$/, namespace: "dataurl" }, args => ({
+        contents: `${args.path} ${args.loader}`,
+        loader: "text",
+      }));
+      builder.onLoad({ filter: /,contents-alone$/, namespace: "dataurl" }, () => ({ contents: "export default 7;" }));
+    },
+    onAfterBundle(api) {
+      const imports = new Bun.Transpiler().scanImports(api.readFile("/out.js"));
+      expect(imports).toEqual([{ kind: "import-statement", path: "data:text/x-other,globalThis.missed = 1" }]);
+    },
+    run: { stdout: '"data:text/csv,answered js" 7 1' },
+  });
+  // An onLoad that matches and answers nothing leaves the URL without a module, as for every namespace.
+  itBundled("plugin/LoadDataUrlThatIsNotCodeDeclined", {
+    target: "bun",
+    files: {
+      "/index.ts": /* ts */ `
+        import declined from "data:text/csv,declined";
+        console.log(declined);
+      `,
+    },
+    plugins(builder) {
+      builder.onLoad({ filter: /,declined$/, namespace: "dataurl" }, () => undefined);
+    },
+    bundleErrors: {
+      "dataurl:data:text/csv,declined": [
+        `Could not load "dataurl:data:text/csv,declined": it is in the namespace "dataurl", and no onLoad plugin loaded it`,
+      ],
+    },
+  });
+
   // Load Plugin Errors
   itBundled("plugin/LoadThrow", {
     files: loadFixture,

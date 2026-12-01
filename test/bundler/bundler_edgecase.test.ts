@@ -4814,6 +4814,114 @@ describe("bundler", () => {
       expect(out).toContain(`"aliased"`);
     },
   });
+
+  // A `data:` URL whose type is JavaScript, CSS or JSON is bundled as that. One of another type is a module only
+  // for an import that names a loader `with { type }`, or where a plugin loads it. Another import of it stays in
+  // the output as it is written, which is what esbuild does, and what an import of `data:image/png` did before.
+  // A `text/` type other than `text/plain` and `text/html` was an empty string in the bundle.
+  const dataUrlImports = (text: string) =>
+    new Bun.Transpiler()
+      .scanImports(text)
+      .filter(it => it.path.startsWith("data:"))
+      .sort((a, b) => a.path.localeCompare(b.path));
+  for (const target of ["bun", "node", "browser"] as const) {
+    itBundled(`edgecase/DataUrlThatIsNotCodeStaysAnImport-${target}`, {
+      target,
+      files: {
+        "/entry.js": /* js */ `
+          import csv from "data:text/csv,a,b";
+          import unused from "data:text/markdown,%23 unused";
+          import "data:text/x-bare,1";
+          import code from "data:text/javascript,export default 'code'";
+          import json from "data:application/json,%7B%22a%22%3A1%7D";
+          export { default as yaml } from "data:text/yaml,a: 1";
+          export const later = () => import("data:text/csv,later");
+          console.log(csv, code, json);
+        `,
+      },
+      onAfterBundle(api) {
+        const out = api.readFile("/out.js");
+        expect(dataUrlImports(out)).toEqual([
+          { kind: "import-statement", path: "data:text/csv,a,b" },
+          { kind: "dynamic-import", path: "data:text/csv,later" },
+          { kind: "import-statement", path: "data:text/markdown,%23 unused" },
+          { kind: "import-statement", path: "data:text/x-bare,1" },
+          { kind: "import-statement", path: "data:text/yaml,a: 1" },
+        ]);
+        expect(out).toContain(`"code"`);
+        expect(out).toContain("a: 1");
+      },
+    });
+  }
+  // Bun runs such a URL as code where it is imported. So the import has side effects, and it is kept where nothing
+  // uses what it imports.
+  itBundled("edgecase/DataUrlThatIsNotCodeRunsWhereItIsImported", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import "data:text/x-bare,globalThis.ranDataUrl = 1";
+        console.log("ran", globalThis.ranDataUrl);
+      `,
+    },
+    run: { stdout: "ran 1" },
+  });
+  // The loader of the import takes the body of the URL, as before.
+  itBundled("edgecase/DataUrlThatIsNotCodeWithAType", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import text from "data:text/csv,a,b%20c" with { type: "text" };
+        import json from "data:text/csv,%7B%22a%22%3A1%7D" with { type: "json" };
+        console.log(JSON.stringify([text, json]));
+      `,
+    },
+    run: { stdout: '["a,b c",{"a":1}]' },
+  });
+  // An alias that names such a URL is written out, as one that names `data:image/png` is.
+  itBundled("edgecase/AliasToDataUrlThatIsNotCode", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import csv from "my-csv";
+        import png from "my-png";
+        console.log(csv, png);
+      `,
+    },
+    alias: { "my-csv": "data:text/csv,a,b", "my-png": "data:image/png;base64,iVBORw0KGgo=" },
+    onAfterBundle(api) {
+      expect(dataUrlImports(api.readFile("/out.js"))).toEqual([
+        { kind: "import-statement", path: "data:image/png;base64,iVBORw0KGgo=" },
+        { kind: "import-statement", path: "data:text/csv,a,b" },
+      ]);
+    },
+  });
+  // In a style sheet too. The last two did not build: nothing can decode the body of the one, and the fragment
+  // of the other is no base64.
+  itBundled("edgecase/CssUrlOfDataUrlThatIsNotCode", {
+    target: "browser",
+    outdir: "/out",
+    files: {
+      "/entry.css": /* css */ `
+        .a { background: url(data:text/csv;base64,YSxi); }
+        .b { background: url("data:text/csv,a,b%20c"); }
+        .c { background: url("data:text/csv;charset=utf-8,a%2Cb"); }
+        .d { background: url("data:text/csv;base64,YSxi#fragment"); }
+        .e { background: url("data:text/csv;base64,YS xi"); }
+      `,
+    },
+    entryPoints: ["/entry.css"],
+    onAfterBundle(api) {
+      const css = api.readFile("/out/entry.css");
+      expect(Array.from(css.matchAll(/url\("([^"]*)"\)/g), match => match[1])).toEqual([
+        "data:text/csv;base64,YSxi",
+        "data:text/csv,a,b%20c",
+        "data:text/csv;charset=utf-8,a%2Cb",
+        "data:text/csv;base64,YSxi#fragment",
+        "data:text/csv;base64,YS xi",
+      ]);
+      expect(readdirSync(api.outdir)).toEqual(["entry.css"]);
+    },
+  });
 });
 
 for (const backend of ["api", "cli"] as const) {

@@ -188,6 +188,17 @@ impl<'a> DataURL<'a> {
         bun_http_types::MimeType::MimeType::init(self.mime_type)
     }
 
+    /// The loader that the MIME type of the URL names: JavaScript, CSS or JSON. Another type names none.
+    pub fn loader(&self) -> Option<bun_ast::Loader> {
+        use bun_http_types::MimeType::Category;
+        match self.decode_mime_type().category {
+            Category::Javascript => Some(bun_ast::Loader::Js),
+            Category::Css => Some(bun_ast::Loader::Css),
+            Category::Json => Some(bun_ast::Loader::Json),
+            _ => None,
+        }
+    }
+
     /// Decodes the data from the data URL. Always returns an owned slice.
     pub fn decode_data(&self) -> Result<Vec<u8>, DecodeDataError> {
         // `import` and the bundler also take the URL-safe alphabet.
