@@ -345,6 +345,81 @@ var wasm_default = __toBytes("AGFzbQEAAAABBwFgAn9/AX8DAgEABw...");
 
 ---
 
+### `dataurl`
+
+**Data URL loader.** No extension uses it by default.
+
+Import any file with `with { type: "dataurl" }` to get it as a [`data:` URL](https://developer.mozilla.org/en-US/docs/Web/URI/Reference/Schemes/data): one string that holds the file and its type.
+
+```js
+import icon from "./icon.png" with { type: "dataurl" };
+import logo from "./logo.svg" with { type: "dataurl" };
+
+console.log(icon); // => "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg..."
+console.log(logo); // => 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg">...'
+```
+
+To apply the loader by extension instead, pass `--loader .svg:dataurl`, or `loader: { ".svg": "dataurl" }` to `Bun.build`. A CSS `url()` that points at such a file becomes the same URL:
+
+<CodeGroup>
+
+```css Input
+.logo {
+  background: url(./logo.svg);
+}
+```
+
+```txt Output
+.logo {
+  background: url("data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\">...");
+}
+```
+
+</CodeGroup>
+
+The loader has no size limit: a file of any size goes into the bundle. Without it, Bun already inlines a CSS `url()` of a file under 128 KB, in base64, and copies a larger file to the output directory.
+
+**Text or base64.** Text stays text, as in esbuild's `dataurl` loader: Bun escapes only line breaks, tabs, `#`, a `%` in front of two hex digits, the NUL character, and spaces or control characters at the end. Bytes that are not UTF-8 are written in base64, and so is text that would not be shorter the other way.
+
+The text form is for code that parses a URL: `img.src`, `fetch()`, `new URL()`, a quoted CSS `url("...")`. It can hold spaces, quotes and `<`. To put it into a style from JavaScript, escape it as a CSS string: `url("${CSS.escape(logo)}")`. Do not put it into `srcset` or an unquoted `url()`, and do not pass it to `encodeURI()`, which would break its `%23`.
+
+**The MIME type.**
+
+| The file                                                      | Its type                                   |
+| ------------------------------------------------------------- | ------------------------------------------ |
+| has an extension that Bun knows                               | `Bun.file(path).type`, such as `image/png` |
+| the same, and the type is `text/...` without a parameter      | that type with `;charset=utf-8`            |
+| has no extension, one that Bun does not know, or a binary one | read from the contents, as below           |
+| starts as a PNG, JPEG, GIF, BMP or TIFF image does            | `image/png` and so on                      |
+| has a control character that text does not have               | `application/octet-stream`                 |
+| anything else                                                 | `text/plain;charset=utf-8`                 |
+
+A binary extension is one whose type is `application/octet-stream`, such as `.bin`. esbuild has a table of its own and reads more types from the contents, so the type can differ from esbuild's for the same file: `.xml` is `application/xml` here and `text/xml` there, `.csv` is `text/csv` here and `text/plain` there, and a WebP image in a `.bin` file is `image/webp` only there.
+
+The runtime, `bun build`, `bun build --compile` and `bun build --no-bundle` all give the same string for the same file.
+
+**Where the loader map applies.** `--loader` and `[loader]` in `bunfig.toml` are read at run time and by `bun build`, and `Bun.build` takes its own `loader`. The map does not change a tag of an [HTML entry point](/bundler/html-static): an `<img src>` copies its file. Where no map applies, name the loader in the import, `with { type: "dataurl" }`.
+
+**A `data:` URL as the specifier.** `with { type: "dataurl" }` then gives a `data:` URL of the same type and bytes, in the form above. `bun build` puts it into the bundle for a URL of JavaScript, CSS, JSON, or a `text/` type other than `text/plain` and `text/html`. An import of another `data:` URL stays an import in the bundle.
+
+---
+
+### `base64`
+
+**Base64 loader.** No extension uses it by default.
+
+Import any file with `with { type: "base64" }` to get its bytes as a base64 string.
+
+```js
+import font from "./Inter.woff2" with { type: "base64" };
+
+console.log(font); // => "d09GMgABAAAAAE4kABAAAAAA..."
+```
+
+To apply the loader by extension instead, pass `--loader .woff2:base64`, or `loader: { ".woff2": "base64" }` to `Bun.build`. The string is the file and nothing else: to also have the type, use [`dataurl`](#dataurl), and to have the bytes themselves, use [`bytes`](#bytes). A CSS `url()` that points at such a file becomes a `data:` URL of it, and an `<img src>` of an HTML entry point copies the file.
+
+---
+
 ### `napi`
 
 **Native addon loader.** Default for `.node`.

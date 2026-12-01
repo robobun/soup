@@ -1131,6 +1131,25 @@ devTest("importing bytes on the client", {
     await c.expectMessage("Uint8Array 0,1,2,128,255");
   },
 });
+devTest("importing a file as a data: URL and as base64 on the client", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import url from "./hello.txt" with { type: "dataurl" };
+      import base64 from "./hello.bin" with { type: "base64" };
+      console.log(url + " " + base64);
+    `,
+    "hello.txt": "hello #1",
+    "hello.bin": Buffer.from([0, 255, 128]),
+  },
+  async test(dev) {
+    await using c = await dev.client("/", {});
+    await c.expectMessage("data:text/plain;charset=utf-8,hello %231 AP+A");
+  },
+});
 devTest("importing bun on the client", {
   files: {
     "index.html": emptyHtmlFile({

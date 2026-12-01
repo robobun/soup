@@ -352,6 +352,43 @@ body { color: blue; }`,
     expect(html).toContain('console.log("with image")');
   });
 
+  // The `dataurl` loader writes text as text. An attribute would read the `&amp;` of the file as `&`, so a tag
+  // takes the file in base64, as it does without the plugin. The script and the style sheet have the text.
+  test("a tag takes a file that a plugin loads as dataurl in base64", async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><text>a &amp; b</text></svg>`;
+    using dir = tempDir("compile-browser-dataurl-plugin", {
+      "index.html": `<!DOCTYPE html>
+<html><head><link rel="stylesheet" href="./style.css"></head>
+<body><img src="./logo.svg"><script src="./app.js"></script></body></html>`,
+      "logo.svg": svg,
+      "style.css": `.logo { background: url(./logo.svg); }`,
+      "app.js": `import logo from "./logo.svg";\nconsole.log(logo);`,
+    });
+
+    const result = await Bun.build({
+      entrypoints: [`${dir}/index.html`],
+      compile: true,
+      target: "browser",
+      plugins: [
+        {
+          name: "dataurl",
+          setup(build) {
+            build.onLoad({ filter: /\.svg$/ }, async args => ({
+              contents: await Bun.file(args.path).bytes(),
+              loader: "dataurl",
+            }));
+          },
+        },
+      ],
+    });
+
+    expect(result.success).toBe(true);
+    const html = await result.outputs[0].text();
+    expect(html).toContain(`<img src="data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}">`);
+    expect(html).toContain(`'data:image/svg+xml,${svg}'`);
+    expect(html).toContain(`url("data:image/svg+xml,${svg.replaceAll('"', '\\"')}")`);
+  });
+
   test("handles CSS url() references", async () => {
     const pixel = Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4DwAAAQEABRjYTgAAAABJRU5ErkJggg==",

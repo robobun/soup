@@ -124,6 +124,72 @@ describe("bundler", () => {
     run: { stdout: "Uint8Array 0,1,2,254,255 h\u00e9llo" },
   });
 
+  // https://github.com/oven-sh/bun/issues/20917: contents with the `dataurl` loader were an empty string.
+  // The path of the issue has no extension that says a type, so the type is read from the bytes.
+  itBundled("plugin/LoadDataurlAndBase64Loaders", {
+    files: {
+      "/index.ts": /* ts */ `
+        import fromString from "./data.txt?dataurl";
+        import fromBytes from "./data.bin?dataurl";
+        import fromPromise from "./data.txt?dataurl-later";
+        import base64 from "./data.txt?base64";
+        import byExtension from "virtual:logo.svg";
+        console.log(JSON.stringify([fromString, fromBytes, fromPromise, base64, byExtension]));
+      `,
+    },
+    plugins(builder) {
+      builder.onResolve({ filter: /\?/ }, args => ({ path: args.path, namespace: "encoded" }));
+      builder.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path.slice(8), namespace: "encoded" }));
+      builder.onLoad({ filter: /\.txt\?dataurl$/, namespace: "encoded" }, () => ({
+        contents: "\r\nhello world",
+        loader: "dataurl",
+      }));
+      builder.onLoad({ filter: /\.bin\?dataurl$/, namespace: "encoded" }, () => ({
+        contents: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        loader: "dataurl",
+      }));
+      builder.onLoad({ filter: /\?dataurl-later$/, namespace: "encoded" }, async () => {
+        await Promise.resolve();
+        return { contents: new TextEncoder().encode("a#b"), loader: "dataurl" };
+      });
+      builder.onLoad({ filter: /\?base64$/, namespace: "encoded" }, () => ({
+        contents: "\r\nhello world",
+        loader: "base64",
+      }));
+      builder.onLoad({ filter: /\.svg$/, namespace: "encoded" }, () => ({
+        contents: "<svg/>",
+        loader: "dataurl",
+      }));
+    },
+    run: {
+      stdout: JSON.stringify([
+        "data:text/plain;charset=utf-8,%0D%0Ahello world",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "data:text/plain;charset=utf-8,a%23b",
+        "DQpoZWxsbyB3b3JsZA==",
+        "data:image/svg+xml,<svg/>",
+      ]),
+    },
+  });
+
+  // For an import `with { type: "dataurl" }`, `Bun.plugin` encodes the contents of an onLoad that names no loader
+  // (test/js/bun/import-attributes). `Bun.build` reads them as the extension says, here as text. The gap is older
+  // than the two loaders and is the same for every type.
+  itBundled("plugin/LoadContentsAloneUnderDataurlType", {
+    todo: true,
+    files: {
+      "/index.ts": /* ts */ `
+        import url from "./data.txt" with { type: "dataurl" };
+        console.log(url);
+      `,
+      "/data.txt": "on disk",
+    },
+    plugins(builder) {
+      builder.onLoad({ filter: /\.txt$/ }, () => ({ contents: "PLUGIN#TEXT" }));
+    },
+    run: { stdout: "data:text/plain;charset=utf-8,PLUGIN%23TEXT" },
+  });
+
   // A `data:` URL that is not code is in the namespace "dataurl". An onLoad there can take it, with a loader or
   // with contents alone, which are JavaScript as in every namespace. A URL that no filter matches stays an import.
   itBundled("plugin/LoadDataUrlThatIsNotCode", {

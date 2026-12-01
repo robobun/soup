@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+
 use bun_core::strings;
+use bun_http_types::MimeType as mime_type;
 
 struct PercentEncoding;
 
@@ -243,36 +246,38 @@ impl<'a> DataURL<'a> {
         })
     }
 
-    /// Returns the shorter of either a base64-encoded or percent-escaped data URL
-    pub fn encode_string_as_shortest_data_url(mime_type: &[u8], text: &[u8]) -> Vec<u8> {
-        // Calculate base64 version
-        let base64_encode_len = bun_base64::encode_len(text);
-        let total_base64_encode_len =
-            b"data:".len() + mime_type.len() + b";base64,".len() + base64_encode_len;
-
-        'use_base64: {
-            let mut counter = CountingBuf { len: 0 };
-            let success =
-                Self::encode_string_as_percent_escaped_data_url(&mut counter, mime_type, text);
-            if !success {
-                break 'use_base64;
-            }
-
-            if counter.len > total_base64_encode_len {
-                break 'use_base64;
-            }
-
-            let mut buf: Vec<u8> = Vec::new();
-            // errdefer: `buf` drops automatically
-            let success2 =
-                Self::encode_string_as_percent_escaped_data_url(&mut buf, mime_type, text);
-            if !success2 {
-                break 'use_base64;
-            }
-            return buf;
+    /// The MIME type that the `dataurl` loader writes for a file, and that the URL of a `base64` file in a CSS `url()` has.
+    ///
+    /// - `path` is a `data:` URL: the type it declares, as it is written.
+    /// - Otherwise what the extension means, which is what `Bun.file(path).type` answers. A `text/` type without a
+    ///   parameter gets `;charset=utf-8`: a browser reads the text of a `data:` URL as windows-1252 otherwise.
+    /// - An extension that means nothing (none, an unknown one, `application/octet-stream`): an image by its first
+    ///   bytes, then `application/octet-stream` for bytes that no text has, and `text/plain;charset=utf-8` for the rest.
+    pub fn mime_type_of_file(path: &'a [u8], contents: &[u8]) -> Cow<'a, [u8]> {
+        if let Ok(Some(url)) = DataURL::parse(path) {
+            return Cow::Borrowed(url.mime_type);
         }
+        let extension = strings::trim_leading_char(bun_paths::extension(path), b'.');
+        let found = mime_type::by_extension_no_default(extension)
+            .filter(|by_extension| by_extension.value != mime_type::OTHER.value)
+            .or_else(|| mime_type::sniff(contents))
+            .unwrap_or_else(|| match mime_type::has_binary_data_byte(contents) {
+                true => mime_type::OTHER,
+                false => mime_type::TEXT,
+            })
+            .value;
+        if found.starts_with(b"text/") && !strings::contains_char(&found, b';') {
+            return Cow::Owned([&found[..], b";charset=utf-8"].concat());
+        }
+        found
+    }
 
-        Self::encode_as_base64_data_url(mime_type, text)
+    /// The `data:` URL of the `dataurl` loader, in a buffer of its own.
+    pub fn encode_string_as_shortest_data_url(mime_type: &[u8], text: &[u8]) -> Vec<u8> {
+        let encoding = FileEncoding::data_url(Cow::Borrowed(mime_type), text);
+        let mut url = vec![0; encoding.len()];
+        encoding.write(&mut url);
+        url
     }
 
     pub fn encode_as_base64_data_url(mime_type: &[u8], bytes: &[u8]) -> Vec<u8> {
@@ -339,17 +344,164 @@ impl<'a> DataURL<'a> {
         }
         url
     }
+}
 
-    pub(crate) fn encode_string_as_percent_escaped_data_url(
-        buf: &mut impl DataUrlBuf,
-        mime_type: &[u8],
-        text: &[u8],
-    ) -> bool {
-        buf.append_slice(b"data:");
-        buf.append_slice(mime_type);
-        buf.append(b',');
+/// What a `dataurl` or a `base64` module exports for a file. It is measured first, so that `write` fills memory of
+/// exactly `len()` bytes and allocates nothing.
+///
+/// The bundler, the runtime, `--no-bundle` and the ahead-of-time compiler all make the module from this, so one
+/// file is one string in each of them.
+pub struct FileEncoding<'a> {
+    /// Written after `data:`. `None` writes the base64 text and nothing in front of it.
+    mime_type: Option<Cow<'a, [u8]>>,
+    bytes: &'a [u8],
+    /// The other form is base64.
+    percent_escaped: bool,
+    /// Where the bytes start that the percent-escaped form escapes only for being last.
+    trailing_start: usize,
+    len: usize,
+    is_ascii: bool,
+    module_start: usize,
+}
 
-        // Scan for trailing characters that need to be escaped
+const BASE64_MARKER: &[u8] = b";base64,";
+
+impl<'a> FileEncoding<'a> {
+    /// The module of `loader`, which is `Loader::Dataurl` or `Loader::Base64`, for the file at `path`.
+    pub fn module(loader: bun_ast::Loader, path: &'a [u8], bytes: &'a [u8]) -> Self {
+        match loader {
+            bun_ast::Loader::Base64 => Self::base64(bytes),
+            _ => Self::data_url(DataURL::mime_type_of_file(path, bytes), bytes),
+        }
+    }
+
+    /// The `data:` URL that a CSS `url()` of the file becomes. The module starts at `module_start()` of it: for
+    /// `Loader::Base64` it is the base64 text alone.
+    pub fn module_in_url(loader: bun_ast::Loader, path: &'a [u8], bytes: &'a [u8]) -> Self {
+        let mime_type = DataURL::mime_type_of_file(path, bytes);
+        match loader {
+            bun_ast::Loader::Base64 => Self {
+                module_start: Self::url_len(&mime_type, BASE64_MARKER.len()),
+                ..Self::base64_url(mime_type, bytes)
+            },
+            _ => Self::data_url(mime_type, bytes),
+        }
+    }
+
+    /// The bytes in base64.
+    pub fn base64(bytes: &'a [u8]) -> Self {
+        Self {
+            mime_type: None,
+            bytes,
+            percent_escaped: false,
+            trailing_start: bytes.len(),
+            len: bun_base64::encode_len(bytes),
+            is_ascii: true,
+            module_start: 0,
+        }
+    }
+
+    /// `data:<mime type>;base64,<bytes>`.
+    pub fn base64_url(mime_type: Cow<'a, [u8]>, bytes: &'a [u8]) -> Self {
+        Self {
+            len: Self::url_len(
+                &mime_type,
+                BASE64_MARKER.len() + bun_base64::encode_len(bytes),
+            ),
+            is_ascii: strings::is_all_ascii(&mime_type),
+            mime_type: Some(mime_type),
+            bytes,
+            percent_escaped: false,
+            trailing_start: bytes.len(),
+            module_start: 0,
+        }
+    }
+
+    /// By esbuild's rule: `data:<mime type>,<bytes>` with the few characters escaped that a URL would lose, or the
+    /// base64 form where that one is not longer or the bytes are not UTF-8.
+    pub fn data_url(mime_type: Cow<'a, [u8]>, bytes: &'a [u8]) -> Self {
+        if !strings::is_valid_utf8(bytes) {
+            return Self::base64_url(mime_type, bytes);
+        }
+        // Each escape is two bytes more than the byte it stands for.
+        let base64_body_len = BASE64_MARKER.len() + bun_base64::encode_len(bytes);
+        let most_escapes = (base64_body_len - b",".len() - bytes.len() - 1) / 2;
+        let trailing_start = Self::trailing_start(bytes);
+        let mut escapes = 0;
+        let mut seen = 0;
+        for (at, byte) in bytes.iter().enumerate() {
+            seen |= *byte;
+            if Self::is_escaped(bytes, at, trailing_start) {
+                escapes += 1;
+                if escapes > most_escapes {
+                    return Self::base64_url(mime_type, bytes);
+                }
+            }
+        }
+        Self {
+            len: Self::url_len(&mime_type, b",".len() + bytes.len() + 2 * escapes),
+            is_ascii: seen < 0x80 && strings::is_all_ascii(&mime_type),
+            mime_type: Some(mime_type),
+            bytes,
+            percent_escaped: true,
+            trailing_start,
+            module_start: 0,
+        }
+    }
+
+    fn url_len(mime_type: &[u8], body_len: usize) -> usize {
+        b"data:".len() + mime_type.len() + body_len
+    }
+
+    /// How many bytes `write` writes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether `write` writes only ASCII, which the runtime puts into a string without decoding it.
+    pub fn is_ascii(&self) -> bool {
+        self.is_ascii
+    }
+
+    /// Where the module starts in what `write` writes. It is 0 but for the `base64` module in its URL.
+    pub fn module_start(&self) -> usize {
+        self.module_start
+    }
+
+    /// `destination` is `len()` bytes long.
+    pub fn write(&self, destination: &mut [u8]) {
+        debug_assert_eq!(destination.len(), self.len);
+        let mut written = 0;
+        let mut put = |part: &[u8]| {
+            destination[written..written + part.len()].copy_from_slice(part);
+            written += part.len();
+        };
+        if let Some(mime_type) = &self.mime_type {
+            put(b"data:");
+            put(mime_type);
+            put(match self.percent_escaped {
+                true => b",",
+                false => BASE64_MARKER,
+            });
+        }
+        if !self.percent_escaped {
+            bun_base64::encode(&mut destination[written..], self.bytes);
+            return;
+        }
+        let mut run_start = 0;
+        for at in 0..self.bytes.len() {
+            if Self::is_escaped(self.bytes, at, self.trailing_start) {
+                put(&self.bytes[run_start..at]);
+                let [high, low] = bun_core::fmt::hex_byte_upper(self.bytes[at]);
+                put(&[b'%', high, low]);
+                run_start = at + 1;
+            }
+        }
+        put(&self.bytes[run_start..]);
+    }
+
+    /// A URL parser drops the spaces and the control characters that a URL ends with.
+    fn trailing_start(text: &[u8]) -> usize {
         let mut trailing_start = text.len();
         while trailing_start > 0 {
             let c = text[trailing_start - 1];
@@ -358,87 +510,31 @@ impl<'a> DataURL<'a> {
             }
             trailing_start -= 1;
         }
-
-        if !strings::is_valid_utf8(text) {
-            return false;
-        }
-
-        let mut i: usize = 0;
-        let mut run_start: usize = 0;
-
-        // TODO: vectorize this
-        while i < text.len() {
-            let first_byte = text[i];
-
-            // Check if we need to escape this character
-            let needs_escape = first_byte == b'\t'
-                || first_byte == b'\n'
-                || first_byte == b'\r'
-                || first_byte == b'#'
-                || i >= trailing_start
-                || (first_byte == b'%'
-                    && i + 2 < text.len()
-                    && text[i + 1].is_ascii_hexdigit()
-                    && text[i + 2].is_ascii_hexdigit());
-
-            if needs_escape {
-                if run_start < i {
-                    buf.append_slice(&text[run_start..i]);
-                }
-                let [hi, lo] = bun_core::fmt::hex_byte_upper(first_byte);
-                buf.append(b'%');
-                buf.append(hi);
-                buf.append(lo);
-                run_start = i + 1;
-            }
-
-            i += strings::wtf8_byte_sequence_length(first_byte) as usize;
-        }
-
-        if run_start < text.len() {
-            buf.append_slice(&text[run_start..]);
-        }
-
-        true
+        trailing_start
     }
-}
 
-/// Abstraction over `Vec<u8>` and `CountingBuf` for
-/// `encode_string_as_percent_escaped_data_url`.
-pub(crate) trait DataUrlBuf {
-    fn append_slice(&mut self, slice: &[u8]);
-    fn append(&mut self, c: u8);
-}
-
-impl DataUrlBuf for Vec<u8> {
-    #[inline]
-    fn append_slice(&mut self, slice: &[u8]) {
-        self.extend_from_slice(slice);
-    }
-    #[inline]
-    fn append(&mut self, c: u8) {
-        self.push(c);
-    }
-}
-
-#[derive(Default)]
-struct CountingBuf {
-    len: usize,
-}
-
-impl DataUrlBuf for CountingBuf {
-    #[inline]
-    fn append_slice(&mut self, slice: &[u8]) {
-        self.len += slice.len();
-    }
-    #[inline]
-    fn append(&mut self, _: u8) {
-        self.len += 1;
+    /// The characters that do not come back out of a `data:` URL as they went in: a URL parser removes tabs and
+    /// line ends, `#` starts the fragment, and `%` in front of two hex digits is an escape already. esbuild leaves
+    /// a NUL as it is, which a style sheet cannot hold: CSS reads it as U+FFFD.
+    fn is_escaped(text: &[u8], at: usize, trailing_start: usize) -> bool {
+        let byte = text[at];
+        byte == 0
+            || byte == b'\t'
+            || byte == b'\n'
+            || byte == b'\r'
+            || byte == b'#'
+            || at >= trailing_start
+            || (byte == b'%'
+                && at + 2 < text.len()
+                && text[at + 1].is_ascii_hexdigit()
+                && text[at + 2].is_ascii_hexdigit())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use bstr::BStr;
+
     use super::*;
 
     /// Round-trips a data URL produced by `encode_string_as_shortest_data_url`
@@ -472,6 +568,211 @@ mod tests {
         assert!(url.starts_with(b"data:application/octet-stream;base64,"));
         let parsed = round_trip(b"application/octet-stream", text);
         assert!(parsed.is_base64);
+    }
+
+    fn written(encoding: &FileEncoding<'_>) -> Vec<u8> {
+        let mut text = vec![0; encoding.len()];
+        encoding.write(&mut text);
+        assert_eq!(encoding.is_ascii(), text.is_ascii());
+        text
+    }
+
+    fn data_url_of_file(path: &str, bytes: &[u8]) -> Vec<u8> {
+        let dataurl = bun_ast::Loader::Dataurl;
+        let url = written(&FileEncoding::module(dataurl, path.as_bytes(), bytes));
+        let in_url = FileEncoding::module_in_url(dataurl, path.as_bytes(), bytes);
+        assert_eq!(in_url.module_start(), 0);
+        assert_eq!(url, written(&in_url));
+        let mime_type = DataURL::mime_type_of_file(path.as_bytes(), bytes);
+        assert_eq!(
+            url,
+            DataURL::encode_string_as_shortest_data_url(&mime_type, bytes)
+        );
+        url
+    }
+
+    const PNG: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+    /// The answers of esbuild 0.21.5 for `--loader:<extension>=dataurl`.
+    #[test]
+    fn data_url_of_a_file_is_the_one_of_esbuild() {
+        let long_text = [&[b'a'; 512][..], b"\x01b"].concat();
+        let long_url = [&b"data:text/plain;charset=utf-8,"[..], &long_text].concat();
+        let long_binary_url = [&b"data:application/octet-stream,"[..], &long_text[1..]].concat();
+        let cases: &[(&str, &[u8], &[u8])] = &[
+            ("empty.txt", b"", b"data:text/plain;charset=utf-8,"),
+            ("hello.txt", b"hello", b"data:text/plain;charset=utf-8,hello"),
+            ("space-lf.txt", b" \n", b"data:text/plain;charset=utf-8, %0A"),
+            ("lf3.txt", b"\n\n\n", b"data:text/plain;charset=utf-8,%0A%0A%0A"),
+            ("lf4.txt", b"\n\n\n\n", b"data:text/plain;charset=utf-8,%0A%0A%0A%0A"),
+            // As long as the base64 form: that one wins.
+            ("lf5.txt", b"\n\n\n\n\n", b"data:text/plain;charset=utf-8;base64,CgoKCgo="),
+            ("lf6.txt", b"\n\n\n\n\n\n", b"data:text/plain;charset=utf-8;base64,CgoKCgoK"),
+            ("ff.txt", b"\xff", b"data:text/plain;charset=utf-8;base64,/w=="),
+            ("utf8-bom.txt", b"\xef\xbb\xbfhi", b"data:text/plain;charset=utf-8,\xef\xbb\xbfhi"),
+            ("hash.txt", b"a#b", b"data:text/plain;charset=utf-8,a%23b"),
+            (
+                "percent.txt",
+                b"%, %4, %41, %411, %zz, 100%",
+                b"data:text/plain;charset=utf-8,%, %4, %2541, %25411, %zz, 100%",
+            ),
+            // An escape as it is read: `%` and two hex digits behind it, at the end of the file too.
+            ("percent-at-the-end.txt", b"a%41", b"data:text/plain;charset=utf-8,a%2541"),
+            ("percent-cut-off.txt", b"a%4", b"data:text/plain;charset=utf-8,a%4"),
+            ("trailing.txt", b"a b  ", b"data:text/plain;charset=utf-8,a b%20%20"),
+            ("tab-cr.txt", b"a\tb\r\nc", b"data:text/plain;charset=utf-8,a%09b%0D%0Ac"),
+            (
+                "unicode.txt",
+                "h\u{e9}llo \u{1f600}".as_bytes(),
+                "data:text/plain;charset=utf-8,h\u{e9}llo \u{1f600}".as_bytes(),
+            ),
+            (
+                "crlf.txt?dataurl",
+                b"\r\nhello world\r\n",
+                b"data:text/plain;charset=utf-8,%0D%0Ahello world%0D%0A",
+            ),
+            ("png.bin", PNG, b"data:image/png;base64,iVBORw0KGgo="),
+            ("png.unknownext", PNG, b"data:image/png;base64,iVBORw0KGgo="),
+            ("UPPER.PNG", PNG, b"data:image/png;base64,iVBORw0KGgo="),
+            ("text.unknownext", b"just text", b"data:text/plain;charset=utf-8,just text"),
+            ("binary.unknownext", b"\x00\x01\x02\x03", b"data:application/octet-stream,%00%01%02%03"),
+            ("controls.unknownext", b"a\x01\x02 \x1f", b"data:application/octet-stream,a%01%02%20%1F"),
+            // A byte that no text has, in the first 512 bytes and behind them.
+            ("0x08.unknownext", b"ab\x08cd", b"data:application/octet-stream,ab\x08cd"),
+            ("0x0b.unknownext", b"ab\x0bcd", b"data:application/octet-stream,ab\x0bcd"),
+            ("0x0e.unknownext", b"ab\x0ecd", b"data:application/octet-stream,ab\x0ecd"),
+            ("0x1a.unknownext", b"ab\x1acd", b"data:application/octet-stream,ab\x1acd"),
+            ("0x1c.unknownext", b"ab\x1ccd", b"data:application/octet-stream,ab\x1ccd"),
+            ("0x1f.unknownext", b"ab\x1fcd", b"data:application/octet-stream,ab\x1fcd"),
+            ("0x0c.unknownext", b"ab\x0ccd", b"data:text/plain;charset=utf-8,ab\x0ccd"),
+            ("0x1b.unknownext", b"ab\x1bcd", b"data:text/plain;charset=utf-8,ab\x1bcd"),
+            ("0x7f.unknownext", b"ab\x7fcd", b"data:text/plain;charset=utf-8,ab\x7fcd"),
+            ("0x80.unknownext", b"ab\x80cd", b"data:text/plain;charset=utf-8;base64,YWKAY2Q="),
+            ("512.unknownext", &long_text, &long_url),
+            ("511.unknownext", &long_text[1..], &long_binary_url),
+            ("noext", b"no extension", b"data:text/plain;charset=utf-8,no extension"),
+            ("bm.unknownext", b"BMW", b"data:image/bmp,BMW"),
+            (
+                "logo.svg",
+                br##"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#f00"/></svg>"##,
+                br#"data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect fill="%23f00"/></svg>"#,
+            ),
+            ("a.css", b"css", b"data:text/css;charset=utf-8,css"),
+            ("a.eot", b"eot", b"data:application/vnd.ms-fontobject,eot"),
+            ("a.gif", b"gif", b"data:image/gif,gif"),
+            ("a.htm", b"htm", b"data:text/html;charset=utf-8,htm"),
+            ("a.html", b"html", b"data:text/html;charset=utf-8,html"),
+            ("a.jpeg", b"jpeg", b"data:image/jpeg,jpeg"),
+            ("a.jpg", b"jpg", b"data:image/jpeg,jpg"),
+            ("a.js", b"js", b"data:text/javascript;charset=utf-8,js"),
+            ("a.json", b"json", b"data:application/json;charset=utf-8,json"),
+            ("a.md", b"md", b"data:text/markdown;charset=utf-8,md"),
+            ("a.mjs", b"mjs", b"data:text/javascript;charset=utf-8,mjs"),
+            ("a.otf", b"otf", b"data:font/otf,otf"),
+            ("a.pdf", b"pdf", b"data:application/pdf,pdf"),
+            ("a.png", b"png", b"data:image/png,png"),
+            ("a.ttf", b"ttf", b"data:font/ttf,ttf"),
+            ("a.wasm", b"wasm", b"data:application/wasm,wasm"),
+            ("a.webp", b"webp", b"data:image/webp,webp"),
+            ("a.woff", b"woff", b"data:font/woff,woff"),
+            ("a.woff2", b"woff2", b"data:font/woff2,woff2"),
+            ("a.avif", b"avif", b"data:image/avif,avif"),
+            ("a.webmanifest", b"{}", b"data:application/manifest+json,{}"),
+        ];
+        for (path, bytes, url) in cases {
+            assert_eq!(
+                BStr::new(&data_url_of_file(path, bytes)),
+                BStr::new(url),
+                "{path}"
+            );
+        }
+    }
+
+    /// Where esbuild 0.21.5 answers another string. But for the first row it has the same bytes under another type:
+    /// Bun asks its table first, which is what `Bun.file(path).type` answers, and looks for an image alone in the bytes.
+    #[test]
+    fn data_url_of_a_file_where_it_is_not_the_one_of_esbuild() {
+        let cases: &[(&str, &[u8], &[u8])] = &[
+            // esbuild leaves the NUL as it is. A style sheet cannot hold one.
+            (
+                "nul.unknownext",
+                b"a\x00b",
+                b"data:application/octet-stream,a%00b",
+            ),
+            ("nul.txt", b"a\x00b", b"data:text/plain;charset=utf-8,a%00b"),
+            (
+                "utf16le-bom.txt",
+                b"\xff\xfeh\x00i\x00",
+                b"data:text/plain;charset=utf-8;base64,//5oAGkA",
+            ),
+            ("a.xml", b"xml", b"data:application/xml,xml"),
+            ("a.xhtml", b"xhtml", b"data:application/xhtml+xml,xhtml"),
+            ("a.csv", b"a,b", b"data:text/csv;charset=utf-8,a,b"),
+            ("a.ts", b"ts", b"data:text/javascript;charset=utf-8,ts"),
+            ("a.sfnt", b"sfnt", b"data:text/plain;charset=utf-8,sfnt"),
+            (
+                "page.unknownext",
+                b"<html></html>",
+                b"data:text/plain;charset=utf-8,<html></html>",
+            ),
+            // esbuild knows more kinds of file by their first bytes: this one is `image/webp` there.
+            (
+                "riff.unknownext",
+                b"RIFFabcdWEBPVP8 ",
+                b"data:text/plain;charset=utf-8,RIFFabcdWEBPVP8%20",
+            ),
+        ];
+        for (path, bytes, url) in cases {
+            assert_eq!(
+                BStr::new(&data_url_of_file(path, bytes)),
+                BStr::new(url),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_data_url_gives_the_type_that_it_declares() {
+        for (url, mime_type) in [
+            ("data:text/csv,a,b.png", "text/csv"),
+            (
+                "data:text/csv;charset=utf-8;base64,YSxi",
+                "text/csv;charset=utf-8",
+            ),
+            ("data:,a.png", ""),
+        ] {
+            let found = DataURL::mime_type_of_file(url.as_bytes(), PNG);
+            assert_eq!(BStr::new(&found), mime_type, "{url}");
+        }
+    }
+
+    #[test]
+    fn base64_of_a_file() {
+        let base64 = bun_ast::Loader::Base64;
+        for (bytes, text) in [
+            (&b""[..], &b""[..]),
+            (b"hello", b"aGVsbG8="),
+            (b"\x00\xff\x80\x7f", b"AP+Afw=="),
+            (b"\xef\xbb\xbfhi", b"77u/aGk="),
+        ] {
+            let alone = FileEncoding::module(base64, b"/a.png", bytes);
+            assert_eq!(alone.module_start(), 0);
+            assert_eq!(written(&alone), text);
+
+            let in_url = FileEncoding::module_in_url(base64, b"/a.png", bytes);
+            let url = written(&in_url);
+            assert_eq!(&url[..in_url.module_start()], b"data:image/png;base64,");
+            assert_eq!(&url[in_url.module_start()..], text);
+        }
+    }
+
+    #[test]
+    fn a_type_that_is_not_ascii_makes_the_url_not_ascii() {
+        let mime_type = || Cow::Borrowed("text/\u{e9}".as_bytes());
+        assert!(!FileEncoding::base64_url(mime_type(), b"a").is_ascii());
+        assert!(!FileEncoding::data_url(mime_type(), b"a").is_ascii());
+        assert!(!FileEncoding::data_url(mime_type(), b"\xff").is_ascii());
+        assert!(FileEncoding::base64(b"\xff").is_ascii());
     }
 
     #[test]

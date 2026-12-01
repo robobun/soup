@@ -4321,7 +4321,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             } else if matches!(
                 loader,
-                options::Loader::File | options::Loader::Text | options::Loader::Bytes
+                options::Loader::File
+                    | options::Loader::Text
+                    | options::Loader::Bytes
+                    | options::Loader::Base64
+                    | options::Loader::Dataurl
             ) {
                 // arena-owned `StoreSlice<ClauseItem>` valid for parser 'a.
                 for item in stmt.items.iter() {

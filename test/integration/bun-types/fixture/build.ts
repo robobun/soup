@@ -10,6 +10,26 @@ Bun.build({
   alias: { react: "preact/compat", "@app/config": "./src/config.production.ts" },
 });
 
+// The `dataurl` and `base64` loaders, by extension and as the answer of a plugin.
+Bun.build({
+  entrypoints: ["hey"],
+  loader: { ".png": "dataurl", ".woff2": "base64" },
+  plugins: [
+    {
+      name: "inline",
+      setup(build) {
+        build.onLoad({ filter: /\.svg$/ }, () => ({ contents: "<svg/>", loader: "dataurl" }));
+        build.onLoad({ filter: /\.bin$/ }, () => ({ contents: new Uint8Array(1), loader: "base64" }));
+      },
+    },
+  ],
+});
+Bun.build({
+  entrypoints: ["hey"],
+  // @ts-expect-error
+  loader: { ".png": "data-url" },
+});
+
 Bun.build({
   entrypoints: ["hey"],
   // @ts-expect-error

@@ -2649,9 +2649,30 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         }
 
         // ────────────────────────────────────────────────────────────────────
+        // .base64 / .dataurl — `export default <the file's bytes, encoded>`.
+        // ────────────────────────────────────────────────────────────────────
+        L::Base64 | L::Dataurl => {
+            if args.virtual_source.is_none() {
+                auto_watch_file(jsc_vm, path.text);
+            }
+            use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
+            Ok(ResolvedSource {
+                jsvalue_for_export: encoded_module_value(
+                    global_object,
+                    loader,
+                    args.virtual_source,
+                    path.text,
+                )?,
+                source_url: input_specifier.create_if_different(path.text),
+                tag: ResolvedSourceTag::ExportDefaultObject,
+                ..Default::default()
+            })
+        }
+
+        // ────────────────────────────────────────────────────────────────────
         // Everything else — file loader: `export default <path>`.
         // ────────────────────────────────────────────────────────────────────
-        _ => {
+        L::Css | L::File | L::Bunsh | L::Bytes => {
             if disable_transpilying {
                 use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
                 return Ok(ResolvedSource {
@@ -2794,6 +2815,34 @@ fn raw_module_bytes<'a>(
             Err(global.throw_value(instance).into())
         }
     }
+}
+
+/// The default export of a `base64` or a `dataurl` module. The bundler makes the same string of the same bytes
+/// (`get_ast` in bundler/ParseTask.rs).
+#[cold]
+#[inline(never)]
+fn encoded_module_value(
+    global: &JSGlobalObject,
+    loader: Loader,
+    virtual_source: Option<&bun_ast::Source>,
+    path: &[u8],
+) -> crate::Result<JSValue> {
+    use bun_resolver::data_url::FileEncoding;
+    let bytes = raw_module_bytes(global, virtual_source, path)?;
+    let encoding = FileEncoding::module(loader, path, &bytes);
+    if encoding.len() == 0 {
+        return Ok(bun_core::String::EMPTY.into_js(global)?);
+    }
+    if !encoding.is_ascii() {
+        let mut text = vec![0; encoding.len()];
+        encoding.write(&mut text);
+        return Ok(bun_string_jsc::create_utf8_for_js(global, &text)?);
+    }
+    let (string, text) = bun_core::String::create_uninitialized_latin1(encoding.len());
+    if !string.is_dead() {
+        encoding.write(text);
+    }
+    Ok(string.into_js(global)?)
 }
 
 /// Register the just-opened file
@@ -3255,7 +3304,7 @@ pub(crate) fn loader_for_path(
     let result = loaders
         .get(ext)
         .copied()
-        .or_else(|| Loader::from_string(ext));
+        .or_else(|| Loader::from_extension(ext));
     if result.is_none() || result == Some(Loader::Json) {
         let str = name.filename;
         if str == b"package.json" || str == b"bun.lock" {

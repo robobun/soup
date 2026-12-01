@@ -57,6 +57,8 @@ type Loader =
   | "wasm"
   | "text"
   | "bytes"
+  | "dataurl"
+  | "base64"
   | "css"
   | "html";
 ```
@@ -232,6 +234,8 @@ The second argument to `onLoad()` is a callback that runs for each matching modu
 The callback receives the path to the matching module, its namespace, its default loader, and a `defer` function.
 
 The callback can return a new `contents` string for the module as well as a new `loader`.
+
+With the [`dataurl`](/bundler/loaders#dataurl) loader, the MIME type comes from the extension of `path`. A suffix that a plugin leaves on the path hides it: `./logo.svg?inline` has no extension that Bun knows, so the type is read from the contents.
 
 For example:
 

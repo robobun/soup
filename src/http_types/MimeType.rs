@@ -1750,3 +1750,11 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
 
     Some(out)
 }
+
+/// Whether the first 512 bytes hold a [binary data byte](https://mimesniff.spec.whatwg.org/#binary-data-byte).
+/// Text has none.
+pub fn has_binary_data_byte(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(512)]
+        .iter()
+        .any(|byte| matches!(byte, 0x00..=0x08 | 0x0B | 0x0E..=0x1A | 0x1C..=0x1F))
+}

@@ -461,6 +461,36 @@ describe.concurrent("suffixes of an import path", () => {
     ).toEqual({ printed: { ...expected, evaluated }, stderr: "", exitCode: 0 });
   });
 
+  // An extension that a map gives to the `dataurl` or the `base64` loader is an asset for a suffix, as one of the
+  // `file` loader is. The suffix decides, and the loader takes the import that has none.
+  test("a suffix goes before a dataurl or a base64 loader of the extension", async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"/>`;
+    const base64 = Buffer.from(svg).toString("base64");
+    const expected = {
+      "./logo.svg": `data:image/svg+xml,${svg}`,
+      "./logo.svg?inline": "data:image/svg+xml,%3csvg%20xmlns='http://www.w3.org/2000/svg'/%3e",
+      "./logo.svg?raw": svg,
+      "./logo.svg?url": "<dir>/logo.svg",
+      "./logo.bin": base64,
+      "./logo.bin?inline": `data:application/octet-stream;base64,${base64}`,
+      "./logo.bin?raw": svg,
+      "./logo.bin?url": "<dir>/logo.bin",
+    };
+    expect(
+      await runMain(
+        {
+          "logo.svg": svg,
+          "logo.bin": svg,
+          "main.ts": `
+            const specifiers = ${JSON.stringify(Object.keys(expected))};
+            ${describeDefaults}
+          `,
+        },
+        ["--loader", ".svg:dataurl", "--loader", ".bin:base64", "main.ts"],
+      ),
+    ).toEqual({ printed: expected, stderr: "", exitCode: 0 });
+  });
+
   test("other kinds of files", async () => {
     const expected = {
       "./style.css?raw": ".a { color: red }\n",
@@ -1024,5 +1054,303 @@ describe.concurrent("suffixes of an import path", () => {
     expect(stderr).toContain("ReferenceError: SharedWorker is not defined");
     expect(stderr).toContain(`at new WorkerWrapper (${path.join(String(dir), "echo.ts")}?sharedworker:2:`);
     expect(exitCode).toBe(1);
+  });
+});
+
+// `with { type: "dataurl" }` and `with { type: "base64" }`: the default export is the file as a `data:` URL, or
+// its bytes in base64. `bun build` puts the same strings into a bundle.
+describe.concurrent("dataurl and base64", () => {
+  const png = Buffer.from("89504e470d0a1a0a", "hex");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#f00"/></svg>`;
+
+  async function run(cwd: string, ...args: string[]) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  // At run time one file is one module, whatever type a later import names (oven-sh/bun#19834). So each file here
+  // has one type.
+  test("import, import() and the attribute over the extension", async () => {
+    using dir = tempDir("encoded-loaders", {
+      "hello.txt": "hello\n",
+      "hello.copy.txt": "hello\n",
+      "plain.txt": "hello\n",
+      "pixel.png": png,
+      "pixel.copy.png": png,
+      "empty.txt": "",
+      "empty.copy.txt": "",
+      "entry.ts": /* ts */ `
+        import url from "./hello.txt" with { type: "dataurl" };
+        import base64 from "./hello.copy.txt" with { type: "base64" };
+        import text from "./plain.txt";
+        import pixel from "./pixel.png" with { type: "dataurl" };
+        import emptyUrl from "./empty.txt" with { type: "dataurl" };
+        import emptyBase64 from "./empty.copy.txt" with { type: "base64" };
+        const later = await import("./pixel.copy.png", { with: { type: "base64" } });
+        console.log(JSON.stringify({ url, base64, text, pixel, emptyUrl, emptyBase64, later: later.default }));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir), "entry.ts");
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      url: "data:text/plain;charset=utf-8,hello%0A",
+      base64: "aGVsbG8K",
+      text: "hello\n",
+      pixel: "data:image/png;base64,iVBORw0KGgo=",
+      emptyUrl: "data:text/plain;charset=utf-8,",
+      emptyBase64: "",
+      later: "iVBORw0KGgo=",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test("--loader and bunfig.toml map an extension, and require() gives the string", async () => {
+    const entry = /* js */ `
+      const encoded = require("./data.bin");
+      console.log(JSON.stringify([encoded, require("./data.bin") === encoded]));
+    `;
+    using withFlag = tempDir("encoded-loaders", { "data.bin": Buffer.from([0, 255, 128]), "entry.cjs": entry });
+    using withBunfig = tempDir("encoded-loaders", {
+      "data.bin": svg,
+      "bunfig.toml": `[loader]\n".bin" = "dataurl"\n`,
+      "entry.cjs": entry,
+    });
+    const [flag, bunfig] = await Promise.all([
+      run(String(withFlag), "--loader", ".bin:base64", "entry.cjs"),
+      run(String(withBunfig), "entry.cjs"),
+    ]);
+    expect(flag.stderr).toBe("");
+    expect(JSON.parse(flag.stdout)).toEqual(["AP+A", true]);
+    expect(bunfig.stderr).toBe("");
+    expect(JSON.parse(bunfig.stdout)).toEqual(["data:text/plain;charset=utf-8," + svg.replace("#", "%23"), true]);
+    expect([flag.exitCode, bunfig.exitCode]).toEqual([0, 0]);
+  });
+
+  // Today's answer, and not a rule of the two loaders: at run time a file that an `import` loaded is the namespace
+  // of its module for `require()`, as it is for a file of text. A bundle has the string in both places.
+  test("require() of a file that an import loaded gives the namespace of the module", async () => {
+    using dir = tempDir("encoded-loaders", {
+      "data.bin": "hello",
+      "entry.ts": /* ts */ `
+        import encoded from "./data.bin";
+        console.log(JSON.stringify([encoded, require("./data.bin")]));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir), "--loader", ".bin:base64", "entry.ts");
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual(["aGVsbG8=", { __esModule: true, default: "aGVsbG8=" }]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("the bytes are the file's, and a URL that is not Latin-1 is a string of its characters", async () => {
+    const bom = Buffer.from([0xef, 0xbb, 0xbf, 0x68, 0x69]);
+    const utf16 = Buffer.from([0xff, 0xfe, 0x68, 0x00, 0x69, 0x00]);
+    using dir = tempDir("encoded-loaders", {
+      "bom.txt": bom,
+      "bom.copy.txt": bom,
+      "utf16.txt": utf16,
+      "utf16.copy.txt": utf16,
+      "unicode.txt": "h\u00e9llo \u{1f600}",
+      "entry.ts": /* ts */ `
+        import bomUrl from "./bom.txt" with { type: "dataurl" };
+        import bomBase64 from "./bom.copy.txt" with { type: "base64" };
+        import utf16Url from "./utf16.txt" with { type: "dataurl" };
+        import utf16Base64 from "./utf16.copy.txt" with { type: "base64" };
+        import unicode from "./unicode.txt" with { type: "dataurl" };
+        console.log(JSON.stringify([bomUrl, bomBase64, utf16Url, utf16Base64, unicode]));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir), "entry.ts");
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      "data:text/plain;charset=utf-8,\ufeffhi",
+      "77u/aGk=",
+      "data:text/plain;charset=utf-8;base64,//5oAGkA",
+      "//5oAGkA",
+      "data:text/plain;charset=utf-8,h\u00e9llo \u{1f600}",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  // The loader takes the type and the body of the URL, whatever the type is.
+  test("a data: specifier gives a URL of its type and body, or its body in base64", async () => {
+    using dir = tempDir("encoded-loaders", {
+      "entry.ts": /* ts */ `
+        import url from "data:text/csv;base64,YSxi" with { type: "dataurl" };
+        import code from "data:text/javascript,export default 42" with { type: "dataurl" };
+        import png from "data:image/png;base64,iVBORw0KGgo=" with { type: "dataurl" };
+        import base64 from "data:text/csv,a,b%20c" with { type: "base64" };
+        console.log(JSON.stringify([url, code, png, base64]));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir), "entry.ts");
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      "data:text/csv,a,b",
+      "data:text/javascript,export default 42",
+      "data:image/png;base64,iVBORw0KGgo=",
+      "YSxiIGM=",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a data: URL that cannot be decoded is an error of the import", async () => {
+    using dir = tempDir("encoded-loaders", {
+      "entry.ts": /* ts */ `
+        try {
+          await import("data:text/csv;base64,%%%", { with: { type: "base64" } });
+        } catch (error) {
+          console.log(error.message);
+        }
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir), "entry.ts");
+    expect(stderr).toBe("");
+    expect(stdout).toBe(`Base64DecodeError decoding data "data:text/csv;base64,%%%"\n`);
+    expect(exitCode).toBe(0);
+  });
+
+  // The name of a loader as an extension does not ask for it. Such a file holds the encoding already, and is a
+  // file for an import and for require(), as before.
+  test("a file named cert.base64 or icon.dataurl is not encoded", async () => {
+    using dir = tempDir("encoded-loaders", {
+      "cert.base64": "aGVsbG8=",
+      "icon.dataurl": "data:text/plain,hi",
+      "required.base64": "aGVsbG8=",
+      "required.dataurl": "data:text/plain,hi",
+      "entry.ts": /* ts */ `
+        import cert from "./cert.base64";
+        import icon from "./icon.dataurl";
+        const required = [require("./required.base64"), require("./required.dataurl")];
+        console.log(JSON.stringify([cert, icon, ...required].map(value => require("path").basename(value))));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir), "entry.ts");
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual(["cert.base64", "icon.dataurl", "required.base64", "required.dataurl"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a named import is refused", async () => {
+    using dir = tempDir("encoded-loaders", {
+      "hello.txt": "hello",
+      "entry.ts": /* ts */ `
+        import { length } from "./hello.txt" with { type: "base64" };
+        console.log(length);
+      `,
+    });
+    const { stderr, exitCode } = await run(String(dir), path.join(String(dir), "entry.ts"));
+    expect(stderr).toContain(`The "base64" loader only supports the "default" import`);
+    expect(exitCode).not.toBe(0);
+  });
+
+  test("a runtime plugin can answer with the loaders, and with contents alone under the attribute", async () => {
+    using dir = tempDir("encoded-loaders", {
+      "entry.ts": /* ts */ `
+        Bun.plugin({
+          name: "encoded",
+          setup(build) {
+            build.onLoad({ filter: /^named:/, namespace: "virtual" }, ({ path }) => ({
+              contents: path.endsWith(".png") ? new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) : "a#b",
+              loader: path.slice(6, path.indexOf("/")),
+            }));
+            build.onLoad({ filter: /^unnamed$/, namespace: "virtual" }, () => ({ contents: "a#b" }));
+          },
+        });
+        const read = async (specifier, options) => (await import(specifier, options)).default;
+        console.log(JSON.stringify([
+          await read("virtual:named:dataurl/a.txt"),
+          await read("virtual:named:dataurl/a.png"),
+          await read("virtual:named:base64/a.txt"),
+          require("virtual:named:base64/b.txt"),
+          await read("virtual:unnamed", { with: { type: "dataurl" } }),
+        ]));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir), "entry.ts");
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      "data:text/plain;charset=utf-8,a%23b",
+      "data:image/png;base64,iVBORw0KGgo=",
+      "YSNi",
+      "YSNi",
+      "data:text/plain;charset=utf-8,a%23b",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  // [file, contents, `dataurl`, `base64`]
+  const files: [string, Buffer, string, string][] = [
+    ["empty.txt", Buffer.alloc(0), "data:text/plain;charset=utf-8,", ""],
+    ["lines.txt", Buffer.from("a\r\nb#c\n"), "data:text/plain;charset=utf-8,a%0D%0Ab%23c%0A", "YQ0KYiNjCg=="],
+    ["lf5.txt", Buffer.from("\n\n\n\n\n"), "data:text/plain;charset=utf-8;base64,CgoKCgo=", "CgoKCgo="],
+    ["bom.txt", Buffer.from([0xef, 0xbb, 0xbf, 0x68, 0x69]), "data:text/plain;charset=utf-8,\ufeffhi", "77u/aGk="],
+    ["not-utf8.txt", Buffer.from([0x61, 0xff]), "data:text/plain;charset=utf-8;base64,Yf8=", "Yf8="],
+    ["unicode.txt", Buffer.from("h\u00e9llo"), "data:text/plain;charset=utf-8,h\u00e9llo", "aMOpbGxv"],
+    [
+      "logo.svg",
+      Buffer.from(svg),
+      "data:image/svg+xml," + svg.replace("#", "%23"),
+      Buffer.from(svg).toString("base64"),
+    ],
+    ["pixel.png", png, "data:image/png;base64,iVBORw0KGgo=", "iVBORw0KGgo="],
+    ["image.bin", png, "data:image/png;base64,iVBORw0KGgo=", "iVBORw0KGgo="],
+    ["text.custom", Buffer.from("just text "), "data:text/plain;charset=utf-8,just text%20", "anVzdCB0ZXh0IA=="],
+    ["binary.custom", Buffer.from([0, 1, 2, 3]), "data:application/octet-stream,%00%01%02%03", "AAECAw=="],
+    ["table.csv", Buffer.from("a,b"), "data:text/csv;charset=utf-8,a,b", "YSxi"],
+    ["nul.txt", Buffer.from("a\0b"), "data:text/plain;charset=utf-8,a%00b", "YQBi"],
+  ];
+
+  // Each way a module can come to be gives one string for one file.
+  test.each([
+    ["dataurl", 2],
+    ["base64", 3],
+  ] as const)("every producer makes the same %s module of a file", async (type, column) => {
+    const names = files.map(([name]) => name);
+    const imports = (specifier: (name: string) => string, attribute: string) =>
+      names.map((name, i) => `import file${i} from ${JSON.stringify(specifier(name))}${attribute};`).join("\n") +
+      `\nconsole.log(JSON.stringify([${names.map((_, i) => `file${i}`)}]));\n`;
+    const plugin = /* ts */ `
+      const plugin = {
+        name: "files",
+        setup(build) {
+          build.onResolve({ filter: /^plugin:/ }, args => ({ path: require("path").resolve(args.path.slice(7)), namespace: "plugin" }));
+          build.onLoad({ filter: /.*/, namespace: "plugin" }, args => ({ contents: require("fs").readFileSync(args.path), loader: ${JSON.stringify(type)} }));
+        },
+      };
+    `;
+    using dir = tempDir("encoded-loaders-producers", {
+      ...Object.fromEntries(files.map(([name, contents]) => [name, contents])),
+      "imports.ts": imports(name => "./" + name, ` with { type: ${JSON.stringify(type)} }`),
+      "requires.cjs": `console.log(JSON.stringify(${JSON.stringify(names)}.map(name => require("./" + name))));`,
+      "through-plugin.ts": imports(name => "plugin:" + name, ""),
+      "runtime-plugin.ts": plugin + `Bun.plugin(plugin);\nawait import("./through-plugin.ts");\n`,
+      "build-plugin.ts":
+        plugin +
+        `const built = await Bun.build({ entrypoints: ["./through-plugin.ts"], target: "bun", plugins: [plugin] });\n` +
+        `await Bun.write("built-with-plugin.js", built.outputs[0]);\n`,
+      "read-transpiled.ts": `console.log(JSON.stringify(await Promise.all(${JSON.stringify(names)}.map(async name => (await import("./transpiled/" + name.replace(/\\.[^.]+$/, "") + ".js")).default))));`,
+    });
+    const cwd = String(dir);
+    const loaders = [...new Set(names.map(name => path.extname(name)))].flatMap(extension => [
+      "--loader",
+      `${extension}:${type}`,
+    ]);
+    const expected = files.map(file => file[column]);
+
+    const results = await Promise.all([
+      run(cwd, "imports.ts"),
+      run(cwd, ...loaders, "requires.cjs"),
+      run(cwd, "runtime-plugin.ts"),
+      run(cwd, "build", "imports.ts", "--target=bun", "--outfile=bundled.js").then(() => run(cwd, "bundled.js")),
+      run(cwd, "build-plugin.ts").then(() => run(cwd, "built-with-plugin.js")),
+      run(cwd, "build", "--no-bundle", ...loaders, ...names.map(name => "./" + name), "--outdir=transpiled").then(() =>
+        run(cwd, "read-transpiled.ts"),
+      ),
+    ]);
+    expect(
+      results.map(({ stdout, stderr, exitCode }) => ({ produced: stdout && JSON.parse(stdout), stderr, exitCode })),
+    ).toEqual(results.map(() => ({ produced: expected, stderr: "", exitCode: 0 })));
   });
 });

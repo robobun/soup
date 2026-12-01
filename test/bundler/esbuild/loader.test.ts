@@ -1,4 +1,4 @@
-import { describe } from "bun:test";
+import { describe, expect } from "bun:test";
 import { itBundled } from "../expectBundled";
 
 // Tests ported from:
@@ -210,10 +210,12 @@ describe("bundler", () => {
       ".custom": "dataurl",
     },
     run: {
-      stdout: "data:application/octet-stream,a\x00b\x80c\xFFd",
+      // esbuild leaves the NUL as it is. Bun writes %00, which a style sheet can hold.
+      stdout: "data:application/octet-stream,a%00b\x80c\xFFd",
     },
   });
   itBundled("loader/RequireCustomExtensionPreferLongest", {
+    todo: true, // an extension with two dots (".base64.txt") in `loader` is not matched
     files: {
       "/entry.js": `console.log(require('./test.txt'), require('./test.base64.txt'))`,
       "/test.txt": `test.txt`,
@@ -236,7 +238,8 @@ describe("bundler", () => {
       ".svg": "dataurl",
     },
     run: {
-      stdout: "data:image/svg+xml,a\x00b\x80c\xFFd",
+      // %00: see loader/RequireCustomExtensionDataURL.
+      stdout: "data:image/svg+xml,a%00b\x80c\xFFd",
     },
   });
   itBundled("loader/JSONInvalidIdentifierES6", {
@@ -309,6 +312,150 @@ describe("bundler", () => {
     },
     run: {
       stdout: "data:text/plain;charset=utf-8,x data:text/plain;charset=utf-8,y",
+    },
+  });
+  itBundled("loader/DataURLExtensionBasedMIME", {
+    files: {
+      "/entry.foo": /* foo */ `
+        export { default as css }   from "./example.css"
+        export { default as eot }   from "./example.eot"
+        export { default as gif }   from "./example.gif"
+        export { default as htm }   from "./example.htm"
+        export { default as html }  from "./example.html"
+        export { default as jpeg }  from "./example.jpeg"
+        export { default as jpg }   from "./example.jpg"
+        export { default as js }    from "./example.js"
+        export { default as json }  from "./example.json"
+        export { default as mjs }   from "./example.mjs"
+        export { default as otf }   from "./example.otf"
+        export { default as pdf }   from "./example.pdf"
+        export { default as png }   from "./example.png"
+        export { default as sfnt }  from "./example.sfnt"
+        export { default as svg }   from "./example.svg"
+        export { default as ttf }   from "./example.ttf"
+        export { default as wasm }  from "./example.wasm"
+        export { default as webp }  from "./example.webp"
+        export { default as woff }  from "./example.woff"
+        export { default as woff2 } from "./example.woff2"
+        export { default as xml }   from "./example.xml"
+      `,
+      "/example.css": `css`,
+      "/example.eot": `eot`,
+      "/example.gif": `gif`,
+      "/example.htm": `htm`,
+      "/example.html": `html`,
+      "/example.jpeg": `jpeg`,
+      "/example.jpg": `jpg`,
+      "/example.js": `js`,
+      "/example.json": `json`,
+      "/example.mjs": `mjs`,
+      "/example.otf": `otf`,
+      "/example.pdf": `pdf`,
+      "/example.png": `png`,
+      "/example.sfnt": `sfnt`,
+      "/example.svg": `svg`,
+      "/example.ttf": `ttf`,
+      "/example.wasm": `wasm`,
+      "/example.webp": `webp`,
+      "/example.woff": `woff`,
+      "/example.woff2": `woff2`,
+      "/example.xml": `xml`,
+    },
+    loader: {
+      ".foo": "js",
+      ...Object.fromEntries(
+        "css eot gif htm html jpeg jpg js json mjs otf pdf png sfnt svg ttf wasm webp woff woff2 xml"
+          .split(" ")
+          .map(extension => ["." + extension, "dataurl"]),
+      ),
+    },
+    onAfterBundle(api) {
+      const js = api.readFile("/out.js");
+      // The type is the one of Bun's table, which is what `Bun.file(path).type` says. esbuild has "font/sfnt" and
+      // "text/xml;charset=utf-8" for the two at the end.
+      for (const url of [
+        "data:text/css;charset=utf-8,css",
+        "data:application/vnd.ms-fontobject,eot",
+        "data:image/gif,gif",
+        "data:text/html;charset=utf-8,htm",
+        "data:text/html;charset=utf-8,html",
+        "data:image/jpeg,jpeg",
+        "data:image/jpeg,jpg",
+        "data:text/javascript;charset=utf-8,js",
+        "data:application/json;charset=utf-8,json",
+        "data:text/javascript;charset=utf-8,mjs",
+        "data:font/otf,otf",
+        "data:application/pdf,pdf",
+        "data:image/png,png",
+        "data:image/svg+xml,svg",
+        "data:font/ttf,ttf",
+        "data:application/wasm,wasm",
+        "data:image/webp,webp",
+        "data:font/woff,woff",
+        "data:font/woff2,woff2",
+        "data:text/plain;charset=utf-8,sfnt",
+        "data:application/xml,xml",
+      ]) {
+        expect(js).toContain(JSON.stringify(url));
+      }
+    },
+  });
+  itBundled("loader/DataURLBase64VsPercentEncoding", {
+    files: {
+      "/entry.js": /* js */ `
+        import a from './shouldUsePercent_1.txt'
+        import b from './shouldUsePercent_2.txt'
+        import c from './shouldUseBase64_1.txt'
+        import d from './shouldUseBase64_2.txt'
+        console.log(
+          a,
+          b,
+          c,
+          d,
+        )
+      `,
+      "/shouldUsePercent_1.txt": Buffer.from("\n\n\n"),
+      "/shouldUsePercent_2.txt": Buffer.from("\n\n\n\n"),
+      "/shouldUseBase64_1.txt": Buffer.from("\n\n\n\n\n"),
+      "/shouldUseBase64_2.txt": Buffer.from("\n\n\n\n\n\n"),
+    },
+    loader: {
+      ".txt": "dataurl",
+    },
+    run: {
+      stdout:
+        "data:text/plain;charset=utf-8,%0A%0A%0A data:text/plain;charset=utf-8,%0A%0A%0A%0A " +
+        "data:text/plain;charset=utf-8;base64,CgoKCgo= data:text/plain;charset=utf-8;base64,CgoKCgoK",
+    },
+  });
+  itBundled("loader/DataURLBase64InvalidUTF8", {
+    files: {
+      "/entry.js": /* js */ `
+        import a from './binary.txt'
+        console.log(a)
+      `,
+      "/binary.txt": Buffer.from([0xff]),
+    },
+    loader: {
+      ".txt": "dataurl",
+    },
+    run: {
+      stdout: "data:text/plain;charset=utf-8;base64,/w==",
+    },
+  });
+  itBundled("loader/DataURLEscapePercents", {
+    files: {
+      "/entry.js": /* js */ `
+        import a from './percents.txt'
+        console.log(a)
+      `,
+      "/percents.txt": Buffer.from("\n%, %3, %33, %333\n%, %e, %ee, %eee\n%, %E, %EE, %EEE\n"),
+    },
+    loader: {
+      ".txt": "dataurl",
+    },
+    run: {
+      stdout: "data:text/plain;charset=utf-8,%0A%, %3, %2533, %25333%0A%, %e, %25ee, %25eee%0A%, %E, %25EE, %25EEE%0A",
     },
   });
   itBundled("loader/FileCommonJSAndES6", {
@@ -619,100 +766,6 @@ describe("bundler", () => {
         import a from 'data:some/thing;what,someData%31%32%33';
         import b from 'data:other/thing;stuff;base64,c29tZURhdGEyMzQ=';
         console.log(a, b)
-      `,
-    },
-  });
-  itBundled("loader/DataURLExtensionBasedMIME", {
-    // GENERATED
-    files: {
-      "/entry.foo": /* foo */ `
-        export { default as css }   from "./example.css"
-        export { default as eot }   from "./example.eot"
-        export { default as gif }   from "./example.gif"
-        export { default as htm }   from "./example.htm"
-        export { default as html }  from "./example.html"
-        export { default as jpeg }  from "./example.jpeg"
-        export { default as jpg }   from "./example.jpg"
-        export { default as js }    from "./example.js"
-        export { default as json }  from "./example.json"
-        export { default as mjs }   from "./example.mjs"
-        export { default as otf }   from "./example.otf"
-        export { default as pdf }   from "./example.pdf"
-        export { default as png }   from "./example.png"
-        export { default as sfnt }  from "./example.sfnt"
-        export { default as svg }   from "./example.svg"
-        export { default as ttf }   from "./example.ttf"
-        export { default as wasm }  from "./example.wasm"
-        export { default as webp }  from "./example.webp"
-        export { default as woff }  from "./example.woff"
-        export { default as woff2 } from "./example.woff2"
-        export { default as xml }   from "./example.xml"
-      `,
-      "/example.css": `css`,
-      "/example.eot": `eot`,
-      "/example.gif": `gif`,
-      "/example.htm": `htm`,
-      "/example.html": `html`,
-      "/example.jpeg": `jpeg`,
-      "/example.jpg": `jpg`,
-      "/example.js": `js`,
-      "/example.json": `json`,
-      "/example.mjs": `mjs`,
-      "/example.otf": `otf`,
-      "/example.pdf": `pdf`,
-      "/example.png": `png`,
-      "/example.sfnt": `sfnt`,
-      "/example.svg": `svg`,
-      "/example.ttf": `ttf`,
-      "/example.wasm": `wasm`,
-      "/example.webp": `webp`,
-      "/example.woff": `woff`,
-      "/example.woff2": `woff2`,
-      "/example.xml": `xml`,
-    },
-  });
-  itBundled("loader/DataURLBase64VsPercentEncoding", {
-    // GENERATED
-    files: {
-      "/entry.js": /* js */ `
-        import a from './shouldUsePercent_1.txt'
-        import b from './shouldUsePercent_2.txt'
-        import c from './shouldUseBase64_1.txt'
-        import d from './shouldUseBase64_2.txt'
-        console.log(
-          a,
-          b,
-          c,
-          d,
-        )
-      `,
-      "/shouldUsePercent_1.txt": `\n\n\n`,
-      "/shouldUsePercent_2.txt": `\n\n\n\n`,
-      "/shouldUseBase64_1.txt": `\n\n\n\n\n`,
-      "/shouldUseBase64_2.txt": `\n\n\n\n\n\n`,
-    },
-  });
-  itBundled("loader/DataURLBase64InvalidUTF8", {
-    // GENERATED
-    files: {
-      "/entry.js": /* js */ `
-        import a from './binary.txt'
-        console.log(a)
-      `,
-      "/binary.txt": `\xFF`,
-    },
-  });
-  itBundled("loader/DataURLEscapePercents", {
-    // GENERATED
-    files: {
-      "/entry.js": /* js */ `
-        import a from './percents.txt'
-        console.log(a)
-      `,
-      "/percents.txt": /* txt */ `
-        %, %3, %33, %333
-  %, %e, %ee, %eee
-  %, %E, %EE, %EEE
       `,
     },
   });

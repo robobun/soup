@@ -330,6 +330,32 @@ describe("bundler", () => {
     run: { stdout: JSON.stringify({ server: "client sees the text", clientHasLiteral: true, clientHasBunfs: false }) },
   });
 
+  // `dataurl` and `base64` modules are strings of the bundle, so the executable runs where the files are not.
+  itBundled("compile/DataurlAndBase64Import", {
+    compile: true,
+    loader: { ".bin": "base64" },
+    files: {
+      "/entry.ts": /* js */ `
+        import url from "./logo.svg" with { type: "dataurl" };
+        import base64 from "./data.bin";
+        console.log(JSON.stringify([url, base64, require("./data.bin")]));
+      `,
+      "/logo.svg": Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#f00"/></svg>`),
+      "/data.bin": Buffer.from([0, 255, 128]),
+    },
+    onAfterBundle(api) {
+      rmSync(join(api.root, "logo.svg"));
+      rmSync(join(api.root, "data.bin"));
+    },
+    run: {
+      stdout: JSON.stringify([
+        `data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect fill="%23f00"/></svg>`,
+        "AP+A",
+        "AP+A",
+      ]),
+    },
+  });
+
   // A `with { type: "bytes" }` import in a compiled executable embeds the file
   // as it is and the module's default export is a Uint8Array over a copy of
   // it: no base64 in the bundle, nothing to decode at startup. `require()` and

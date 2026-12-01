@@ -146,7 +146,7 @@ pub fn loader_named_by_path<E: AsRef<[u8]>>(table: &[(E, Loader)], path: &[u8]) 
     let place = table.binary_search_by(|(other, _)| compare_bytes(other.as_ref(), extension));
     let found = match place {
         Ok(index) => Some(table[index].1),
-        Err(_) => Loader::from_string(extension),
+        Err(_) => Loader::from_extension(extension),
     };
     let may_be_jsonc = matches!(found, None | Some(Loader::Json));
     match may_be_jsonc && is_jsonc_file_name(PathName::init(path).filename) {
@@ -262,8 +262,13 @@ pub fn places_of_form(
     type_attribute: &[u8],
     loaders_given_to_build: &[u8],
 ) -> Option<PlacesOfForm> {
-    let has_form =
-        |it: Loader| parses_text_as_data(it) || it == Loader::Sqlite || it == Loader::File;
+    let has_form = |it: Loader| {
+        parses_text_as_data(it)
+            || matches!(
+                it,
+                Loader::Sqlite | Loader::File | Loader::Dataurl | Loader::Base64
+            )
+    };
     let loader = Loader::from_string(type_attribute)?;
     if is_code(loader) {
         let found = find_form_in_build(loaders_given_to_build, &path_of_form(path, loader))?;

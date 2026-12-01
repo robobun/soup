@@ -1329,6 +1329,56 @@ body {
     },
   });
 
+  // The same with an extension that has the `dataurl` or the `base64` loader: the tag copies the file, and the script
+  // and the style sheet of the page have it as a `data:` URL or in base64.
+  for (const loader of ["dataurl", "base64"] as const) {
+    itBundled(`html/tag-copies-a-file-that-has-the-${loader}-loader`, {
+      outdir: "out/",
+      loader: { ".svg": loader },
+      files: {
+        "/index.html": `
+<!DOCTYPE html>
+<html>
+  <head>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <img src="./logo.svg" />
+    <script src="./app.js"></script>
+  </body>
+</html>`,
+        "/logo.svg": `<svg xmlns="http://www.w3.org/2000/svg"/>`,
+        "/styles.css": `.logo { background: url(./logo.svg); }`,
+        "/app.js": /* js */ `
+          import logo from "./logo.svg";
+          console.log(logo);
+        `,
+      },
+      entryPoints: ["/index.html"],
+      onAfterBundle(api) {
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg"/>`;
+        const base64 = Buffer.from(svg).toString("base64");
+        const html = api.readFile("out/index.html");
+
+        const copied = html.match(/<img src="(?:\.\/|\/)?(logo-[a-zA-Z0-9]+\.svg)"/);
+        expect(copied).not.toBeNull();
+        expect(api.readFile("out/" + copied![1])).toBe(svg);
+
+        const js = api.readFile("out/" + html.match(/src="(?:\.\/|\/)?([^"]+\.js)"/)![1]);
+        const css = api.readFile("out/" + html.match(/href="(?:\.\/|\/)?([^"]+\.css)"/)![1]);
+        expect(js).toContain(
+          loader === "dataurl" ? `'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>'` : `"${base64}"`,
+        );
+        expect(css).toContain(
+          loader === "dataurl"
+            ? `url("data:image/svg+xml,<svg xmlns=\\"http://www.w3.org/2000/svg\\"/>")`
+            : `url("data:image/svg+xml;base64,${base64}")`,
+        );
+        expect(js + css).not.toContain(copied![1]);
+      },
+    });
+  }
+
   // Test that other non-JS/CSS file types referenced via URL imports are copied as assets
   itBundled("html/xml-asset", {
     outdir: "out/",

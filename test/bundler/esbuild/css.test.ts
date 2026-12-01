@@ -1090,30 +1090,28 @@ a {
     },
   });
 
-  // We don't support dataurl rn
-  //   itBundled("css/DataURLImportURLInCSS", {
-  //     outfile: "/out.css",
-  //     // GENERATED
-  //     files: {
-  //       "/entry.css": /* css */ `
-  //         a {
-  //           background: url(./example.png);
-  //         }
-  //       `,
-  //       "/example.png": new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-  //     },
-  //     loader: {
-  //       ".png": "dataurl",
-  //     },
-  //     onAfterBundle(api) {
-  //       api.expectFile("/out.css").toEqualIgnoringWhitespace(/* css */ `
-  // /* entry.css */
-  // a {
-  //   background: url("data:image/png;base64,iVBORw0KGgo=");
-  // }
-  // `);
-  //     },
-  //   });
+  itBundled("css/DataURLImportURLInCSS", {
+    outfile: "/out.css",
+    files: {
+      "/entry.css": /* css */ `
+        a {
+          background: url(./example.png);
+        }
+      `,
+      "/example.png": new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    },
+    loader: {
+      ".png": "dataurl",
+    },
+    onAfterBundle(api) {
+      api.expectFile("/out.css").toEqualIgnoringWhitespace(/* css */ `
+/* entry.css */
+a {
+  background: url("data:image/png;base64,iVBORw0KGgo=");
+}
+`);
+    },
+  });
 
   // We don't support binary loader rn
   //   itBundled("css/BinaryImportURLInCSS", {
@@ -1137,19 +1135,28 @@ a {
   //     },
   //   });
 
-  // We don't support base64 loader rn
-  // itBundled("css/Base64ImportURLInCSS", {
-
-  //   // GENERATED
-  //   files: {
-  //     "/entry.css": /* css */ `
-  //       a {
-  //         background: url(./example.png);
-  //       }
-  //     `,
-  //     "/example.png": `\x89\x50\x4E\x47\x0D\x0A\x1A\x0A`,
-  //   },
-  // });
+  itBundled("css/Base64ImportURLInCSS", {
+    outfile: "/out.css",
+    files: {
+      "/entry.css": /* css */ `
+        a {
+          background: url(./example.png);
+        }
+      `,
+      "/example.png": new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    },
+    loader: {
+      ".png": "base64",
+    },
+    onAfterBundle(api) {
+      api.expectFile("/out.css").toEqualIgnoringWhitespace(/* css */ `
+/* entry.css */
+a {
+  background: url("data:image/png;base64,iVBORw0KGgo=");
+}
+`);
+    },
+  });
 
   itBundled("css/FileImportURLInCSS", {
     files: {

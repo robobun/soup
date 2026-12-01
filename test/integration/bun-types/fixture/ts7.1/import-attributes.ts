@@ -18,6 +18,11 @@ expectType(bytes).is<Uint8Array<ArrayBuffer>>();
 const lazyBytes = await import("./model.onnx", { with: { type: "bytes" } });
 expectType(lazyBytes.default).is<Uint8Array<ArrayBuffer>>();
 
+import dataUrl from "./logo.svg" with { type: "dataurl" };
+expectType(dataUrl).is<string>();
+const lazyBase64 = await import("./logo.svg", { with: { type: "base64" } });
+expectType(lazyBase64.default).is<string>();
+
 import md from "./notes.txt" with { type: "md" };
 expectType(md).is<string>();
 
