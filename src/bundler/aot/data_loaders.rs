@@ -7,6 +7,7 @@ use bun_aot::diagnostics::log_diagnostic;
 use bun_aot::load::source_provider::{DataFailure, SourceFile, is_short_blank_text};
 use bun_ast::{Expr, Loader, Loc, Log, Source};
 use bun_core::strings;
+use bun_resolver::data_url::FileEncoding;
 use bun_sema::atom::Interner;
 use bun_sema::hir_from_data::{DataModule, DataValue, DatabasePlace};
 
@@ -63,9 +64,16 @@ pub(crate) fn parse_data<'s>(
                 Err(DataFailure::InvalidText)
             }
         },
-        Loader::Dataurl | Loader::Base64 | Loader::Bunsh => {
-            Ok(create_string_module(b"", arena, atoms))
+        Loader::Dataurl | Loader::Base64 => {
+            let encoding = FileEncoding::module(file.loader, file.path, file.contents);
+            let mut text = vec![0; encoding.len()];
+            encoding.write(&mut text);
+            // Marked, as the module of the runtime is (`ExportDefaultObject`).
+            Ok(DataModule::MarkedDefault(
+                arena.alloc(DataValue::String(atoms.intern(&text))),
+            ))
         }
+        Loader::Bunsh => Ok(create_string_module(b"", arena, atoms)),
         Loader::Css if css_modules::is_module_path(file.path) => Ok(DataModule::Value {
             default: css_modules::exported_names(context, file, arena, atoms, log)?,
             exports_keys: true,
@@ -467,9 +475,59 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn unimplemented_loaders_are_empty_strings() {
-        for loader in [Loader::Dataurl, Loader::Base64, Loader::Bunsh] {
-            assert_string_module(loader, b"contents", b"");
+    fn unimplemented_loader_is_an_empty_string() {
+        assert_string_module(Loader::Bunsh, b"contents", b"");
+    }
+
+    /// The strings of `get_ast` in ParseTask.rs for the same files.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn file_is_encoded_as_the_bundler_encodes_it() {
+        let png: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        for (path, loader, contents, expected) in [
+            (
+                &b"/project/a.txt"[..],
+                Loader::Dataurl,
+                &b"a#b\n"[..],
+                &b"data:text/plain;charset=utf-8,a%23b%0A"[..],
+            ),
+            (
+                b"/project/a.txt",
+                Loader::Dataurl,
+                b"",
+                b"data:text/plain;charset=utf-8,",
+            ),
+            (
+                b"/project/a.png",
+                Loader::Dataurl,
+                png,
+                b"data:image/png;base64,iVBORw0KGgo=",
+            ),
+            (
+                b"/project/a.bin",
+                Loader::Dataurl,
+                png,
+                b"data:image/png;base64,iVBORw0KGgo=",
+            ),
+            (
+                b"/project/a.bin",
+                Loader::Dataurl,
+                b"\xff",
+                b"data:text/plain;charset=utf-8;base64,/w==",
+            ),
+            (b"/project/a.png", Loader::Base64, png, b"iVBORw0KGgo="),
+            (
+                b"/project/a.txt",
+                Loader::Base64,
+                b"\xef\xbb\xbfhi",
+                b"77u/aGk=",
+            ),
+            (b"/project/a.txt", Loader::Base64, b"", b""),
+        ] {
+            load_at(path, loader, contents, |outcome| {
+                let text = DataValue::String(outcome.atoms.intern(expected));
+                assert_eq!(outcome.result.unwrap(), DataModule::MarkedDefault(&text));
+            });
         }
     }
 

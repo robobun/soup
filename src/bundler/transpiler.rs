@@ -1831,10 +1831,24 @@ fn parse_text_loader<'a>(
     source_backing: resolver::cache::Contents,
     arena: &'a Arena,
 ) -> Option<ParseResult<'a>> {
-    let expr = bun_ast::Expr::init(
-        bun_ast::E::EString::init(&source.contents),
-        bun_ast::Loc::EMPTY,
-    );
+    Some(export_default_string(
+        &source.contents,
+        source,
+        loader,
+        source_backing,
+        arena,
+    ))
+}
+
+/// A module that is `export default "<text>"`.
+fn export_default_string<'a>(
+    text: &[u8],
+    source: &bun_ast::Source<'a>,
+    loader: options::Loader,
+    source_backing: resolver::cache::Contents,
+    arena: &'a Arena,
+) -> ParseResult<'a> {
+    let expr = bun_ast::Expr::init(bun_ast::E::EString::init(text), bun_ast::Loc::EMPTY);
     let stmt = bun_ast::Stmt::alloc(
         bun_ast::S::ExportDefault {
             value: bun_ast::StmtOrExpr::Expr(expr),
@@ -1851,14 +1865,14 @@ fn parse_text_loader<'a>(
         ..Default::default()
     }]);
 
-    return Some(ParseResult {
+    ParseResult {
         ast: bun_ast::Ast::from_parts(parts, arena),
         source: source.clone(),
         loader,
         already_bundled: AlreadyBundled::None,
         empty: false,
         source_contents_backing: source_backing,
-    });
+    }
 }
 
 #[cold]
@@ -2669,15 +2683,11 @@ impl<'a> Transpiler<'a> {
                 };
             }
             options::Loader::Dataurl | options::Loader::Base64 => {
-                self.log_mut().add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "loader \"{}\" is not supported with --no-bundle",
-                        <&'static str>::from(loader),
-                    ),
-                );
-                return Ok(None);
+                let Some(bytes) = self.build_encoded_file_output(file_path_text, loader)? else {
+                    return Ok(None);
+                };
+                output_file.size = bytes.len();
+                output_file.value = crate::output_file::Value::Buffer { bytes };
             }
             options::Loader::Css => {
                 match self.build_css_output(
@@ -2891,6 +2901,49 @@ impl<'a> Transpiler<'a> {
         Some(crate::output_file::Value::Buffer {
             bytes: code.into_boxed_slice(),
         })
+    }
+
+    /// `bun build --no-bundle` of a file with the `dataurl` or the `base64` loader: `export default "<the file,
+    /// encoded>"`, the string that the bundler and the runtime make of the same bytes. `None`: the error is logged.
+    #[cold]
+    #[inline(never)]
+    fn build_encoded_file_output(
+        &mut self,
+        file_path_text: &'static [u8],
+        loader: options::Loader,
+    ) -> crate::Result<Option<Box<[u8]>>> {
+        use bun_resolver::data_url::FileEncoding;
+        let bytes = match bun_sys::File::read_from(FD::cwd(), file_path_text) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.log_mut().add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "{} reading \"{}\"",
+                        bstr::BStr::new(err.name()),
+                        bstr::BStr::new(file_path_text),
+                    ),
+                );
+                return Ok(None);
+            }
+        };
+        let encoding = FileEncoding::module(loader, file_path_text, &bytes);
+        let arena: &Arena = self.arena;
+        let text: &mut [u8] = arena.alloc_slice_fill_copy(encoding.len(), 0u8);
+        encoding.write(text);
+        let source = bun_ast::Source::init_path_string(file_path_text, b"");
+        let module = export_default_string(text, &source, loader, Default::default(), arena);
+
+        let mut writer = js_printer::BufferPrinter::init(js_printer::BufferWriter::init());
+        let format = match self.options.target {
+            options::Target::Browser | options::Target::Node => js_printer::Format::Esm,
+            options::Target::Bun
+            | options::Target::BunMacro
+            | options::Target::ServerComponentsSsr => js_printer::Format::EsmAscii,
+        };
+        self.print(arena, module, &mut writer, format)?;
+        Ok(Some(writer.ctx.written().to_vec().into_boxed_slice()))
     }
 
     /// Cold path: `bun build` of a non-JS asset copied verbatim (`.html`,

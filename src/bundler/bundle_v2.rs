@@ -5496,7 +5496,11 @@ pub mod bv2_impl {
                 let decoded: &'static [u8] =
                     unsafe { bun_ptr::detach_lifetime_ref::<[u8]>(self.free_list.last().unwrap()) };
                 parse.contents_or_fd = parse_task::ContentsOrFd::Contents(decoded);
-                parse.loader = Some(data_url.loader().or(parse.loader).unwrap_or(Loader::File));
+                // `with { type: "dataurl" }` and `with { type: "base64" }` take the body of a URL of any type.
+                parse.loader = Some(match parse.loader {
+                    Some(written @ (Loader::Dataurl | Loader::Base64)) => written,
+                    written => data_url.loader().or(written).unwrap_or(Loader::File),
+                });
             }
 
             Some(parse)

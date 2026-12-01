@@ -31,6 +31,23 @@ declare module "*" with { type: "bytes" } {
   export = bytes;
 }
 
+declare module "*" with { type: "dataurl" } {
+  /**
+   * The file as a `data:` URL, with the MIME type of its extension. The runtime
+   * and `bun build` make the same URL of the same file.
+   */
+  var url: string;
+  export = url;
+}
+
+declare module "*" with { type: "base64" } {
+  /**
+   * The bytes of the file in base64.
+   */
+  var base64: string;
+  export = base64;
+}
+
 declare module "*" with { type: "file" } {
   /**
    * The path to the file. At runtime this is the absolute path on disk. In a

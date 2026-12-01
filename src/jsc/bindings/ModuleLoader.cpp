@@ -350,6 +350,10 @@ static OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject
                     loader = BunLoaderTypeText;
                 } else if (loaderString == "css"_s) {
                     loader = BunLoaderTypeCSS;
+                } else if (loaderString == "base64"_s) {
+                    loader = BunLoaderTypeBase64;
+                } else if (loaderString == "dataurl"_s) {
+                    loader = BunLoaderTypeDataURL;
                 } else if (loaderString == "bytes"_s) {
                     loader = BunLoaderTypeBytes;
                 }
@@ -358,7 +362,7 @@ static OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject
     }
 
     if (loader == BunLoaderTypeNone) [[unlikely]] {
-        throwException(globalObject, scope, createError(globalObject, "Expected loader to be one of \"js\", \"jsx\", \"object\", \"ts\", \"tsx\", \"json\", \"jsonc\", \"json5\", \"toml\", \"yaml\", \"xml\", \"text\", \"md\", \"css\", or \"bytes\""_s));
+        throwException(globalObject, scope, createError(globalObject, "Expected loader to be one of \"js\", \"jsx\", \"object\", \"ts\", \"tsx\", \"json\", \"jsonc\", \"json5\", \"toml\", \"yaml\", \"xml\", \"text\", \"md\", \"css\", \"base64\", \"dataurl\", or \"bytes\""_s));
         result.value.error = scope.exception();
         (void)scope.tryClearException();
         return result;

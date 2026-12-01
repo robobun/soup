@@ -1,9 +1,12 @@
 use crate::mal_prelude::*;
 
+use std::borrow::Cow;
+
 use bstr::BStr;
 
 use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags};
 use bun_core::strings;
+use bun_resolver::data_url::{DataURL, FileEncoding};
 use lol_html::HandlerResult;
 use lol_html::html_content::{ContentType, Element, EndTag};
 
@@ -134,6 +137,18 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
             let url_for_css =
                 parse_graph.ast.items_url_for_css()[import_record.source_index.get() as usize];
             if !url_for_css.is_empty() {
+                // The text form of the `dataurl` loader holds `&`, `<` and spaces, which an attribute reads in its
+                // own way. A tag takes the same bytes in base64.
+                if loader == Loader::Dataurl
+                    && let Ok(Some(url)) = DataURL::parse(url_for_css)
+                    && let Ok(bytes) = url.decode_data()
+                {
+                    let encoding = FileEncoding::base64_url(Cow::Borrowed(url.mime_type), &bytes);
+                    let mut in_base64 = vec![0; encoding.len()];
+                    encoding.write(&mut in_base64);
+                    set_attribute(element, url_attribute, &in_base64);
+                    return;
+                }
                 set_attribute(element, url_attribute, url_for_css);
                 return;
             }

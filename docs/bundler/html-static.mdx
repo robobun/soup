@@ -460,6 +460,8 @@ Bun automatically handles all common web assets:
 - **Media** (`<video>`, `<audio>`, `<source>`) are copied and hashed
 - Any `<link>` tag with an `href` attribute pointing to a local file is rewritten to the new path, and hashed
 
+In `bun build`, the [loader](/bundler/loaders) that `--loader` or `loader` gives to an extension does not change what a tag does. With `--loader .svg:dataurl`, an `<img src="./logo.svg">` still points at a copy of the file, and an `import` or a CSS `url()` of the same file becomes a `data:` URL.
+
 Bun resolves all paths relative to your HTML file, so you can organize your project however you want.
 
 <Warning>

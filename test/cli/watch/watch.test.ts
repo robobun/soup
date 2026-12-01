@@ -1198,6 +1198,35 @@ it("--hot --watch-path waits for a path whose directories do not exist yet", asy
   await out.stop();
 });
 
+// A file that is imported `with { type: "dataurl" }` or `with { type: "base64" }` is watched as a module is.
+for (const [flag, loads] of [
+  ["--watch", "one"],
+  ["--hot", "many"],
+] as const) {
+  for (const [type, one, two] of [
+    ["dataurl", "data:text/plain;charset=utf-8,one", "data:text/plain;charset=utf-8,two"],
+    ["base64", "b25l", "dHdv"],
+  ] as const) {
+    it(`${flag} sees a change to a file that is imported with { type: "${type}" }`, async () => {
+      using dir = tempDir("watch-encoded-file", {
+        "data.txt": "one",
+        "main.js": `import data from "./data.txt" with { type: "${type}" };
+globalThis.loads = (globalThis.loads ?? 0) + 1;
+console.log("data=" + data + " loads=" + (globalThis.loads > 1 ? "many" : "one"));
+globalThis.timer ??= setInterval(() => {}, 1e6);
+`,
+      });
+      const cwd = String(dir);
+      const out = spawnWatchee(cwd, [flag, "main.js"]);
+
+      await out.waitFor(`data=${one} loads=one\n`);
+      await Bun.write(join(cwd, "data.txt"), "two");
+      await out.waitFor(`data=${two} loads=${loads}\n`);
+      await out.stop();
+    });
+  }
+}
+
 it("bun test --watch --watch-path reruns when a fixture changes", async () => {
   using dir = tempDir("watch-path-test", {
     "fixtures/data.txt": "one",

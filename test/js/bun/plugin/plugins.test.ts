@@ -3211,22 +3211,19 @@ describe.concurrent("`contents` from a plugin is loaded like a file with the sam
     expect(fromPlugin).toEqual(fromFile);
   });
 
-  it.each(["file", "napi", "wasm", "html", "sqlite", "dataurl", "base64", "nope", ""])(
-    "but not with the loader %j",
-    async loader => {
-      const entry = `
+  it.each(["file", "napi", "wasm", "html", "sqlite", "nope", ""])("but not with the loader %j", async loader => {
+    const entry = `
       Bun.plugin({ name: "supplies", setup(build) { build.onLoad({ filter: /.*/, namespace: "ns" }, () => ({ contents: "", loader: ${JSON.stringify(loader)} })); } });
       await import("ns:import").catch(error => console.log(error.message));
       try { require("ns:require"); } catch (error) { console.log(error.message); }
     `;
-      const message = `Expected loader to be one of "js", "jsx", "object", "ts", "tsx", "json", "jsonc", "json5", "toml", "yaml", "xml", "text", "md", "css", or "bytes"`;
-      expect(await run({ "entry.ts": entry }, ["entry.ts"])).toEqual({
-        stdout: `${message}\n${message}\n`,
-        stderr: "",
-        exitCode: 0,
-      });
-    },
-  );
+    const message = `Expected loader to be one of "js", "jsx", "object", "ts", "tsx", "json", "jsonc", "json5", "toml", "yaml", "xml", "text", "md", "css", "base64", "dataurl", or "bytes"`;
+    expect(await run({ "entry.ts": entry }, ["entry.ts"])).toEqual({
+      stdout: `${message}\n${message}\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 describe.concurrent("patched Promise methods can't observe module loading", () => {
@@ -3837,10 +3834,10 @@ describe.concurrent("an invalid result from a plugin is an error", () => {
     ).toEqual({ stdout: ["virtual module cannot contain a null byte"], stderr: "", exitCode: 0 });
   });
 
-  it.each(["file", "wasm", "napi", "sqlite", "sqlite_embedded", "html", "sh", "dataurl", "base64"])(
+  it.each(["file", "wasm", "napi", "sqlite", "sqlite_embedded", "html", "sh"])(
     "contents with no loader for a module that is imported with { type: %j }",
     async type => {
-      const message = `Expected loader to be one of "js", "jsx", "object", "ts", "tsx", "json", "jsonc", "json5", "toml", "yaml", "xml", "text", "md", "css", or "bytes"`;
+      const message = `Expected loader to be one of "js", "jsx", "object", "ts", "tsx", "json", "jsonc", "json5", "toml", "yaml", "xml", "text", "md", "css", "base64", "dataurl", or "bytes"`;
       expect(
         await run(
           {

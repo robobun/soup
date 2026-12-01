@@ -679,7 +679,21 @@ function expectBundled(
   }
   if (!ESBUILD && loader) {
     const loaderValues = [...new Set(Object.values(loader))];
-    const supportedLoaderTypes = ["js", "jsx", "ts", "tsx", "css", "json", "text", "file", "wtf", "toml", "bytes"];
+    const supportedLoaderTypes = [
+      "js",
+      "jsx",
+      "ts",
+      "tsx",
+      "css",
+      "json",
+      "text",
+      "file",
+      "wtf",
+      "toml",
+      "bytes",
+      "base64",
+      "dataurl",
+    ];
     const unsupportedLoaderTypes = loaderValues.filter(x => !supportedLoaderTypes.includes(x));
     if (unsupportedLoaderTypes.length > 0) {
       throw new UnsupportedOptionError(`loader '${unsupportedLoaderTypes.join("', '")}' not implemented in bun build`);

@@ -8619,6 +8619,8 @@ declare module "bun" {
     | "text"
     | "md"
     | "bytes"
+    | "dataurl"
+    | "base64"
     | "css"
     | "html";
 

@@ -15074,6 +15074,405 @@ Files: `src/resolver/data_url.rs`, `src/resolver/lib.rs`, `src/runtime/jsc_hooks
 `test/bundler/bundler_edgecase.test.ts`, `test/bundler/bundler_plugin.test.ts`,
 `test/bundler/bun-build-api.test.ts`.
 
+### 2026-11-30: the `dataurl` and `base64` loaders, a file as a `data:` URL or in base64, the same string wherever a module loads
+
+Bun takes the loader names `dataurl` and `base64` wherever a loader is named: `--loader
+.png:dataurl`, `loader` of `Bun.build`, `[loader]` in `bunfig.toml`, `with { type: "dataurl" }`,
+the `onLoad` result of a plugin. No code made the module. `get_ast` in
+`src/bundler/ParseTask.rs` had `// TODO:` over an arm that returned an empty string, so
+`bun build in.js --loader .txt:dataurl` printed `var a_default = "";` and exited with 0. At run
+time the import gave the path of the file. `bun build --no-bundle` refused the loader, and a
+runtime plugin could not name it. The docs promise both: the example for `loader` in
+`docs/bundler/index.mdx` and in `bun.d.ts` is `".png": "dataurl"`, and `docs/runtime/bunfig.mdx`
+lists the two names. esbuild has both loaders. oven-sh/bun#20917 reports the empty string for a
+plugin (July 2025), and a second user found it for `--loader` in October 2026.
+
+Two pull requests of July 2026 did the work in two halves, oven-sh/bun#36327 for the bundler and
+oven-sh/bun#36334 for the runtime and `--no-bundle`. A sweep of stale pull requests closed both.
+oven-sh/bun#46270 (October 2026) took the crash fix of the second one and listed it under "Taken
+in part, so these should stay open for the rest". It recorded what it left: "`bun build
+--no-bundle` with the `base64` or `dataurl` loader prints an error". This commit is the rest:
+both halves on the current tree, with one encoder in place of three. It goes on top of the
+`bytes` loader of 2026-09-10 and of the commit above for `data:` URLs, and does not apply
+without them.
+
+```ts
+import icon from "./icon.png" with { type: "dataurl" };
+import logo from "./logo.svg" with { type: "dataurl" };
+import font from "./Inter.woff2" with { type: "base64" };
+
+icon; // "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg..."
+logo; // 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg">...'
+font; // "d09GMgABAAAAAE4kABAAAAAA..."
+```
+
+```sh
+bun build app.ts --outdir out --loader .svg:dataurl --loader .woff2:base64
+bun build style.css --outdir out --loader .png:dataurl   # url(./icon.png) becomes url("data:image/png;base64,...")
+```
+
+What the loaders give.
+
+- `dataurl` gives the file as a `data:` URL. The body is the one of esbuild's `dataurl` loader.
+  Text stays text: only a tab, a line end, `#`, a `%` in front of two hex digits, and the spaces
+  and control characters at the end are escaped. Bytes that are not UTF-8 are in base64, and so
+  is text that would not be shorter as text. On a tie the base64 form wins.
+- One escape is not esbuild's. A NUL is `%00` wherever it is. A style sheet cannot hold a NUL:
+  the CSS printer writes U+FFFD in its place, so esbuild's URL of a file with a NUL does not
+  come back out of a CSS `url()` as the bytes of the file.
+- The MIME type is Bun's and not esbuild's. It is the type of the extension in Bun's table,
+  which is what `Bun.file(path).type` says, with `;charset=utf-8` for a `text/` type that has no
+  parameter. For an extension that says nothing (none, an unknown one, or one whose type is
+  `application/octet-stream`) the type is read from the bytes: an image by its first bytes (PNG,
+  JPEG, GIF89a, BMP, TIFF), then `text/plain;charset=utf-8`, or `application/octet-stream` when
+  the first 512 bytes hold a control character that no text has.
+- `base64` gives the bytes of the file in base64 and nothing else.
+- The bytes are the file's. A byte order mark stays, and UTF-16 is not decoded. An empty file
+  gives `"data:text/plain;charset=utf-8,"` and `""`, not an empty module.
+- The default export is the only one. `import { x } from "./f" with { type: "dataurl" }` is
+  the error of the `text` and `file` loaders. An import that nothing uses is dropped from the
+  bundle.
+- No extension names the two loaders. `cert.base64` and `icon.dataurl` are files, for an
+  import and for `require()`, as they were. `Loader::from_extension` is the lookup by extension
+  and answers the `file` loader for the two names. `Loader::from_string` stays the lookup by
+  name. `.file`, `.bytes`, `.sqlite`, `.napi` and `.sh` still name their loader.
+
+Where a module is made.
+
+- One file is one string in each place: an import at run time, `--loader` and `bunfig.toml`,
+  `bun build` for each target, `bun build --compile`, `bun build --compile --aot`,
+  `bun build --no-bundle`, the contents that a plugin of `Bun.build` or a runtime plugin returns
+  with the name of the loader, and the first load of the dev server.
+- A CSS `url()` that points at a `dataurl` file becomes that URL. For a `base64` file it
+  becomes `data:<type>;base64,<bytes>`. Nothing is copied to the output directory, and the
+  loaders have no limit of size. Without them Bun already inlines a `url()` of a file under
+  128 KB, in base64.
+- A tag of an HTML entry point, such as `<img src>`, copies its file whatever loader
+  `--loader` gives the extension. The script and the style sheet of the same page have the
+  string. In a page that is built into one file (`--compile --target=browser`) a tag has its
+  file in base64, also where a plugin names `dataurl` for it: an attribute would read the
+  `&amp;` of an SVG as `&`.
+- A suffix goes before the map. With `--loader .svg:dataurl`, `./logo.svg?inline`, `?raw` and
+  `?url` give what they give for a file of the `file` loader.
+- Under `--compile --aot`, a computed import with one of the two types finds its module:
+  `import("./data/" + name, { with: { type: "dataurl" } })`.
+- A runtime plugin (`Bun.plugin`) can answer with `loader: "dataurl"` and `loader: "base64"`,
+  and with contents alone for an import that has one of the two types. `Bun.build` does not
+  look at the type of the import for contents alone. That gap is older and is the same for
+  `with { type: "text" }`. A `todo` test holds it.
+- `bun --watch` and `bun --hot` watch the file as they watch a module.
+- At run time `require()` returns the string. After an `import` of the same file it returns
+  the namespace of the module, `{ __esModule: true, default: "..." }`, as it does for a file of
+  text. A bundle has the string in both places. A test holds the answer of today.
+  oven-sh/bun#49617 is open upstream and reworks how `require()` and `import` share what is
+  loaded.
+
+`data:` URLs as the specifier.
+
+- The loader takes the type and the body of the URL, as the `text` and `bytes` loaders take the
+  body. `import url from "data:text/csv;base64,YSxi" with { type: "dataurl" }` is
+  `"data:text/csv,a,b"`: a URL of the same type and bytes, in the form of the loader. With
+  `type: "base64"` the module is the body in base64. No code treats such a URL in a way of its
+  own but `DataURL::mime_type_of_file`, which answers the type that the URL declares.
+- For these two loaders the type of the import goes before the type of the URL.
+  `data:text/javascript,export default 42` `with { type: "dataurl" }` is the URL and not `42`,
+  in a bundle and at run time. For the other loaders the bundler lets JavaScript, CSS and JSON
+  go first, and the runtime does not. That is older.
+- The bundler loads a `data:` URL only where the resolver makes a module of it: code, JSON,
+  and the `text/` types but `text/plain` and `text/html`. For another type the import stays in
+  the bundle. For Bun it keeps its `with { type }`, and the bundle answers what the source
+  answers. For Node.js and for a browser the attribute is dropped, as every attribute is, and
+  they refuse the import.
+- What an import without a type gets is the commit above.
+- oven-sh/bun#42636 is open upstream and changes the same `match` in
+  `enqueue_on_load_plugin_if_needed`. There, the `dataurl` loader on a `data:` path still is
+  the mark for "no loader yet". Here no path has that mark. The two need one answer before both
+  can land.
+- oven-sh/bun#20914 is not fixed: a plugin of `Bun.build` cannot resolve into the namespace
+  `dataurl`. The test for oven-sh/bun#20917 uses a namespace of its own.
+
+Whose string it is. The body is esbuild's and the type is Bun's. esbuild 0.21.5 and this build
+made a module of 54 files: empty, blank, three to six line ends, a byte that is not UTF-8, two
+byte order marks, a NUL, `#`, `%41`, spaces at the end, an image under three names, and one
+file for each extension of esbuild's own table.
+
+| Loader    | Files | The same string | Another string |
+| --------- | ----- | --------------- | -------------- |
+| `base64`  | 54    | 54              | 0              |
+| `dataurl` | 54    | 45              | 9              |
+
+- The 9 have the bytes in the same form under another type, and one of them has `%00` for its
+  NUL too. `.xml` is `application/xml` here and `text/xml;charset=utf-8` there. `.xhtml` has no
+  `charset` here. `.csv` is `text/csv` here and `text/plain` there. `.ts` is `text/javascript`
+  here. `.sfnt` is not in Bun's table. A `.txt` with a NUL, with control characters or with
+  UTF-16 in it is `text/plain;charset=utf-8` here, and what the bytes say there. A file with
+  an unknown extension that starts with `<html>` is `text/plain` here: Bun looks for an image,
+  not for HTML, XML, a PDF, a font or WebP.
+- A file that holds the word `text` went in under each of the 1184 extensions of Bun's table.
+  The body is the same for all of them, and the whole URL for 47. esbuild has a small table of
+  its own and reads every other type from the bytes, so it says `text/plain` where Bun says
+  `application/x-7z-compressed` for `.7z`.
+- The bundle and the import at run time gave the same string for all 108.
+- A test asks esbuild itself, the version that `test/package.json` pins (0.18.6): 902 files
+  under `.svg`, a type that both tables have, for both loaders. They hold every byte at the
+  start, in the middle and at the end of a file, runs of line ends, `%` in front of hex digits
+  and at the end, each kind of invalid UTF-8, 96 files from a seeded generator, and one file
+  longer than 512 bytes. A file with a NUL is compared by the bytes that its URL decodes to.
+- Unit tests of `src/resolver/data_url.rs` hold 59 files with the answer of esbuild and 10 with
+  the answer that differs.
+
+Where the code is. Four places make a module of these loaders, and each had a stub: the
+bundler, the runtime, `--no-bundle` and the ahead-of-time compiler. They share no caller. A
+review of the design compared six ways to do it and took this one: the two decisions (which
+type, text or base64) are in one place that all four reach, `src/resolver/data_url.rs`, and
+each of the four has a small arm that calls it.
+
+- `FileEncoding` measures first and writes after. `module(loader, path, bytes)` is the string
+  of a module, and `module_in_url()` is the same inside a `data:` URL, which the bundler needs
+  for a CSS `url()`. `len()` and `is_ascii()` say what `write()` will fill, and `write()`
+  allocates nothing. The UTF-8 of a file is checked once, and the escapes are counted until
+  the text form can no longer be the shorter one. The function that was there,
+  `encode_string_as_shortest_data_url`, checked twice and wrote into a vector that grew. It is
+  three lines over `FileEncoding` now. Its one caller is a CSS `@import` with conditions of an
+  external file, where a tie now goes to base64 and a NUL is `%00`.
+- `DataURL::mime_type_of_file` is the rule for the type. `has_binary_data_byte` in
+  `src/http_types/MimeType.rs` is the test for bytes that no text has. For each of the 256
+  values of a byte it gives the type that esbuild 0.21.5 gives.
+- The bundler: `get_encoded_file_ast` in `ParseTask.rs` writes into one allocation of the
+  arena. For `base64` that is the `data:` URL for CSS, and the module is its tail. The arm is
+  one call, because `get_ast` is at the limit of clippy for the stack of one function. A
+  compiled executable holds the string in the bundle. It embeds no file. The `sh` loader is
+  still a stub there, and keeps its `// TODO:`.
+- A `data:` specifier: `enqueue_on_load_plugin_if_needed` in `bundle_v2.rs` decodes the body
+  as before, and lets a written `dataurl` or `base64` go before the loader of the MIME type.
+  The commit above took the mark out of `Path::loader`, so one of the two loaders on a `data:`
+  path is a written type or the answer of a plugin.
+- The runtime: `encoded_module_value` in `src/runtime/jsc_hooks.rs`, beside the function of
+  the `bytes` loader, and both read the bytes with `raw_module_bytes`. A string that is ASCII
+  is written once, into a string of the engine of its exact length. The arm that caught every
+  other loader (`_ =>`) now lists them: `Css`, `File`, `Bunsh`, `Bytes`.
+- `--no-bundle`: `build_encoded_file_output` in `src/bundler/transpiler.rs` prints
+  `export default "<string>"`, through `export_default_string`, which the `text` loader uses
+  too. `Transpiler::parse` is not touched.
+- The ahead-of-time compiler: `parse_data` in `src/bundler/aot/data_loaders.rs` makes
+  `DataModule::MarkedDefault`, so `import * as all` has the keys `__esModule` and `default`, as
+  at run time.
+- A runtime plugin: two names in the chain of `handleOnLoadResultNotPromise`
+  (`src/jsc/bindings/ModuleLoader.cpp`) and two constants with the numbers of `api::Loader`.
+  `Bun__getDefaultLoader` no longer refuses the two types for contents without a loader.
+- Tables: `handles_empty_file()` and `side_effects()` in `src/ast/loader.rs`, the error for a
+  named import in `src/js_parser/p.rs`, `is_asset` for a suffix in `src/bundler/options.rs`,
+  and `places_of_form` in `src/aot/module_keys.rs`. The metafile is not touched: it writes no
+  `"with": { "type" }` for the two loaders, as `--compile --aot --metafile` writes none.
+- The page in one file: `generateCompileResultForHtmlChunk.rs` writes the base64 form into a
+  tag where the loader is `dataurl`.
+
+What the review of the design set aside, and why.
+
+- The bundler alone (oven-sh/bun#36327 as it was). The runtime would still give the path
+  while the types and the docs say that the loader works. The test of `test/aot` for the two
+  loaders compares a compiled program with a bundle and would fail. The pull request applies
+  to 3 of its 9 files today.
+- The runtime through the parser and the printer (oven-sh/bun#36334). The bytes are copied
+  four times and lexed again, and the test for the loader is in the path of every file that
+  the runtime reads.
+- The MIME rule of the two pull requests. It said `application/octet-stream` for a text with
+  one byte that is not UTF-8, where esbuild says `text/plain`, and it looked for no image.
+- One table for what each loader is, in place of the lists that each place has. It makes the
+  same strings with 340 to 530 lines more, and it turns the import of a `.sh` file into an
+  error. oven-sh/bun#37095 (one numbering of the loaders) and oven-sh/bun#48527 (the list of
+  loaders for a runtime plugin) are open upstream and change those lists.
+
+What two reviews of the finished diff changed. The first cut of the day was reviewed before the
+push, and so was the second. This is the third cut.
+
+- A NUL was left as it is, as in esbuild, and a style sheet lost it. It is `%00`.
+- A file named `x.base64` was encoded a second time, because the name of a loader was an
+  extension. The second cut gave such a file no loader at all, and `require()` ran it as
+  code. It is a file.
+- A `text/` type of Bun's table had no `charset` but for a few, so the URL of a Markdown file
+  did not say that its text is UTF-8. It has `;charset=utf-8`, as esbuild's has.
+- Four cases of `test/bundler/esbuild/loader.test.ts` stood behind a `return` and never ran.
+  They are in front of it. No test asked esbuild. One does.
+- Three changes were for the `bytes` loader and not for these two: the name `bytes` for a
+  runtime plugin, `raw_module_bytes` under `bytes_module_value`, and the body of a `data:`
+  specifier for `with { type: "bytes" }`. They are in the commit of 2026-09-10 now.
+- A `data:` URL without a type was the URL itself as a module in a bundle, and a syntax error
+  at run time. The second cut kept the import, with a rule in this commit that had an exit of
+  its own and did not write an alias out. The rule is the commit above, with one exit.
+- `with { type: "dataurl" }` on a `data:` URL gave the URL as it is written. A test of the
+  contents told the bundler so, which the contents of a plugin could meet, and a type of code
+  went before the type of the import in a bundle. The loader takes the type and the body now,
+  in each place, and nothing tests the contents.
+- `./logo.svg?inline` lost to a map that gives `.svg` to one of the loaders. A computed import
+  under `--compile --aot` did not find its module where the folder had another file. A plugin
+  that names `dataurl` put the text form into the tag of a page in one file.
+- The docs said that the URL is the one of esbuild, that it fits any place that takes a URL,
+  and that `url(${JSON.stringify(url)})` puts it into a style. JSON escapes are not CSS
+  escapes. The docs say which part is esbuild's, where the text form is safe, `CSS.escape()`,
+  that the loader has no limit of size, and where the map of loaders applies.
+
+Tests.
+
+- `src/resolver/data_url.rs`: 8 unit tests, with the two tables above, the class of bytes
+  that no text has, the 512 bytes, `data:` paths, and that `is_ascii()` says what `write()`
+  writes. `src/bundler/aot/data_loaders.rs`: one new test with 8 files, and the test that
+  pinned the empty string now names `Bunsh` alone.
+- `test/bundler/bundler_loader.test.ts`: 20 cases. Three targets, 22 files for each loader,
+  esbuild itself, `require()` and `import()` through the API and the CLI, the two extensions
+  that are no loader, a CSS `url()` of files with every ASCII byte and of files of 128 KB, a
+  `data:` URL with a type for three targets and one that stays an import, an unused import
+  beside a used one, a minified bundle, a named import, and the format of the dev server. On
+  the release build of upstream that this machine has (1.4.3-canary.1), all 20 fail.
+- `test/bundler/esbuild/loader.test.ts`: the harness refused the two loaders, so 5 cases
+  that esbuild's own tests give did not run. They run now. 4 more had no `loader` and no
+  assertion, and stood behind a `return` that ends the file early. They have both now and
+  stand in front of it. `RequireCustomExtensionPreferLongest` is `todo`: an extension with two
+  dots in `loader` is another gap. On 1.4.3-canary.1, 9 of the 19 that run fail.
+  `test/bundler/esbuild/dce.test.ts` runs 2 more cases, `css.test.ts` has its two cases back
+  that were commented out, and `bundler_edgecase.test.ts` has its two rows back.
+- `test/bundler/bundler_plugin.test.ts`: the plugin of oven-sh/bun#20917, for a string, a
+  `Uint8Array` and a promise, and the `todo` case for contents alone.
+  `test/bundler/bundler_compile.test.ts`: an executable that runs after its files are removed.
+  `test/bundler/bundler_html.test.ts`: 2 cases, a tag copies and the script has the string.
+  `test/bundler/standalone.test.ts`: the tag of a page in one file, with a plugin that names
+  `dataurl` for an SVG that holds `&amp;`. `test/bake/dev/bundle.test.ts`: both loaders in a
+  page.
+- `test/js/bun/import-attributes/import-attributes.test.ts`: 12 tests at run time. Two of
+  them make the module of 13 files in six ways (import, `require()` with `--loader`, a runtime
+  plugin, a bundle, a plugin of `Bun.build`, `--no-bundle`) and compare the 156 strings with
+  one list. One has the suffixes `?inline`, `?raw` and `?url` under a map of loaders. On
+  1.4.3-canary.1, 11 of the 12 fail. The one that passes says what does not change: a file
+  named `cert.base64` is a file, for an import and for `require()`.
+- `test/cli/watch/watch.test.ts`: 4 tests, `--watch` and `--hot` for each loader. They change
+  the file and wait for the new string.
+- `test/aot/a-file-imported-as-a-data-url-or-as-base64-is-the-string-that-plain-bun-makes.test.ts`
+  compiles two programs with `--aot`, moves their files away, and compares what they print
+  with plain `bun`. The second has computed imports, in a folder with a file that no pattern
+  names.
+- Tests that pinned the old answers say the new ones: `--no-bundle` in
+  `test/bundler/cli.test.ts` (2 cases), the empty file in
+  `test/js/bun/resolve/import-empty.test.js`, and the two lists of loaders that a runtime
+  plugin cannot name in `test/js/bun/plugin/plugins.test.ts`, with the text of the error.
+  `Bun.Transpiler` still refuses both loaders, and its test is as it was.
+- `test/integration/bun-types/fixture/build.ts` compiles `loader: { ".png": "dataurl" }` for
+  `Bun.build`, an `onLoad` result, and an error for a name that is no loader.
+- What ran on the debug build of this commit and passes: 48 test files with 4,780 tests.
+  They are the files above, every file of `test/bundler/esbuild` and of `test/bundler/css`, 12
+  more files of `test/bundler`, `test/js/bun/css/css.test.ts`, `test/bake/dev/css.test.ts`,
+  `bytes-loader.test.ts`, `import-query.test.ts`, `transpiler-unsupported-loader.test.ts`,
+  `test/regression/issue/29298.test.ts`, two more files of `test/aot`, and 3 cases of
+  `bundler_compile.test.ts` by name. `cargo test` of `bun_resolver`, `bun_http_types`,
+  `bun_bundler` and `module_keys` of `bun_aot` passes (245 tests). `plugins.test.ts` passes
+  but for one case that runs a collection at every allocation: it takes 10 seconds in a debug
+  build and has 5. `cargo test` of all of `bun_aot` has 3 tests that fail, and they fail
+  without this commit too.
+- `test/internal/source-lints` passes as the workflow runs it (232 tests). `cargo clippy` has
+  nothing for the 8 crates of the change. `bun-types.test.ts` passes but for the case that
+  needs the engine's generators, which this machine does not have.
+
+Measured, on the debug build.
+
+- A compiled executable with one file of 1 MiB of random bytes, against one without it:
+  `base64` and `dataurl` add 1,396,736 bytes, `bytes` adds 1,048,576. The string in the bundle
+  is 4/3 of the file. This is from the first cut, and the form of such a file did not change.
+- The encoder calls no allocator and checks the UTF-8 of a file once. Both are read from the
+  code, not counted.
+
+What changes for a program that runs today.
+
+- `with { type: "dataurl" }` and `with { type: "base64" }` at run time gave the path, and give
+  the string.
+- A build that had an empty string has the string. A build with `--no-bundle` that printed an
+  error writes a module. oven-sh/bun#46270 recorded that error.
+- A named import from a module of the two loaders is an error at the build and at run time.
+- A file named `x.base64` or `x.dataurl` was an empty string in a bundle. It is copied, as a
+  file of the `file` loader is. At run time it gives its path, as before.
+- With a map that gives an extension to one of the two loaders, `./logo.svg?inline` gives what
+  `?inline` gives for a file.
+- The error of a runtime plugin for a loader that it cannot name lists two more names.
+- A CSS `@import` with conditions of a file that is not bundled is a `data:` URL. Its form
+  changes where the two forms are as long as each other, and a NUL in it is `%00`.
+
+Not done, and known.
+
+- Windows and macOS did not run, and no release build was made. The size of the change in a
+  release binary and the cost of an import were not measured. The review estimated 3 to 7 KB.
+- `bun run rust:check-all` did not run. The change has no code for one platform.
+- The type of a file that only its bytes can name: Bun looks for five kinds of image. esbuild
+  also knows WebP, GIF87a, ICO, PDF, fonts and wasm. The table of signatures
+  (`mime_type::sniff`) also answers for `Bun.serve` and `FormData`, so more rows there change
+  a `Content-Type`. A table with a set of users for each row is the way, and it is not here.
+- A `blob:` URL that is imported `with { type: "dataurl" }` does not have the type of the
+  `Blob`. Its type is read from the bytes.
+- A plugin that leaves a suffix on the path, as `./logo.svg?dataurl` of oven-sh/bun#20917,
+  hides the extension, and the type is read from the bytes. esbuild does the same. The docs
+  say it.
+- Under `--compile --aot`, an `import()` whose options are not written at the call cannot
+  ask for one of the two types: it fails with `ENOENT`. The build stores a module for the
+  types `json`, `jsonc`, `json5`, `toml`, `yaml`, `xml`, `text` and `file` there, for every
+  file that such an import can reach, and two more types would grow every such program.
+- A plugin that names a loader for the file of a tag: in a build with an output directory the
+  tag is not rewritten and nothing is copied. It is so for the `text` loader too, and it is
+  older.
+- A compiled executable holds the string, 4/3 of the file. The `text` and `bytes` loaders
+  embed the file as it is.
+- One file is one module at run time for all the types that are not code or JSON
+  (oven-sh/bun#19834). A file that is imported as `dataurl` and then as `base64` is the first
+  of the two, as a file imported as `text` and then as `file` is. A bundle has both.
+- The dev server builds a file again with the loader of its extension after an edit, and not
+  with the one of the import. It does so for `with { type: "text" }` too. It is handed off.
+- A compiled executable parses an embedded file as a script where `import()` asks for it with
+  a `type`. It does so for `with { type: "text" }` too. It was handed off, and the hand-off
+  was not taken.
+- A CSS `url()` of a `.css`, `.toml` or `.sh` file still prints the path of the file on the
+  machine of the build. That is older and not part of this.
+- `Bun.Transpiler` refuses both loaders.
+- esbuild's `copy` and `empty` loaders, an extension with two dots in `loader`, and a way to
+  choose the type or the form for one import (evanw/esbuild#4237).
+- `import x from "data:text/csv,a"` without a type is read as a script at run time, as before.
+- TinyCC, which `cc()` of `bun:ffi` compiles with, passes a struct of 9 to 16 bytes wrong on
+  x86_64 where one half is an integer and the other a float. It came up while structs by value
+  for `bun:ffi` were looked at for today, and is why they were not built on a C shim. 7 of 43
+  shapes of structs are wrong against gcc 14. It was handed off, and the hand-off was not
+  taken.
+
+The rebase of the day.
+
+- Upstream moved by 6 commits, to 5b241789450 (oven-sh/bun#49639). 89 patches went onto it.
+  None stopped, and none was dropped.
+- The commit of 2026-09-10 was amended with five changes for the `bytes` loader: the three
+  above, `?inline` before a map that names `bytes`, and the docs, which said that no extension
+  names the loader where `.bytes` does. The 67 commits above it went onto it again. None
+  stopped.
+- Upstream moved again during the day, by 7 commits. The stack stays on 5b241789450 until the
+  next rebase.
+- The tip was built as a debug build before the work of the day, and
+  `test/bundler/bundler_loader.test.ts` passed on it (96 tests).
+- The fork's three workflows were green for the push before this one (ee77c53d0d3).
+
+Files: `src/resolver/data_url.rs`, `src/resolver/lib.rs`, `src/http_types/MimeType.rs`,
+`src/ast/loader.rs`, `src/aot/module_keys.rs`, `src/bundler/ParseTask.rs`,
+`src/bundler/bundle_v2.rs`, `src/bundler/options.rs`, `src/bundler/transpiler.rs`,
+`src/bundler/aot/data_loaders.rs`,
+`src/bundler/linker_context/generateCompileResultForHtmlChunk.rs`, `src/runtime/jsc_hooks.rs`,
+`src/jsc/ModuleLoader.rs`, `src/jsc/bindings/ModuleLoader.cpp`,
+`src/jsc/bindings/headers-handwritten.h`, `src/js_parser/p.rs`, `src/runtime/cli/Arguments.rs`,
+`completions/bun.zsh`, `packages/bun-types/bun.d.ts`,
+`packages/bun-types/ts7.1/import-attributes.d.ts`, `docs/bundler/loaders.mdx`,
+`docs/bundler/esbuild.mdx`, `docs/bundler/index.mdx`, `docs/bundler/plugins.mdx`,
+`docs/bundler/html-static.mdx`, `docs/runtime/file-types.mdx`, `docs/runtime/plugins.mdx`,
+`docs/snippets/cli/run.mdx`, `test/bundler/bundler_loader.test.ts`,
+`test/bundler/bundler_plugin.test.ts`, `test/bundler/bundler_compile.test.ts`,
+`test/bundler/bundler_edgecase.test.ts`, `test/bundler/bundler_html.test.ts`,
+`test/bundler/standalone.test.ts`, `test/bundler/cli.test.ts`, `test/bundler/expectBundled.ts`,
+`test/bundler/esbuild/loader.test.ts`, `test/bundler/esbuild/css.test.ts`,
+`test/bake/dev/bundle.test.ts`, `test/cli/watch/watch.test.ts`,
+`test/js/bun/import-attributes/import-attributes.test.ts`, `test/js/bun/plugin/plugins.test.ts`,
+`test/js/bun/resolve/import-empty.test.js`, `test/integration/bun-types/fixture/build.ts`,
+`test/integration/bun-types/fixture/ts7.1/import-attributes.ts`,
+`test/aot/a-file-imported-as-a-data-url-or-as-base64-is-the-string-that-plain-bun-makes.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

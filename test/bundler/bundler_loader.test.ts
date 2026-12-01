@@ -1,5 +1,6 @@
 import { fileURLToPath, Loader } from "bun";
 import { describe, expect } from "bun:test";
+import * as esbuild from "esbuild";
 import fs, { readdirSync } from "node:fs";
 import { join } from "path";
 import { itBundled } from "./expectBundled";
@@ -1010,6 +1011,437 @@ describe("bundler", async () => {
         expect(output).toContain(
           `module.exports = hmr.require("bun:wrap").__toBytes("${allBytes.toString("base64")}")`,
         );
+      },
+    });
+  });
+
+  // The `dataurl` and `base64` loaders: the default export is the file as a
+  // `data:` URL, or its bytes in base64. Buffers: `files` strings go through dedent().
+  describe("dataurl and base64 loaders", () => {
+    const png = Buffer.from("89504e470d0a1a0a", "hex");
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1" fill="#f00"/></svg>`;
+
+    // What a CSS parser makes of the text between the quotes of a string.
+    const cssString = (escaped: string) =>
+      escaped.replace(/\\(?:([0-9a-fA-F]{1,6})[ \t\n]?|([^]))/g, (_, hex, character) =>
+        hex ? String.fromCodePoint(parseInt(hex, 16)) : character,
+      );
+    // The bytes that a `data:` URL holds.
+    const bytesOfDataUrl = (url: string) => {
+      const comma = url.indexOf(",");
+      if (url.slice(0, comma).endsWith(";base64")) return Buffer.from(url.slice(comma + 1), "base64");
+      const text = Buffer.from(url.slice(comma + 1));
+      const bytes: number[] = [];
+      for (let i = 0; i < text.length; i++) {
+        const escape = text[i] === 0x25 && /^[0-9a-fA-F]{2}$/.test(text.toString("latin1", i + 1, i + 3));
+        bytes.push(escape ? parseInt(text.toString("latin1", i + 1, i + 3), 16) : text[i]);
+        if (escape) i += 2;
+      }
+      return Buffer.from(bytes);
+    };
+
+    for (const target of ["bun", "node", "browser"] as const) {
+      itBundled(`${target}/loader-dataurl-base64-attribute`, {
+        target,
+        files: {
+          "/entry.ts": /* js */ `
+            import url from "./hello.txt" with { type: "dataurl" };
+            import base64 from "./hello.txt" with { type: "base64" };
+            import text from "./hello.txt";
+            console.log(JSON.stringify([url, base64, text]));
+          `,
+          "/hello.txt": Buffer.from("hello"),
+        },
+        run: { stdout: '["data:text/plain;charset=utf-8,hello","aGVsbG8=","hello"]' },
+      });
+    }
+
+    // [file, contents, `dataurl`, `base64`]. The type is the one of Bun's table for the extension, with a charset
+    // for text. Where the extension says nothing it is read from the bytes.
+    const encoded: [string, Buffer, string, string][] = [
+      ["empty.txt", Buffer.alloc(0), "data:text/plain;charset=utf-8,", ""],
+      ["space-lf.txt", Buffer.from(" \n"), "data:text/plain;charset=utf-8, %0A", "IAo="],
+      ["lf4.txt", Buffer.from("\n\n\n\n"), "data:text/plain;charset=utf-8,%0A%0A%0A%0A", "CgoKCg=="],
+      // Where the base64 form is as short, it is chosen.
+      ["lf5.txt", Buffer.from("\n\n\n\n\n"), "data:text/plain;charset=utf-8;base64,CgoKCgo=", "CgoKCgo="],
+      ["not-utf8.txt", Buffer.from([0xff]), "data:text/plain;charset=utf-8;base64,/w==", "/w=="],
+      // The bytes are the file's: a byte order mark stays.
+      ["bom.txt", Buffer.from([0xef, 0xbb, 0xbf, 0x68, 0x69]), "data:text/plain;charset=utf-8,\ufeffhi", "77u/aGk="],
+      [
+        "percent.txt",
+        Buffer.from("100% %41 a#b"),
+        "data:text/plain;charset=utf-8,100% %2541 a%23b",
+        "MTAwJSAlNDEgYSNi",
+      ],
+      ["trailing.txt", Buffer.from("a b  "), "data:text/plain;charset=utf-8,a b%20%20", "YSBiICA="],
+      [
+        "unicode.txt",
+        Buffer.from("h\u00e9llo \u{1f600}"),
+        "data:text/plain;charset=utf-8,h\u00e9llo \u{1f600}",
+        "aMOpbGxvIPCfmIA=",
+      ],
+      [
+        "logo.svg",
+        Buffer.from(svg),
+        "data:image/svg+xml," + svg.replace("#", "%23"),
+        Buffer.from(svg).toString("base64"),
+      ],
+      ["pixel.png", png, "data:image/png;base64,iVBORw0KGgo=", "iVBORw0KGgo="],
+      ["UPPER.PNG", png, "data:image/png;base64,iVBORw0KGgo=", "iVBORw0KGgo="],
+      ["font.woff2", Buffer.from("woff2"), "data:font/woff2,woff2", "d29mZjI="],
+      ["page.html", Buffer.from("<b>x</b>"), "data:text/html;charset=utf-8,<b>x</b>", "PGI+eDwvYj4="],
+      ["table.csv", Buffer.from("a,b"), "data:text/csv;charset=utf-8,a,b", "YSxi"],
+      ["notes.md", Buffer.from("# a"), "data:text/markdown;charset=utf-8,%23 a", "IyBh"],
+      ["utf16.txt", Buffer.from([0xff, 0xfe, 0x68, 0x00]), "data:text/plain;charset=utf-8;base64,//5oAA==", "//5oAA=="],
+      // An extension that says nothing: an image by its first bytes, then text or not.
+      ["image.bin", png, "data:image/png;base64,iVBORw0KGgo=", "iVBORw0KGgo="],
+      ["text.custom", Buffer.from("just text"), "data:text/plain;charset=utf-8,just text", "anVzdCB0ZXh0"],
+      ["binary.custom", Buffer.from([0, 1, 2, 3]), "data:application/octet-stream,%00%01%02%03", "AAECAw=="],
+      ["no-extension", Buffer.from("x"), "data:text/plain;charset=utf-8,x", "eA=="],
+      // A NUL is escaped wherever it is: a style sheet cannot hold one.
+      ["nul.custom", Buffer.from("a\0b"), "data:application/octet-stream,a%00b", "YQBi"],
+    ];
+    for (const [type, column] of [
+      ["dataurl", 2],
+      ["base64", 3],
+    ] as const) {
+      itBundled(`bun/loader-${type}-of-each-kind-of-file`, {
+        target: "bun",
+        files: {
+          "/entry.ts":
+            encoded.map(([file], i) => `import file${i} from "./files/${file}" with { type: "${type}" };`).join("\n") +
+            `\nconsole.log(JSON.stringify([${encoded.map((_, i) => `file${i}`)}]));`,
+          ...Object.fromEntries(encoded.map(([file, contents]) => [`/files/${file}`, contents])),
+        },
+        run: { stdout: JSON.stringify(encoded.map(row => row[column])) },
+      });
+    }
+
+    // The table above is tied to esbuild by hand. This asks esbuild itself, the version of test/package.json, for
+    // files under an extension that has one type in both. A file with a NUL is compared by the bytes of its URL:
+    // esbuild leaves a NUL as it is.
+    itBundled("bun/loader-dataurl-base64-are-the-strings-of-esbuild", {
+      target: "bun",
+      files: { "/entry.ts": `console.log("asked in onAfterBundle");` },
+      async onAfterBundle(api) {
+        const inputs: Buffer[] = [];
+        for (let byte = 0; byte < 256; byte++) {
+          inputs.push(
+            Buffer.from([byte, 0x61, 0x62]),
+            Buffer.from([0x61, byte, 0x62]),
+            Buffer.from([0x61, 0x62, byte]),
+          );
+        }
+        for (let length = 0; length <= 12; length++) inputs.push(Buffer.alloc(length, "\n"));
+        for (const text of ["%41", "a%41", "a%41b", "%4", "a%4g", "%%41", "100%", " a", "a ", "a\t", "\r\na", "a#"]) {
+          inputs.push(Buffer.from(text));
+        }
+        for (const bytes of [
+          [0xc3],
+          [0xc3, 0x28],
+          [0xe2, 0x82],
+          [0xf0, 0x9f, 0x98],
+          [0xed, 0xa0, 0x80],
+          [0xc0, 0xaf],
+        ]) {
+          inputs.push(Buffer.from(bytes), Buffer.from([0x61, ...bytes, 0x62]));
+        }
+        let seed = 20917;
+        const random = (below: number) => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % below;
+        const alphabet = Buffer.from("ab <>\"'#%41%zz\n\r\t\0\u00e9\u{1f600}=&?/\\");
+        for (let i = 0; i < 96; i++) {
+          inputs.push(Buffer.from(Array.from({ length: 1 + random(48) }, () => alphabet[random(alphabet.length)])));
+        }
+        inputs.push(Buffer.concat([Buffer.alloc(600, "a"), Buffer.from("#\n%41 ")]));
+
+        const generated = join(api.root, "generated");
+        fs.mkdirSync(generated);
+        const names = inputs.map((_, i) => `f${i}.svg`);
+        for (const [i, name] of names.entries()) fs.writeFileSync(join(generated, name), inputs[i]);
+        const entrypoint = join(generated, "all.js");
+        fs.writeFileSync(
+          entrypoint,
+          names.map((name, i) => `import f${i} from "./${name}";`).join("\n") +
+            `\nexport default [${names.map((_, i) => `f${i}`)}];\n`,
+        );
+        for (const loader of ["dataurl", "base64"] as const) {
+          const [ours, theirs] = await Promise.all([
+            Bun.build({ entrypoints: [entrypoint], loader: { ".svg": loader } }),
+            esbuild.build({
+              entryPoints: [entrypoint],
+              bundle: true,
+              write: false,
+              format: "esm",
+              loader: { ".svg": loader },
+            }),
+          ]);
+          fs.writeFileSync(join(generated, `ours-${loader}.mjs`), await ours.outputs[0].text());
+          fs.writeFileSync(join(generated, `theirs-${loader}.mjs`), theirs.outputFiles[0].text);
+          const made: string[] = (await import(join(generated, `ours-${loader}.mjs`))).default;
+          const expected: string[] = (await import(join(generated, `theirs-${loader}.mjs`))).default;
+          const differing = inputs.flatMap((input, i) => {
+            if (made[i] === expected[i]) return [];
+            const sameBytes = loader === "dataurl" && input.includes(0) && bytesOfDataUrl(made[i]).equals(input);
+            return sameBytes && !made[i].includes("\0")
+              ? []
+              : [{ input: input.toString("hex"), made: made[i], expected: expected[i] }];
+          });
+          expect(differing).toEqual([]);
+        }
+      },
+    });
+
+    for (const backend of ["api", "cli"] as const) {
+      itBundled(`bun/loader-dataurl-base64-by-extension-require-and-import-${backend}`, {
+        target: "bun",
+        backend,
+        loader: { ".txt": "dataurl", ".bin": "base64" },
+        files: {
+          "/entry.ts": /* js */ `
+            import url from "./a.txt";
+            const required = [require("./a.txt"), require("./a.bin")];
+            const later = await import("./a.bin");
+            console.log(JSON.stringify([url, required, Object.keys(later), later.default]));
+          `,
+          "/a.txt": Buffer.from("a b"),
+          "/a.bin": Buffer.from([0, 255]),
+        },
+        run: {
+          stdout:
+            '["data:text/plain;charset=utf-8,a b",["data:text/plain;charset=utf-8,a b","AP8="],["default"],"AP8="]',
+        },
+      });
+    }
+
+    // A file with the name of the loader as its extension is not encoded: no extension means one of the two.
+    itBundled("bun/loader-dataurl-base64-are-not-named-by-an-extension", {
+      target: "bun",
+      outdir: "/out",
+      files: {
+        "/entry.ts": /* js */ `
+          import cert from "./cert.base64";
+          import icon from "./icon.dataurl";
+          const isCopyOf = (path, name, extension) => path.startsWith("./" + name + "-") && path.endsWith(extension);
+          console.log(isCopyOf(cert, "cert", ".base64"), isCopyOf(icon, "icon", ".dataurl"));
+        `,
+        "/cert.base64": Buffer.from("aGVsbG8="),
+        "/icon.dataurl": Buffer.from("data:text/plain,hi"),
+      },
+      onAfterBundle(api) {
+        const copies = readdirSync(api.outdir)
+          .filter(name => !name.endsWith(".js"))
+          .sort();
+        expect(copies).toEqual([
+          expect.stringMatching(/^cert-\w+\.base64$/),
+          expect.stringMatching(/^icon-\w+\.dataurl$/),
+        ]);
+        expect(copies.map(name => api.readFile("/out/" + name))).toEqual(["aGVsbG8=", "data:text/plain,hi"]);
+      },
+      run: { stdout: "true true" },
+    });
+
+    // A CSS url() of such a file is the file as a `data:` URL, for the `base64` loader too.
+    itBundled("browser/loader-dataurl-base64-css-url", {
+      target: "browser",
+      outdir: "/out",
+      loader: { ".png": "dataurl", ".svg": "dataurl", ".bin": "base64", ".txt": "dataurl" },
+      files: {
+        "/entry.css": /* css */ `
+          .png { background: url(./dot.png); }
+          .svg { background: url(./logo.svg); }
+          .bin { background: url(./dot.bin); }
+          .txt { content: url(./quote.txt); }
+        `,
+        "/dot.png": png,
+        "/logo.svg": Buffer.from(svg),
+        "/dot.bin": png,
+        "/quote.txt": Buffer.from(`a "b" (c) \u00e9`),
+      },
+      entryPoints: ["/entry.css"],
+      onAfterBundle(api) {
+        const css = api.readFile("/out/entry.css");
+        expect(css).toContain(`url("data:image/png;base64,iVBORw0KGgo=")`);
+        expect(css).toContain(`url("data:image/svg+xml,${svg.replace("#", "%23").replaceAll('"', '\\"')}")`);
+        // Not a path on the machine of the build, and nothing is copied to the output.
+        expect(css).toContain(`.bin {\n  background: url("data:image/png;base64,iVBORw0KGgo=");`);
+        expect(css).toContain(`url("data:text/plain;charset=utf-8,a \\"b\\" (c) \u00e9")`);
+        expect(readdirSync(api.outdir)).toEqual(["entry.css"]);
+      },
+    });
+
+    // Every character of ASCII comes back out of the style sheet, and so does a file that the `file` loader would
+    // copy for its size: the two loaders have no limit.
+    const everyAscii = Buffer.from(Array.from({ length: 128 }, (_, i) => i));
+    const large = Buffer.alloc(128 * 1024, "0123456789abcdef");
+    for (const minify of [false, true]) {
+      itBundled(`browser/loader-dataurl-base64-css-url-holds-the-bytes${minify ? "-minified" : ""}`, {
+        target: "browser",
+        outdir: "/out",
+        minifyWhitespace: minify,
+        minifySyntax: minify,
+        loader: { ".txt": "dataurl", ".bin": "base64" },
+        files: {
+          "/entry.css": /* css */ `
+            .ascii { background: url(./ascii.txt); }
+            .large-text { background: url(./large.txt); }
+            .large-bytes { background: url(./large.bin); }
+          `,
+          "/ascii.txt": everyAscii,
+          "/large.txt": large,
+          "/large.bin": large,
+        },
+        entryPoints: ["/entry.css"],
+        onAfterBundle(api) {
+          const css = api.readFile("/out/entry.css");
+          // A minified style sheet has no quotes around a URL that needs none.
+          const urls = Array.from(css.matchAll(/url\((?:"((?:[^"\\]|\\[^])*)"|((?:[^)\\]|\\[^])*))\)/g), match =>
+            cssString(match[1] ?? match[2]),
+          );
+          expect(urls.map(url => url.slice(0, url.indexOf(",") + 1))).toEqual([
+            "data:text/plain;charset=utf-8,",
+            "data:text/plain;charset=utf-8,",
+            "data:text/plain;charset=utf-8;base64,",
+          ]);
+          expect(urls.map(url => bytesOfDataUrl(url).equals(url === urls[0] ? everyAscii : large))).toEqual([
+            true,
+            true,
+            true,
+          ]);
+          expect(readdirSync(api.outdir)).toEqual(["entry.css"]);
+        },
+      });
+    }
+
+    // The specifier can be a `data:` URL. The loader takes the type and the body of the URL, so the module is a URL of
+    // the same type and bytes in the form of the loader, or the body in base64. A type of code does not go before the
+    // type of the import. Another loader is given the body, as before.
+    for (const target of ["bun", "node", "browser"] as const) {
+      itBundled(`${target}/loader-dataurl-base64-of-a-data-url`, {
+        target,
+        files: {
+          "/entry.ts": /* js */ `
+            import percent from "data:text/csv,a,b%20c" with { type: "dataurl" };
+            import base64 from "data:text/csv;charset=utf-8;base64,YSxi" with { type: "dataurl" };
+            import code from "data:text/javascript,export default 42" with { type: "dataurl" };
+            import json from "data:application/json,%7B%22a%22%3A1%7D" with { type: "dataurl" };
+            import bytes from "data:text/csv;base64,YSxi" with { type: "base64" };
+            import codeBytes from "data:text/javascript,export default 42" with { type: "base64" };
+            import text from "data:text/csv,d,e%20f" with { type: "text" };
+            console.log(JSON.stringify([percent, base64, code, json, bytes, codeBytes, text]));
+          `,
+        },
+        onAfterBundle(api) {
+          expect(
+            new Bun.Transpiler().scanImports(api.readFile("/out.js")).filter(it => it.path.startsWith("data:")),
+          ).toEqual([]);
+        },
+        run: {
+          stdout: JSON.stringify([
+            "data:text/csv,a,b c",
+            "data:text/csv;charset=utf-8,a,b",
+            "data:text/javascript,export default 42",
+            'data:application/json,{"a":1}',
+            "YSxi",
+            "ZXhwb3J0IGRlZmF1bHQgNDI=",
+            "d,e f",
+          ]),
+        },
+      });
+    }
+    // The resolver of the bundler leaves a `data:` URL of an image or of `text/plain` as an import, whatever the
+    // import says of its type. For Bun the import keeps its type, and the bundle answers what the source answers.
+    itBundled("bun/loader-dataurl-base64-of-a-data-url-that-stays-an-import", {
+      target: "bun",
+      files: {
+        "/entry.ts": /* js */ `
+          import png from "data:image/png;base64,iVBORw0KGgo=" with { type: "dataurl" };
+          import plain from "data:text/plain,a%20b" with { type: "base64" };
+          console.log(JSON.stringify([png, plain]));
+        `,
+      },
+      onAfterBundle(api) {
+        expect(new Bun.Transpiler().scanImports(api.readFile("/out.js"))).toEqual([
+          { kind: "import-statement", path: "data:image/png;base64,iVBORw0KGgo=" },
+          { kind: "import-statement", path: "data:text/plain,a%20b" },
+        ]);
+      },
+      run: { stdout: '["data:image/png;base64,iVBORw0KGgo=","YSBi"]' },
+    });
+
+    itBundled("bun/loader-dataurl-base64-unused-import-is-dropped", {
+      target: "bun",
+      loader: { ".bin": "base64" },
+      files: {
+        "/entry.ts": /* js */ `
+          import a from "./a.bin";
+          import b from "./b.txt" with { type: "dataurl" };
+          import usedA from "./used.bin";
+          import usedB from "./used.txt" with { type: "dataurl" };
+          console.log(usedA, usedB);
+        `,
+        "/a.bin": Buffer.from("payload-a"),
+        "/b.txt": Buffer.from("payload-b"),
+        "/used.bin": Buffer.from("payload-c"),
+        "/used.txt": Buffer.from("payload-d"),
+      },
+      onAfterBundle(api) {
+        const js = api.readFile("/out.js");
+        expect(js).not.toContain(Buffer.from("payload-a").toString("base64"));
+        expect(js).not.toContain("payload-b");
+        expect(js).toContain(Buffer.from("payload-c").toString("base64"));
+        expect(js).toContain("payload-d");
+      },
+      run: { stdout: "cGF5bG9hZC1j data:text/plain;charset=utf-8,payload-d" },
+    });
+
+    itBundled("bun/loader-dataurl-base64-minified", {
+      target: "bun",
+      minifySyntax: true,
+      minifyIdentifiers: true,
+      minifyWhitespace: true,
+      files: {
+        "/entry.ts": /* js */ `
+          import url from "./logo.svg" with { type: "dataurl" };
+          import base64 from "./logo.svg" with { type: "base64" };
+          console.log(JSON.stringify([url, base64]));
+        `,
+        "/logo.svg": Buffer.from(svg),
+      },
+      run: {
+        stdout: JSON.stringify(["data:image/svg+xml," + svg.replace("#", "%23"), Buffer.from(svg).toString("base64")]),
+      },
+    });
+
+    itBundled("bun/loader-dataurl-named-import-is-an-error", {
+      target: "bun",
+      files: {
+        "/entry.ts": /* js */ `
+          import { length } from "./hello.txt" with { type: "dataurl" };
+          console.log(length);
+        `,
+        "/hello.txt": Buffer.from("hello"),
+      },
+      bundleErrors: {
+        "/entry.ts": [`The "dataurl" loader only supports the "default" import`],
+      },
+    });
+
+    // The dev server prints the module as it is: a string needs nothing of the runtime.
+    itBundled("bake-dev/loader-dataurl-base64-import", {
+      format: "internal_bake_dev",
+      files: {
+        "/entry.ts": /* js */ `
+          import url from "./hello.txt" with { type: "dataurl" };
+          import base64 from "./hello.bin" with { type: "base64" };
+          console.log(url, base64);
+        `,
+        "/hello.txt": Buffer.from("hello"),
+        "/hello.bin": Buffer.from("hello"),
+      },
+      onAfterBundle(api) {
+        const output = api.readFile("/out.js");
+        expect(output).toContain('module.exports = "data:text/plain;charset=utf-8,hello"');
+        expect(output).toContain('module.exports = "aGVsbG8="');
       },
     });
   });

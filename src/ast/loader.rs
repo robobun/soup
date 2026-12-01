@@ -132,7 +132,12 @@ impl Loader {
     pub fn handles_empty_file(self) -> bool {
         matches!(
             self,
-            Loader::Wasm | Loader::File | Loader::Text | Loader::Bytes
+            Loader::Wasm
+                | Loader::File
+                | Loader::Text
+                | Loader::Bytes
+                | Loader::Base64
+                | Loader::Dataurl
         )
     }
 
@@ -189,6 +194,15 @@ impl Loader {
             // Exact match missed; retry case-insensitively (keys are lowercase).
             Self::NAMES.get_ascii_case_insensitive(slice).copied()
         })
+    }
+
+    /// The loader that an extension names where no map has the extension. The two loaders that encode a file are
+    /// named by a map or by an import only. A file `cert.base64` holds base64 already, and stays a file.
+    pub fn from_extension(extension: &[u8]) -> Option<Loader> {
+        match Self::from_string(extension) {
+            Some(Loader::Base64 | Loader::Dataurl) => Some(Loader::File),
+            loader => loader,
+        }
     }
 
     #[inline]
@@ -250,7 +264,9 @@ impl Loader {
             | Loader::Xml
             | Loader::File
             | Loader::Md
-            | Loader::Bytes => SideEffects::NoSideEffectsPureData,
+            | Loader::Bytes
+            | Loader::Base64
+            | Loader::Dataurl => SideEffects::NoSideEffectsPureData,
             _ => SideEffects::HasSideEffects,
         }
     }

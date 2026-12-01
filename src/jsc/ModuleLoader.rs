@@ -293,8 +293,6 @@ extern "C" fn Bun__getDefaultLoader(
                 Loader::File
                 | Loader::Wasm
                 | Loader::Napi
-                | Loader::Base64
-                | Loader::Dataurl
                 | Loader::Bunsh
                 | Loader::Sqlite
                 | Loader::SqliteEmbedded

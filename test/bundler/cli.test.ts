@@ -887,8 +887,11 @@ describe.concurrent("--no-bundle with --outdir", () => {
     expect(stdout).not.toMatch(/\.css\s+0 /);
   });
 
-  test.each(["base64", "dataurl"])("the %s loader is an error", async loader => {
-    using dir = tempDir("no-bundle-" + loader, { "entry.bin": "ABC" });
+  test.each([
+    ["base64", `export default "QUIjCg==";\n`],
+    ["dataurl", `export default "data:text/plain;charset=utf-8,AB%23%0A";\n`],
+  ])("the %s loader writes the file, encoded, as the default export", async (loader, module) => {
+    using dir = tempDir("no-bundle-" + loader, { "entry.bin": "AB#\n" });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "build", "--no-bundle", "--loader", ".bin:" + loader, "./entry.bin"],
       env: bunEnv,
@@ -897,9 +900,9 @@ describe.concurrent("--no-bundle with --outdir", () => {
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(`error: loader "${loader}" is not supported with --no-bundle`);
-    expect(stdout).toBe("");
-    expect(exitCode).toBe(1);
+    expect(stderr).toBe("");
+    expect(stdout).toBe(module);
+    expect(exitCode).toBe(0);
   });
 
   test("does not escape --outdir when an entry point is outside --root", async () => {

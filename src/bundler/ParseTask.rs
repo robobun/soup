@@ -666,6 +666,38 @@ pub mod parse_worker {
         ))
     }
 
+    /// The module of the `dataurl` and the `base64` loader: the file as a `data:` URL, or its bytes in base64.
+    /// The runtime makes the same string of the same bytes (`encoded_module_value` in runtime/jsc_hooks.rs).
+    fn get_encoded_file_ast(
+        log: &mut Log,
+        transpiler: *mut Transpiler,
+        opts: ParserOptions<'static>,
+        bump: &'static Bump,
+        source: &'static Source<'static>,
+        loader: Loader,
+    ) -> core::result::Result<JSAst<'static>, AnyError> {
+        use bun_resolver::data_url::FileEncoding;
+        let encoding = FileEncoding::module_in_url(loader, source.path.text, &source.contents);
+        let url: &mut [u8] = bump.alloc_slice_fill_copy(encoding.len(), 0u8);
+        encoding.write(url);
+        let url: &[u8] = url;
+        let root = Expr::init(
+            E::String {
+                data: url[encoding.module_start()..].into(),
+                ..Default::default()
+            },
+            Loc { start: 0 },
+        );
+        // SAFETY: see `get_empty_css_ast` — disjoint field of a live `*mut Transpiler`.
+        let define = unsafe { &mut (*transpiler).options.define };
+        let mut ast = JSAst::init(
+            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                .ok_or(AnyError::ParserError)?,
+        );
+        ast.url_for_css = url;
+        Ok(ast)
+    }
+
     // ───────────────────────────────────────────────────────────────────────────
     // FileLoaderHash
     // ───────────────────────────────────────────────────────────────────────────
@@ -1440,8 +1472,11 @@ pub mod parse_worker {
                 ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
                 return Ok(ast);
             }
+            Loader::Dataurl | Loader::Base64 => {
+                return get_encoded_file_ast(log, transpiler, opts, bump, source, loader);
+            }
             // TODO:
-            Loader::Dataurl | Loader::Base64 | Loader::Bunsh => {
+            Loader::Bunsh => {
                 return get_empty_ast::<E::String>(log, transpiler, opts, bump, source);
             }
             Loader::File | Loader::Wasm => {
