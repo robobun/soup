@@ -2561,6 +2561,22 @@ pub mod bv2_impl {
             Ok(())
         }
 
+        /// A `data:` URL whose type is not JavaScript, CSS or JSON is a module only for an import that names
+        /// a loader `with { type }`, or where a plugin loads it. Another import of it stays in the output as
+        /// it is written, as an import of `data:image/png` does, and it is no entry point.
+        fn is_data_url_that_nothing_loads(
+            &self,
+            path: &Fs::Path<'_>,
+            written_loader: Option<Loader>,
+        ) -> bool {
+            written_loader.is_none()
+                && path.is_data_url()
+                && path.loader(&self.transpiler.options.loaders).is_none()
+                && !self
+                    .plugins_ref()
+                    .is_some_and(|plugins| plugins.has_any_matches(path, true))
+        }
+
         /// The dev server passes `Loader::Html` for the html file of a route: its extension need not be `.html`.
         fn requested_file_loader(&self, path: &Fs::Path<'_>, loader: Option<Loader>) -> Loader {
             loader.unwrap_or_else(|| {
@@ -2597,6 +2613,18 @@ pub mod bv2_impl {
             let path = result.path_const().expect(
                 "resolve_entry_point rejects disabled results and FileMap results have a path",
             );
+            if self.is_data_url_that_nothing_loads(path, loader) {
+                let failure = crate::transpiler::EntryPointFailure {
+                    err: Error::ModuleNotFound,
+                    entry_point: path.text,
+                };
+                self.transpiler.log_mut().add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!("{failure}"),
+                );
+                return Ok(None);
+            }
 
             // The path of a file in memory is its key in `files`, as the caller wrote it.
             if path_source == EntryPathSource::Resolver
@@ -5468,12 +5496,7 @@ pub mod bv2_impl {
                 let decoded: &'static [u8] =
                     unsafe { bun_ptr::detach_lifetime_ref::<[u8]>(self.free_list.last().unwrap()) };
                 parse.contents_or_fd = parse_task::ContentsOrFd::Contents(decoded);
-                parse.loader = Some(match data_url.decode_mime_type().category {
-                    bun_http_types::MimeType::Category::Javascript => Loader::Js,
-                    bun_http_types::MimeType::Category::Css => Loader::Css,
-                    bun_http_types::MimeType::Category::Json => Loader::Json,
-                    _ => parse.loader.unwrap_or(Loader::File),
-                });
+                parse.loader = Some(data_url.loader().or(parse.loader).unwrap_or(Loader::File));
             }
 
             Some(parse)
@@ -6290,7 +6313,11 @@ pub mod bv2_impl {
                     continue;
                 };
 
-                if resolve_result.flags.is_external() {
+                // Bun runs a `data:` URL that nothing loads as code where it is imported, so that import has
+                // side effects.
+                if resolve_result.flags.is_external()
+                    || self.is_data_url_that_nothing_loads(path, import_record.loader)
+                {
                     if let Some(substitute) = aliased {
                         import_record.path = Fs::Path::init(substitute);
                     }

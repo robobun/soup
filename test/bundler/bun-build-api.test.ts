@@ -1015,8 +1015,10 @@ describe("Bun.build", () => {
     // name) and the others were scheduled as files. The data: URL is an image, which resolves as
     // external like a builtin does, and was emitted as a module exporting "". It is listed next to a
     // file because a lone data: entry point fails earlier, when the build opens its directory.
+    // A data: URL of text that is not code was built into a module exporting "" too, under the name of the URL.
     using dir = tempDir("build-api-builtin-entrypoint", { "valid.js": "console.log(1);" });
     const image = "data:image/png;base64,iVBORw0KGgo=";
+    const text = "data:text/csv,a,b";
     const fixture = /* ts */ `
       const report = async (entrypoints: string[]) => {
         const { success, outputs, logs } = await Bun.build({ entrypoints, target: "bun", throw: false });
@@ -1026,6 +1028,7 @@ describe("Bun.build", () => {
         await report(["bun:wrap"]),
         await report(["node:fs"]),
         await report(["./valid.js", ${JSON.stringify(image)}]),
+        await report(["./valid.js", ${JSON.stringify(text)}]),
       ]));
     `;
     await using proc = Bun.spawn({
@@ -1042,6 +1045,7 @@ describe("Bun.build", () => {
       failedWith('Cannot use "bun:wrap" as an entry point: it resolves to a builtin module'),
       failedWith('Cannot use "node:fs" as an entry point: it resolves to a builtin module'),
       failedWith(`Could not find the entry point "${image}"`),
+      failedWith(`Could not find the entry point "${text}"`),
     ]);
     expect(exitCode).toBe(0);
   });

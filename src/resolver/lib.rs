@@ -560,7 +560,10 @@ pub mod fs {
         fn loader(&self, loaders: &bun_ast::LoaderHashTable) -> Option<bun_ast::Loader> {
             use bun_ast::Loader;
             if self.is_data_url() {
-                return Some(Loader::Dataurl);
+                return crate::data_url::DataURL::parse(self.text)
+                    .ok()
+                    .flatten()
+                    .and_then(|url| url.loader());
             }
 
             let name = self.name();

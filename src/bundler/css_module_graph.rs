@@ -202,7 +202,9 @@ impl<'a> CssModuleGraph<'a> {
                     None => {
                         host.watch(path.text);
                         let loaders = &host.transpiler().options.loaders;
-                        let contents = if path.loader(loaders) == Some(Loader::Css) {
+                        let is_css_file =
+                            path.is_file() && path.loader(loaders) == Some(Loader::Css);
+                        let contents = if is_css_file {
                             match read(path.text, log) {
                                 Some(contents) => Some(&*bump.alloc_slice_copy(&contents)),
                                 None => continue,
