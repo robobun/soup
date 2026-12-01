@@ -15,6 +15,7 @@ use bun_install::integrity::Integrity;
 use bun_install::npm::registry::FolderCacheKey;
 use bun_install::package_manager_real::PackageManager;
 use bun_install::package_manager_real::directories::{self, TemporaryDirectory};
+use bun_install::repository::InstallTag;
 use bun_install::resolution::{Resolution, Tag as ResolutionTag};
 use bun_resolver::fs::FileSystem;
 
@@ -34,16 +35,101 @@ pub struct ExtractTarball {
     /// `url`.
     pub(crate) stays_unpinned: bool,
     pub(crate) url: StringOrTinyString,
-    /// The lockfile's bun-tag (`repository.resolved`) for a Github resolution,
-    /// copied out because extract workers must not read lockfile buffers. When
-    /// set it names the cache folder and `.bun-tag` (cache lookups are keyed by
-    /// it); empty on a fresh resolve, which uses the archive's root dir name.
-    pub(crate) github_resolved: &'static [u8],
-    /// For an npm resolution. `None` is the default registry.
-    pub(crate) registry: Option<FolderCacheKey>,
+    pub(crate) folder: FolderKey,
+}
+
+/// What names the cache folder besides `resolution`. Copied out on the install thread, because
+/// extract workers must not read lockfile buffers.
+#[derive(Clone, Copy)]
+pub(crate) enum FolderKey {
+    /// An npm resolution has its registry. `None` is the default registry, and what any other
+    /// resolution but a Github one has.
+    Registry(Option<FolderCacheKey>),
+    Github {
+        /// The lockfile's bun-tag (`repository.resolved`). When set it names the cache folder
+        /// and `.bun-tag` (cache lookups are keyed by it); empty on a fresh resolve, which uses
+        /// the archive's root dir name.
+        resolved: &'static [u8],
+        /// `repository.path`: the directory of the package in the archive. Empty for its root.
+        path: &'static [u8],
+    },
+}
+
+/// The entries of a GitHub tarball that a `path:` package is made of.
+pub(crate) struct Subdirectory {
+    /// Components joined by `/`.
+    directory: &'static [u8],
+    /// The archive has the directory: an entry for it, or one inside it.
+    exists: bool,
+    /// An entry that is not a directory has the name of the directory.
+    is_not_directory: bool,
+}
+
+impl Subdirectory {
+    pub(crate) fn new(directory: &'static [u8]) -> Self {
+        Self {
+            directory,
+            exists: false,
+            is_not_directory: false,
+        }
+    }
+
+    /// `path` is an entry's path as the archive has it, without the root folder of the archive.
+    /// Returns how many of its components lead into the directory, or `None` for an entry that
+    /// is not a part of the package. The names are compared byte by byte: a name that differs
+    /// in case is another name.
+    pub(crate) fn entry(&mut self, path: &[u8], kind: sys::FileKind) -> Option<usize> {
+        if path == self.directory {
+            match kind {
+                sys::FileKind::Directory => self.exists = true,
+                _ => self.is_not_directory = true,
+            }
+            return None;
+        }
+        let mut inside = path;
+        let mut depth = 0;
+        for component in strings::split(self.directory, b"/") {
+            let [b'/', after @ ..] = inside.strip_prefix(component)? else {
+                return None;
+            };
+            inside = strings::trim_left(after, b"/");
+            depth += 1;
+        }
+        self.exists = true;
+        Some(depth)
+    }
+
+    /// Fails for a package that got no file. `files` is how many the extractor wrote for the
+    /// entries that `entry` let in. The archive has no such directory (`FileNotFound`), has a
+    /// file or a link by the name of the directory (`NotDir`), or has the directory with
+    /// nothing in it that an extractor writes, such as links only (`NoFileToInstall`).
+    /// `run_tasks` reports which.
+    pub(crate) fn check(&self, files: u32) -> Result<(), Error> {
+        match (files, self.is_not_directory, self.exists) {
+            (1.., _, _) => Ok(()),
+            (0, true, _) => Err(crate::Error::NotDir),
+            (0, false, true) => Err(crate::Error::NoFileToInstall),
+            (0, false, false) => Err(crate::Error::FileNotFound),
+        }
+    }
 }
 
 impl ExtractTarball {
+    /// The lockfile's bun-tag of a Github resolution, and the directory of the package.
+    pub(crate) fn github(&self) -> (&'static [u8], &'static [u8]) {
+        match self.folder {
+            FolderKey::Github { resolved, path } => (resolved, path),
+            FolderKey::Registry(_) => (b"", b""),
+        }
+    }
+
+    fn registry(&self) -> Option<FolderCacheKey> {
+        match self.folder {
+            FolderKey::Registry(registry) => registry,
+            FolderKey::Github { .. } => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn run(&self, log: &bun_ast::Log, bytes: &[u8]) -> Result<ExtractData, Error> {
         if !self.skip_verify && self.integrity.tag.is_supported() {
@@ -167,6 +253,27 @@ thread_local! {
     static TL_BUFS: RefCell<Box<TlBufs>> = RefCell::new(Box::new(TlBufs {
         folder_name_buf: PathBuffer::ZEROED,
     }));
+}
+
+/// Writes the `.bun-tag` of a GitHub package into its staging folder `dest`: the install tag of
+/// `resolved` and `path`, which tells which commit and which directory of the repository a copy
+/// in node_modules is of.
+pub(crate) fn write_github_tag(dest: sys::Fd, resolved: &[u8], path: &[u8]) {
+    // Create/truncate `.bun-tag`, then write the tag.
+    if sys::File::openat(
+        dest,
+        bun_core::zstr!(".bun-tag"),
+        sys::O::WRONLY
+            | sys::O::CREAT
+            | sys::O::TRUNC
+            | if cfg!(windows) { 0 } else { sys::O::NOFOLLOW },
+        0o664,
+    )
+    .and_then(|f| f.write_all(InstallTag::new(resolved, path).as_bytes()))
+    .is_err()
+    {
+        let _ = sys::unlinkat(dest, bun_core::zstr!(".bun-tag"));
+    }
 }
 
 pub(crate) fn uses_streaming_extraction() -> bool {
@@ -306,6 +413,8 @@ impl ExtractTarball {
                     bun_fmt::s(tmpname.as_bytes()),
                     bun_core::fmt::size(tgz_bytes.len(), Default::default()),
                 );
+                // An extraction that fails ends the install, which can exit before this thread's task flushes.
+                Output::flush();
             }
 
             match self.resolution.tag {
@@ -314,9 +423,14 @@ impl ExtractTarball {
                     struct DirnameReader<'a> {
                         needs_first_dirname: bool, // = true
                         outdirname: &'a mut &'static [u8],
+                        /// For a package in a directory of the repository.
+                        subdirectory: Option<Subdirectory>,
+                        /// How many files were written.
+                        files: u32,
                     }
                     impl<'a> ArchiveAppender for DirnameReader<'a> {
                         const HAS_ON_FIRST_DIRECTORY_NAME: bool = true;
+                        const HAS_SUBDIRECTORY: bool = true;
                         fn needs_first_dirname(&self) -> bool {
                             self.needs_first_dirname
                         }
@@ -328,10 +442,26 @@ impl ExtractTarball {
                                 .append(first_dirname)
                                 .expect("unreachable");
                         }
+                        fn subdirectory_entry(
+                            &mut self,
+                            path: &[u8],
+                            kind: sys::FileKind,
+                        ) -> Option<usize> {
+                            match &mut self.subdirectory {
+                                Some(subdirectory) => subdirectory.entry(path, kind),
+                                None => Some(0),
+                            }
+                        }
+                        fn on_file(&mut self) {
+                            self.files += 1;
+                        }
                     }
+                    let (github_resolved, path) = self.github();
                     let mut dirname_reader = DirnameReader {
                         needs_first_dirname: true,
                         outdirname: &mut resolved,
+                        subdirectory: (!path.is_empty()).then(|| Subdirectory::new(path)),
+                        files: 0,
                     };
 
                     let _ = Archiver::extract_to_dir(
@@ -348,33 +478,19 @@ impl ExtractTarball {
                             ..Default::default()
                         },
                     )?;
+                    if let Some(subdirectory) = &dirname_reader.subdirectory {
+                        subdirectory.check(dirname_reader.files)?;
+                    }
 
-                    if !self.github_resolved.is_empty() {
-                        resolved = self.github_resolved;
+                    if !github_resolved.is_empty() {
+                        resolved = github_resolved;
                     }
 
                     // This tag is used to know which version of the package was
                     // installed from GitHub. package.json version becomes sort of
                     // meaningless in cases like this.
                     if !resolved.is_empty() {
-                        // Create/truncate `.bun-tag`, then write the resolved tag.
-                        if sys::File::openat(
-                            extract_destination.fd(),
-                            bun_core::zstr!(".bun-tag"),
-                            sys::O::WRONLY
-                                | sys::O::CREAT
-                                | sys::O::TRUNC
-                                | if cfg!(windows) { 0 } else { sys::O::NOFOLLOW },
-                            0o664,
-                        )
-                        .and_then(|f| f.write_all(resolved))
-                        .is_err()
-                        {
-                            let _ = sys::unlinkat(
-                                extract_destination.fd(),
-                                bun_core::zstr!(".bun-tag"),
-                            );
-                        }
+                        write_github_tag(extract_destination.fd(), resolved, path);
                     }
                 }
                 _ => {
@@ -464,7 +580,7 @@ impl ExtractTarball {
                         &mut bufs.folder_name_buf,
                         name,
                         self.resolution.npm().version,
-                        self.registry,
+                        self.registry(),
                         None,
                     )
                 }
@@ -483,7 +599,7 @@ impl ExtractTarball {
                     }
                     directories::cached_github_folder_name_print(
                         &mut bufs.folder_name_buf,
-                        resolved,
+                        &InstallTag::new(resolved, self.github().1),
                         None,
                     )
                 }

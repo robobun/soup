@@ -280,7 +280,8 @@ type ResolveTaskQueue = UnboundedQueue<Unique<Task::Task>>;
 
 /// The clone tasks whose bare repository is in the cache.
 type RepositoryMap = HashMap<Task::Id, () /* , IdentityContext<Task::Id>, 80 */>;
-/// Git-commit task id -> the SHA it resolved, for the waiters that re-enter.
+/// Git-commit task id -> the SHA it resolved, for the waiters that re-enter. Also
+/// `run_tasks::github_ref_id` -> the commit that the first tarball of the ref names.
 type GitCommitMap = HashMap<Task::Id, Vec<u8> /* , IdentityContext<Task::Id>, 80 */>;
 /// Resolve-task id (git checkout / tarball extract) -> the package that task
 /// appended during the resolve phase. A task's callback queue is drained

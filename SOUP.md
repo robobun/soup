@@ -1756,7 +1756,8 @@ hang and no lifetime problem, and four things that are fixed in this commit:
   everything satisfies, so `#semver:vnext` installed the highest tag. What is not a range by the
   rule that tells `"pkg": "^1.2.3"` from `"pkg": "nightly"` in `dependencies` is now turned away
   first, and so is npm-package-arg's attribute list (`#semver:^1::path:packages/foo`), because bun
-  has no `path:` and the root of the repository is not what that asks for.
+  has no `path:` and the root of the repository is not what that asks for. (Since 2026-12-01 bun
+  reads `path:`, see the entry of that day, and the other attributes are still turned away.)
 - `Version::parse` stops at a byte it does not know and still reports success, so a tag like
   `v9.0.0+build_1` counted as 9.0.0, and a number too large for it reads as 0. Tags are checked in
   full now, with node-semver's limit of 16 digits.
@@ -15045,6 +15046,283 @@ Files: `src/resolver/data_url.rs`, `src/resolver/lib.rs`, `src/http_types/MimeTy
 `test/js/bun/resolve/import-empty.test.js`, `test/integration/bun-types/fixture/build.ts`,
 `test/integration/bun-types/fixture/ts7.1/import-attributes.ts`,
 `test/aot/a-file-imported-as-a-data-url-or-as-base64-is-the-string-that-plain-bun-makes.test.ts`.
+
+### 2026-12-01: `path:` for git and GitHub dependencies, a package in a directory of its repository
+
+A package of another team's monorepo could not be a git dependency. Bun took all that follows the
+`#` for the committish. `main&path:packages/ui` was looked up as a ref, and the install ended with
+`no commit matching "main&path:packages/ui" found for "ui" (but repository exists)`, or with a 404
+of the tarball API for a `github:` dependency. Without the path Bun installs the root of the
+repository, which for a monorepo is a private package under another name. pnpm reads
+`#main&path:packages/ui`, npm reads `#main::path:packages/ui`, and Yarn has `#cwd=`.
+oven-sh/bun#15506 asks for it (59 thumbs up), and #5971, #10280 and #28105 are closed as its
+duplicates. Now it works for every way to write a git dependency:
+
+```json
+{
+  "dependencies": {
+    "@acme/ui": "github:acme/monorepo#main&path:packages/ui",
+    "@acme/icons": "github:acme/monorepo#main&path:packages/icons",
+    "protocol": "git+ssh://git@git.example.com/acme/platform.git#semver:^2.0.0&path:/packages/protocol",
+    "cli": "acme/tools#v1.4.0::path:cli"
+  }
+}
+```
+
+```sh
+bun add "github:acme/monorepo#path:packages/ui"
+# installed @acme/ui@github:acme/monorepo#3f2a9c1&path:packages/ui
+```
+
+- `path:` is a parameter at the start of the fragment and after `&` or `::`. It goes after or in
+  front of the branch, tag, commit or `semver:` range. A `&` without `path:` stays a byte of a ref,
+  so a branch named `a&b` resolves as before. A `/` in front of the path or behind it is ignored,
+  and a path that is only `/` is the root, as for pnpm.
+- Bun installs that directory and nothing else. The `package.json` in it names the package and
+  lists its dependencies. A directory without one is named after its last component. Two
+  directories of one commit are two packages, and two aliases of one directory are one.
+- The install refuses a path with a `.` or `..` component, an empty component, a backslash, a
+  `:`, a `%`, a `#`, a `&`, a control character, bytes that are not UTF-8, or more than 1024
+  bytes. It also refuses a second `path:`, and a branch, tag, commit or range on both sides of it:
+  `invalid git dependency "github:org/mono#main&path:packages/../..": the path has a ".." component in "packages/../.."`.
+  That is an error for a dependency that is required and a warning for an optional one, and it
+  names the package that declares the dependency when that is not the project.
+- A path that is no directory of the commit fails the dependency:
+  `the path "packages/zzz" was not found in the repository of "ui" at <commit>`. For a file, a link
+  or a submodule the words are `is not a directory`, and for a directory that gives no file they
+  are `has no file to install`. A `github:` dependency says `in the archive of "ui"`, because its
+  files are GitHub's archive of the commit. For an optional dependency it is a warning, like a
+  branch that the repository lacks.
+
+How it is built. The design review compared six shapes, from "split the fragment where it is
+used" to "one cache entry per commit with packages as views into it". It picked the one below.
+
+- One parser, `GitFragment::parse` in `src/install/repository.rs`, splits the fragment at the four
+  places that cut a git specifier: the two arms of `parse_with_tag` (package.json) and
+  `parse_append_git` / `parse_append_github` (bun.lock). `Repository` gets a sixth string, `path`.
+  The committish is a clean ref again for every reader: the commit lookup, the tarball URL, the
+  `#semver:` code.
+- A git dependency is one clone and one commit lookup for the repository, and one checkout for
+  each directory. The checkout lists and restores only that directory:
+  `git --literal-pathspecs ls-tree -r -z <commit> -- <path> <the .gitattributes above it> .lfsconfig`,
+  then `git restore` with the directory and those of the other files that exist. It is the two
+  git commands of a root checkout. A literal pathspec has no wildcard. The attribute files are
+  restored because their rules apply to the files below them: with `* text eol=crlf` in the root,
+  a file of the directory has the bytes that a checkout of the whole repository gives it. A test
+  compares the two.
+- The directory is moved out of the staging folder into the cache, and the rest of the staging
+  folder is deleted. Nothing changes a cache entry after it is published. A link in the directory
+  to a file in the directory is a copy of that file, and a link that leaves the directory is not
+  installed. A `github:` dependency installs no link, as for the root of a repository.
+- A `github:` dependency stays one download of the tarball of the repository for each package.
+  Both extractors, the buffered one and the streaming one, write only the entries below the
+  directory. The filter compares the bytes of the entry name with the path, so it is the same on
+  Windows. A directory from which no file was written is an error on the three routes, and never
+  an empty folder.
+- One install reads a GitHub branch once. The first dependency on a branch of a repository
+  downloads `/tarball/<branch>`. The other dependencies on that branch, the root of the repository
+  too, wait for that archive and then download `/tarball/<commit>`. So the packages of one branch
+  are of one commit, also when the branch moves during the install. A dependency that bun.lock
+  has keeps its commit.
+- One value, `InstallTag`, is what a package of a repository is known by: `<resolved>` for the
+  root and `<resolved>_p<key>` for a directory. The key is 32 hex digits, the first 16 bytes of
+  the SHA-256 of the path. The cache folder (`@G@<tag>`, `@GH@<tag>@@@1`), the checkout task, the
+  `.bun-tag` of the installed copy, the store entry of the isolated linker and the third element
+  of the bun.lock row all have it. The functions that took `resolved` as an identity take the tag
+  type now, so a site that was missed does not compile. A dependency that moves to another
+  directory of the same commit is installed again, because its `.bun-tag` differs.
+- The key was 16 hex digits of a wyhash at first. The review of the commit made two directory
+  names with one such key in 44 ms, and a project that shared the cache got the files of the
+  other directory. The projects of a machine share one cache, so the key has to resist that.
+
+The lockfile. A row has the path in its resolution and the tag as its third element:
+
+```jsonc
+"@acme/ui": ["@acme/ui@github:acme/monorepo#3f2a9c1&path:packages/ui", {}, "acme-monorepo-3f2a9c1_p26725b8410f0a6b1027ca7ee545ac941", "sha512-..."],
+```
+
+The reader takes the commit from in front of the key. It reads the shape of the key and does not
+compare its digits with the path, so a Bun that makes the key in another way still reads the
+file. A row that has a key and no path is refused in bun.lock and in bun.lockb: it is what a Bun
+that does not read `path:` saves, and it was loaded as a repository root before.
+
+A bun.lock that has such a row is stamped `"lockfileVersion": 4`, by the rule that stamps 3 for
+scoped overrides, and a bun.lockb is written as format 4. A bun.lock of version 2 without one
+keeps its version. This is for a Bun that does not read `path:`. Measured with Bun 1.4.3-canary.1
+on lockfiles that this build wrote:
+
+| Lockfile                                 | Cache | Bun 1.4.3                                                         |
+| ---------------------------------------- | ----- | ----------------------------------------------------------------- |
+| bun.lock, version 4                      | cold  | `Unsupported lockfile version 4`, exit 1 with `--frozen-lockfile` |
+| bun.lockb, format 4                      | cold  | `Unexpected lockfile version`, exit 1 with `--frozen-lockfile`    |
+| the row in a file of version 2 (a merge) | cold  | `pathspec '<commit>_p<key>' did not match`, exit 1                |
+| the same                                 | warm  | exit 0, and the directory is installed from the cache             |
+
+In no run did it install the root of the repository under the name of the package. Without the
+tag and the stamp it would: the design review ran that with a bun.lockb row.
+
+Migrations.
+
+- `pnpm-lock.yaml` records the directory as `resolution.path`, and upstream refused such a
+  lockfile ("which bun does not support"). It is migrated now, for a git repository and for a
+  GitHub tarball.
+- A `yarn.lock` of Yarn Berry with `#cwd=<directory>` is migrated, and the git ranges of
+  package.json are rewritten with it: `#commit=<v>`, `#head=<v>` and `#tag=<v>` to `#<v>`,
+  `#semver=<range>` to `#semver:<range>`, `cwd=<directory>` to `path:<directory>`. Without the
+  rewrite `bun update` looked for a branch named `cwd=packages/a`. `#workspace=` names a
+  workspace and not a directory, and stays refused.
+- The yarn.lock that `bun install --yarn` writes has the path, and the reader of yarn.lock keeps
+  it. Before, bun read its own file back as the root of the repository.
+- `package-lock.json`: npm keeps the directory in `resolved` only for a dependency on a full
+  commit, and it installs the root of the repository for `#<branch>::path:<directory>` (run with
+  npm 11.16.0). The migration installed the root under the name of the package. Now the directory
+  belongs to the entry: every dependency on it, its `resolved` and the `overrides` for its name
+  say which directory it is. When they agree, the package is that directory, also where npm had
+  the root. When two of them name different directories, the lockfile is not migrated:
+  `package-lock.json entry "node_modules/sub" is in more than one directory of a git repository, which bun does not install: "packages/sub" and "packages/other"`.
+
+`bun pm sbom` writes the directory after the commit: `git+https://github.com/owner/mono.git@<commit>#packages/a`
+as the SPDX download location and in the `vcs_url` of the package URL. Two directories of one
+commit had one location before. A directory of a GitHub repository has no hash in the document,
+because bun.lock has the hash of the whole archive.
+
+Costs for an install without `path:`, measured on a debug build of this commit.
+
+- The parser runs when a git or GitHub specifier is parsed and when that dependency is resolved,
+  and never for an npm one. Counted with breakpoints in gdb: `GitFragment::parse` ran 10 times in
+  a fresh install of one git and one GitHub dependency, and 0 times in `bun pm ls --all` over the
+  220 packages of `bench/install`. Each run is one search for `path:` in the text after the `#`.
+  The check of a path, the SHA-256 of the key and the filter of archive entries ran 0 times in
+  both.
+- A save looks once at the kind of each package for one in a directory: one pass over an array,
+  for bun.lock and for bun.lockb.
+- A GitHub dependency on a branch, a tag, a short commit or no ref keeps the commit of its archive
+  for the other dependencies of the install. For each such dependency that is 3 allocations (the
+  lower-cased `owner/repo` twice, the commit once), 5 map lookups and 2 map inserts, counted in
+  the code. It is one request, as before. A dependency on a full commit does not pay it.
+- That install writes the bytes that Bun 1.4.3-canary.1 writes: bun.lock and bun.lockb are
+  identical (`cmp`), `bun pm hash` is equal, `node_modules` is the same, and the cache has the
+  same four entries with the same `.bun-tag`.
+- A git dependency is five git commands, for the root and for a directory. On a repository of
+  20,022 files, `git restore` writes 21 files for `#main&path:/packages/a` (the 20 of the package
+  and the `.gitattributes` of the root) and 20,022 for the root.
+- `ExtractTarball` is 8 bytes smaller (272 to 264), because the registry and the GitHub tag
+  shared no resolution and are one enum now, so every task slot is 8 bytes smaller (624 to 616).
+  `Repository` is 48 bytes (40 before) inside a union of 64, so `Resolution` (72) and `Dependency`
+  (224) keep their size. `GitCheckoutRequest` is 224 bytes (192 before). The sizes are read from
+  both builds. No test or assertion pins them.
+- Not measured: the size of a release binary (a release build needs more than the 16 GB of memory
+  of this machine), instructions and system calls (`perf` and `strace` are not on it).
+
+Not done.
+
+- Each directory of a `github:` repository is one download of the whole archive. Two directories
+  and the root of one branch are 3 downloads: one of the branch and two of the commit. A shared
+  download would make them one. `main` and `refs/heads/main` are two refs for the rule of one
+  commit for each branch.
+- `#workspace=<name>` of Yarn. It needs the workspace list of the repository.
+- A `workspace:`, `catalog:` or `file:../sibling` dependency of the package is not resolved. Bun
+  does not read the workspaces and catalogs of the repository that a git dependency comes from,
+  and the other directories are not installed. pnpm fails there too. The error names the package
+  that declares the dependency, and a note gives the `overrides` entry that installs the sibling
+  from its own directory. A resolver of siblings is a feature of its own.
+- The `prepare` script runs in the installed directory, which holds only that directory.
+- `bunx` names the binary after the repository, not after the directory.
+- A path with `%` is refused. pnpm decodes it. A directory with `&` in its name cannot be named.
+- The security scanner gets `&path:` in `version` and `requestedRange`. Its `tarball` for a
+  directory of a GitHub repository is the archive of the whole repository, and the payload has
+  no field for the directory.
+- A tarball URL with `#path:` installs the root of the archive, as before and as npm and pnpm do.
+- With the isolated linker, a bun.lock row whose directory has no file to install fails with
+  the name of the error (`NoFileToInstall`) and not with the sentence.
+- Yarn's older `#commit:<v>` spellings, and the git ranges in the catalogs and the
+  `packageExtensions` of `.yarnrc.yml`, are not rewritten.
+
+Tests: 122 new ones. 78 are in `test/cli/install/bun-install-git-deps.test.ts`: both linkers,
+both extractors with an archive that `git archive` made and that is large enough to stream, the
+spellings, `bun add`, `bun update`, `bun patch`, `--frozen-lockfile` with a cold and a warm cache,
+a move to another directory, `#semver:` with a path, the failures and their messages, an optional
+dependency, the attribute files, a branch that moves during the install, a package with
+dependencies, a `bin` and a `prepare` script, bun.lock and bun.lockb, and a bun.lockb that Bun
+1.2.22 wrote. 10 are in `bun-install.test.ts` (`blockExoticSubdeps`), 4 in `bun-prune.test.ts`, 2
+in `bun-pm-sbom.test.ts`, 7 in `migration/pnpm-lock-v9.test.ts`, 7 in `migration/yarn-berry.test.ts`,
+11 in `migration/migrate.test.ts` and 3 in `migration/yarn-lock-migration.test.ts`. With Bun
+1.4.3-canary.1, 119 of them fail and 3 pass: those 3 hold only that nothing hangs, and that the
+bytes of an old bun.lockb are no path. The fixes that followed the review were made test first.
+Each test was seen to fail on a debug build of the commit as it was, except for the tests that
+pin what worked already.
+
+On a debug build of this commit, 111 of the 112 test files of `test/cli/install` pass (14,031
+tests), and so does `test/js/bun/archive.test.ts` (304). `semver.test.ts` does not start on this
+machine, because the `semver` package that it imports is not installed. The source lints pass.
+The install and archive crates type-check for Windows, macOS and musl. Nothing ran on Windows or
+macOS.
+
+Self-review. The commit was pushed at 23:15 UTC on its day, before the review of it had ended.
+The review kept the feature and its shape, and raised 43 concerns: one about the design of the
+path key, 32 to fix and 10 to consider. Four amends on 2026-12-02 answer them.
+
+- Fixed, with tests: the path key (SHA-256), the reader of the lockfile row, one commit for each
+  GitHub branch, the streaming extractor, a directory without a file, `&` and bytes that are not
+  UTF-8 in a path, the name of a package without a name, the pathspec variables of git, a refused
+  path of an optional dependency, the dependencies on sibling directories, the Yarn ranges of
+  package.json, the order of the dependents in package-lock.json, the yarn.lock of `--yarn`,
+  `bun pm sbom`, the type of `lockfileVersion`, `.lfsconfig`.
+- Fixed by reading only, because it cannot run here: the filter of archive entries on Windows for
+  a directory name that is not ASCII.
+- Tests for what worked and had none: `blockExoticSubdeps` with directories, a GitHub dependency
+  that moves to another directory, a package that is used as a package, `bun patch`, `bun prune`,
+  the isolated store, a `file:` folder inside the directory, a bun.lockb of format 4 with a bad
+  path.
+- Not fixed, and listed under "Not done": the payload of the security scanner, and `#path:` on a
+  tarball URL.
+- Not taken: a type of its own for a checked path. The review called it optional. One rule checks
+  every path, and a test reads every accepted path back from bun.lock.
+
+Not a cherry-pick by itself. Picked onto upstream `main` alone, the commit conflicts in 13 files
+(9 hunks in `PackageManagerEnqueue.rs`). It sits on the soup commits for `#semver:` ranges
+(3910dc1c307), `blockExoticSubdeps` (76421fedc6b) and `bun pm sbom` (bdbcbf59b04), and those do
+not pick alone either.
+
+Open pull requests of upstream that edit the same code: oven-sh/bun#48261 (`files` and
+`.npmignore` for git and GitHub dependencies) changes the three places that write a package of a
+repository, and its filter has to run on the directory after this commit. oven-sh/bun#49693
+rewrites the strings of bun.lock, oven-sh/bun#49259 the type of `BunLockFile`, and
+oven-sh/bun#49450, oven-sh/bun#36476 and oven-sh/bun#40284 touch the same files. If upstream takes
+`lockfileVersion` 4 or bun.lockb format 4 for something else, this commit has to move to the next
+number at the rebase.
+
+Credit: oven-sh/bun#33251 by AntoineAtMistral and oven-sh/bun#27892 by raimannma did this before.
+A sweep of stale pull requests closed both, the second one on 2026-11-30, and no maintainer had
+reviewed them. Their data model is kept: the `path` field, the split at the four parsers, the
+path in the checkout id. The rest did not apply to the current install code (15 of 16 files).
+
+Rebase notes: six conflicts. Upstream split `bundler_compile.test.ts` in three (two patches moved
+their tests to `bundler_compile_imports.test.ts`), removed the count pass of the lockfile strings
+(the `jsr:` patch lost its count functions), took transpiler cache version 54 (`import.meta.hot`
+is 55 now), and renamed a hash map in `BunPlugin.h`. The WebKit bump removed `String::utf8()`,
+which the Web Storage patch used once. Nothing was dropped.
+
+Files: `src/install/repository.rs` (`GitFragment`, `InstallTag`), `src/install_types/resolver_hooks.rs`
+(`Repository.path`), `src/install/dependency.rs`, `src/install/git_runner.rs`,
+`src/install/extract_tarball.rs`, `src/install/TarballStream.rs`, `src/archive/lib.rs`
+(the `subdirectory_entry` hook), `src/install/error.rs`, `src/install/PackageManagerTask.rs`,
+`src/install/PackageManager.rs`, `src/install/PackageManager/PackageManagerEnqueue.rs`,
+`src/install/PackageManager/runTasks.rs`, `src/install/PackageManager/UpdateRequest.rs`,
+`src/install/PackageManager/PackageManagerDirectories.rs`, `src/install/PackageInstall.rs`,
+`src/install/prune.rs`, `src/install/padding_checker.rs`, `src/install/lockfile.rs`,
+`src/install/lockfile/bun.lock.rs`, `src/install/lockfile/bun.lockb.rs`,
+`src/install/lockfile/lockfile_json_stringify_for_debugging.rs`, `src/install/resolution.rs`,
+`src/install/pnpm.rs`, `src/install/yarn.rs`, `src/install/yarn_berry.rs`,
+`src/install/migration/npm_lock.rs`, `src/runtime/cli/pm_sbom_command.rs`,
+`packages/bun-types/bun.d.ts`, `docs/pm/cli/add.mdx`, `docs/pm/cli/install.mdx`,
+`docs/pm/cli/pm.mdx`, `docs/pm/lockfile.mdx`, `docs/guides/install/add-git.mdx`,
+`test/cli/install/bun-install-git-deps.test.ts`, `test/cli/install/bun-install.test.ts`,
+`test/cli/install/bun-prune.test.ts`, `test/cli/install/bun-pm-sbom.test.ts`,
+`test/cli/install/fixtures/bun.lockb.v2-github`, `test/cli/install/migration/pnpm-lock-v9.test.ts`,
+`test/cli/install/migration/yarn-berry.test.ts`, `test/cli/install/migration/migrate.test.ts`,
+`test/cli/install/migration/yarn-lock-migration.test.ts`,
+`test/integration/bun-types/fixture/install.ts`.
 
 ## Dropped
 

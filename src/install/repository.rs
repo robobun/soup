@@ -1,5 +1,6 @@
 use core::cmp::Ordering;
 use core::fmt;
+use std::borrow::Cow;
 
 use bstr::BStr;
 use bun_alloc::AllocError;
@@ -7,6 +8,7 @@ use bun_core::ZBox;
 use bun_core::strings;
 use bun_semver::string::Buf as StringBuf;
 use bun_semver::{SlicedString, Version, query};
+use bun_sha_hmac::sha as Crypto;
 use bun_url::PercentEncoding;
 
 use crate::dependency::{self as Dependency, TagExt as _};
@@ -52,6 +54,16 @@ impl GitEnv {
         map.remove(b"BUN_INTERNAL_BUNX_HAS_COPY");
         // Git ignores `refs/replace`, so a commit hash always gives the content that it names.
         bun_core::handle_oom(map.put(b"GIT_NO_REPLACE_OBJECTS", b"1"));
+        // The checkout of a directory runs with `--literal-pathspecs`, and git stops when the
+        // environment sets another pathspec mode. A hook of `git --icase-pathspecs` has one.
+        for pathspec_mode in [
+            b"GIT_LITERAL_PATHSPECS".as_slice(),
+            b"GIT_GLOB_PATHSPECS",
+            b"GIT_NOGLOB_PATHSPECS",
+            b"GIT_ICASE_PATHSPECS",
+        ] {
+            map.remove(pathspec_mode);
+        }
 
         if let Some(configured) = configured {
             // Prompts are off by default, because the install's own output would hide them.
@@ -131,10 +143,89 @@ pub(crate) fn github_tarball_tag(owner: &[u8], repo: &[u8], commit: &[u8]) -> Op
     is_safe_resolved_tag(&tag).then_some(tag)
 }
 
+/// What one package of a repository is known by: in the name of its cache folder, in its
+/// `.bun-tag`, in its checkout task and in the third element of its bun.lock row. It is
+/// `resolved` for the repository root and `<resolved>_p<key of the path>` for a directory, so
+/// two directories of one commit are two packages, and a bun that does not read `path:` finds no
+/// commit and no cache folder by that name.
+///
+/// The key is the first 16 bytes of the SHA-256 of the path, as 32 hex digits. The projects of a
+/// machine share one cache, and the name of a cache folder has nothing else of the path, so the
+/// author of a repository must not be able to make two paths with one key.
+pub struct InstallTag<'a>(Cow<'a, [u8]>);
+
+const PATH_KEY_PREFIX: &[u8] = b"_p";
+const PATH_KEY_DIGITS: usize = 32;
+const PATH_KEY_LEN: usize = PATH_KEY_PREFIX.len() + PATH_KEY_DIGITS;
+
+impl<'a> InstallTag<'a> {
+    /// The remedy for a lockfile in which a package without a path has the tag of a directory.
+    pub(crate) const SAVED_WITHOUT_PATH_NOTE: &'static str = "a bun that does not read \"path:\" saved this lockfile: restore it, or run \"bun install\" to resolve the dependencies again";
+
+    /// `resolved` is a commit, `<owner>-<repo>-<commit>`, or a committish that is not resolved
+    /// yet. `path` is one that `GitFragment` accepts.
+    pub(crate) fn new(resolved: &'a [u8], path: &[u8]) -> Self {
+        if path.is_empty() {
+            return Self(Cow::Borrowed(resolved));
+        }
+        Self(Cow::Owned(
+            [resolved, Self::path_key(path).as_slice()].concat(),
+        ))
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Whether `tag` is the tag of `resolved` and `path`.
+    pub(crate) fn matches(tag: &[u8], resolved: &[u8], path: &[u8]) -> bool {
+        if path.is_empty() {
+            return tag == resolved;
+        }
+        tag.len() == resolved.len() + PATH_KEY_LEN
+            && tag.starts_with(resolved)
+            && tag[resolved.len()..] == Self::path_key(path)
+    }
+
+    /// What the tag of a package in `path` ends with.
+    pub(crate) fn path_key(path: &[u8]) -> [u8; PATH_KEY_LEN] {
+        let mut digest = [0u8; Crypto::SHA256::DIGEST];
+        Crypto::SHA256::hash(path, &mut digest);
+        let mut key = [0u8; PATH_KEY_LEN];
+        let (prefix, digits) = key.split_at_mut(PATH_KEY_PREFIX.len());
+        prefix.copy_from_slice(PATH_KEY_PREFIX);
+        bun_core::fmt::bytes_to_hex_lower(&digest[..PATH_KEY_DIGITS / 2], digits);
+        key
+    }
+
+    /// `resolved` of a tag that ends with the key of a path, and `None` for the tag of a
+    /// repository root. Only the shape of the key is read: a lockfile has the path next to the
+    /// tag, so what it holds does not depend on how a bun makes the key.
+    pub(crate) fn before_path_key(tag: &[u8]) -> Option<&[u8]> {
+        let (resolved, key) = tag.split_at(tag.len().checked_sub(PATH_KEY_LEN)?);
+        let digits = key.strip_prefix(PATH_KEY_PREFIX)?;
+        digits.iter().all(u8::is_ascii_hexdigit).then_some(resolved)
+    }
+}
+
 /// `#semver:<range>`: npm, pnpm and yarn resolve such a git dependency to the highest
 /// version tag of the repository that satisfies the range.
 pub(crate) fn is_semver_committish(committish: &[u8]) -> bool {
     committish.starts_with(b"semver:")
+}
+
+/// All 40 digits of a commit. A branch or a tag can move between two requests for it, and this
+/// cannot.
+pub(crate) fn is_full_commit(committish: &[u8]) -> bool {
+    committish.len() == 40 && committish.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// The commit in `resolved`, which is `<owner>-<repo>-<commit>` for a GitHub package.
+pub(crate) fn commit_of_resolved(resolved: &[u8]) -> &[u8] {
+    match strings::last_index_of_char(resolved, b'-') {
+        Some(i) => &resolved[i + 1..],
+        None => resolved,
+    }
 }
 
 /// The range of a `semver:` committish. Percent-decoded: `semver:%5E1.2.3` is how a
@@ -180,8 +271,8 @@ fn version_of_tag(tag: &[u8]) -> Option<&[u8]> {
 /// Whether `range` is something `query::parse` should see. It takes any text (`nightly`
 /// parses to no comparator at all, `vnext` to one that every version satisfies), so what
 /// is not a range by the rule that tells `"pkg": "^1.2.3"` from `"pkg": "nightly"` is
-/// turned away first. `:` is npm's `::path:` attribute separator, which is not supported.
-/// An empty range stands for every release.
+/// turned away first, and so is one with a `:`, which no range has. An empty range stands for
+/// every release.
 fn is_version_range(range: &[u8]) -> bool {
     range.is_empty()
         || (Dependency::Tag::infer(range) == Dependency::Tag::Npm
@@ -258,13 +349,186 @@ pub(crate) fn max_satisfying_tag<'a>(ls_remote: &'a [u8], range: &[u8]) -> Optio
     best.map(|best| best.commit)
 }
 
+/// What follows the `#` of a git or GitHub dependency: a committish, the directory of the package
+/// in the repository, or both. pnpm joins the two with `&` (`#main&path:packages/a`), npm with
+/// `::`. Each part is a slice of the text that was parsed.
+#[derive(Clone, Copy)]
+pub(crate) struct GitFragment<'a> {
+    /// As written: a ref, a commit or `semver:<range>`.
+    pub(crate) committish: &'a [u8],
+    /// Components joined by `/`, with none in front or behind. Empty for the repository root.
+    pub(crate) path: &'a [u8],
+}
+
+/// The part of a fragment that a rule refuses, and the rule.
+pub(crate) struct GitFragmentError<'a> {
+    rejected: &'a [u8],
+    rule: &'static str,
+}
+
+impl GitFragmentError<'_> {
+    pub(crate) fn rule(&self) -> &'static str {
+        self.rule
+    }
+}
+
+impl fmt::Display for GitFragmentError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} in \"{}\"",
+            self.rule,
+            bun_core::fmt::escape_control_chars(self.rejected)
+        )
+    }
+}
+
+impl<'a> GitFragment<'a> {
+    const PATH_KEY: &'static [u8] = b"path:";
+    /// A path is a part of the name of a file in the cache, and of a row of bun.lock.
+    pub(crate) const MAX_PATH_LEN: usize = 1024;
+
+    /// A fragment without a `path:` parameter is the committish, as it is written.
+    pub(crate) fn parse(fragment: &'a [u8]) -> Result<Self, GitFragmentError<'a>> {
+        let Some((before, value, after)) = Self::path_parameter(fragment) else {
+            return Ok(Self {
+                committish: fragment,
+                path: b"",
+            });
+        };
+        let refuse = |rule| {
+            Err(GitFragmentError {
+                rejected: fragment,
+                rule,
+            })
+        };
+        if Self::path_parameter(after).is_some() {
+            return refuse("\"path:\" is given more than once");
+        }
+        if !before.is_empty() && !after.is_empty() {
+            return refuse("a branch, tag, commit or range is given on both sides of \"path:\"");
+        }
+        Ok(Self {
+            committish: if before.is_empty() { after } else { before },
+            path: Self::checked_path(value)?,
+        })
+    }
+
+    /// Whether the fragment has a `path:` parameter, with a value that is accepted or not.
+    pub(crate) fn has_path(fragment: &'a [u8]) -> bool {
+        Self::path_parameter(fragment).is_some()
+    }
+
+    /// Returns the text before the first `path:` parameter, its value, and the text after it.
+    /// `path:` is a parameter at the start of the fragment and after `&` or `::`. A `&` without
+    /// it is a byte of a ref.
+    fn path_parameter(fragment: &'a [u8]) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
+        let mut searched = 0;
+        loop {
+            let at = searched + strings::index_of(&fragment[searched..], Self::PATH_KEY)?;
+            let before = match &fragment[..at] {
+                [] => Some(&fragment[..0]),
+                before => (before.strip_suffix(b"::")).or_else(|| before.strip_suffix(b"&")),
+            };
+            let rest = &fragment[at + Self::PATH_KEY.len()..];
+            if let Some(before) = before {
+                let separator = match (
+                    strings::index_of_char_usize(rest, b'&'),
+                    strings::index_of(rest, b"::"),
+                ) {
+                    (Some(amp), Some(colons)) if colons < amp => Some((colons, 2)),
+                    (Some(amp), _) => Some((amp, 1)),
+                    (None, Some(colons)) => Some((colons, 2)),
+                    (None, None) => None,
+                };
+                return Some(match separator {
+                    Some((end, len)) => (before, &rest[..end], &rest[end + len..]),
+                    None => (before, rest, &rest[rest.len()..]),
+                });
+            }
+            searched = at + Self::PATH_KEY.len();
+        }
+    }
+
+    /// The value of `path:` as a path that stays in the repository, and that a bun.lock row
+    /// gives back as it is. pnpm writes it with a `/` in front. A lockfile and a migration check
+    /// the path they read with this too.
+    pub(crate) fn checked_path(value: &'a [u8]) -> Result<&'a [u8], GitFragmentError<'a>> {
+        let refuse = |rule| {
+            Err(GitFragmentError {
+                rejected: value,
+                rule,
+            })
+        };
+        let path = strings::trim(value, b"/");
+        if path.is_empty() {
+            return Ok(path);
+        }
+        if path.len() > Self::MAX_PATH_LEN {
+            return refuse("the path is longer than 1024 bytes");
+        }
+        if let Some(at) = strings::index_of_any(path, b"\\:%#&") {
+            return refuse(match path[at] {
+                b'\\' => "the path has a backslash",
+                b':' => "the path has a \":\"",
+                // pnpm decodes it, and one directory must not have two spellings.
+                b'%' => "the path has a \"%\"",
+                // It ends the value of `path:`.
+                b'&' => "the path has a \"&\"",
+                _ => "the path has a \"#\"",
+            });
+        }
+        if !strings::is_valid_utf8(path) {
+            return refuse("the path is not valid UTF-8");
+        }
+        if Dependency::contains_control_character(path) {
+            return refuse("the path has a control character");
+        }
+        for component in strings::split(path, b"/") {
+            match component {
+                b"" => return refuse("the path has an empty component"),
+                b"." => return refuse("the path has a \".\" component"),
+                b".." => return refuse("the path has a \"..\" component"),
+                _ => {}
+            }
+        }
+        Ok(path)
+    }
+}
+
+/// Why a repository of a lockfile is not read.
+#[derive(Debug)]
+pub enum ParseRepositoryError {
+    OutOfMemory,
+    /// The rule of `GitFragment` that its fragment breaks.
+    Fragment(&'static str),
+}
+
+impl From<AllocError> for ParseRepositoryError {
+    fn from(_: AllocError) -> Self {
+        ParseRepositoryError::OutOfMemory
+    }
+}
+
+impl From<GitFragmentError<'_>> for ParseRepositoryError {
+    fn from(err: GitFragmentError<'_>) -> Self {
+        ParseRepositoryError::Fragment(err.rule)
+    }
+}
+
 /// Install-tier `Repository` behaviour: parsing, formatting, clone URL forms.
 pub trait RepositoryExt: Sized {
-    fn parse_append_git(input: &[u8], buf: &mut StringBuf<'_>) -> Result<Repository, AllocError>;
-    fn parse_append_github(input: &[u8], buf: &mut StringBuf<'_>)
-    -> Result<Repository, AllocError>;
+    fn parse_append_git(
+        input: &[u8],
+        buf: &mut StringBuf<'_>,
+    ) -> Result<Repository, ParseRepositoryError>;
+    fn parse_append_github(
+        input: &[u8],
+        buf: &mut StringBuf<'_>,
+    ) -> Result<Repository, ParseRepositoryError>;
     /// For a checkout whose package.json has no `name` (or no package.json at all).
     fn fallback_package_name<'a>(&'a self, string_buf: &'a [u8]) -> &'a [u8];
+    fn install_tag<'a>(&'a self, buf: &'a [u8]) -> InstallTag<'a>;
     fn format_as(&self, label: &str, buf: &[u8], writer: &mut impl fmt::Write) -> fmt::Result;
     fn fmt_store_path<'a>(&'a self, label: &'a str, string_buf: &'a [u8])
     -> StorePathFormatter<'a>;
@@ -278,17 +542,25 @@ pub trait RepositoryExt: Sized {
 }
 
 impl RepositoryExt for Repository {
-    fn parse_append_git(input: &[u8], buf: &mut StringBuf<'_>) -> Result<Repository, AllocError> {
+    fn parse_append_git(
+        input: &[u8],
+        buf: &mut StringBuf<'_>,
+    ) -> Result<Repository, ParseRepositoryError> {
         let mut remain = input;
         if remain.starts_with(b"git+") {
             remain = &remain[b"git+".len()..];
         }
         if let Some(hash) = strings::last_index_of_char(remain, b'#') {
-            return Ok(Repository {
+            let fragment = GitFragment::parse(&remain[hash + 1..])?;
+            let mut result = Repository {
                 repo: buf.append(&remain[..hash])?,
-                committish: buf.append(&remain[hash + 1..])?,
+                committish: buf.append(fragment.committish)?,
                 ..Default::default()
-            });
+            };
+            if !fragment.path.is_empty() {
+                result.path = buf.append(fragment.path)?;
+            }
+            return Ok(result);
         }
         Ok(Repository {
             repo: buf.append(remain)?,
@@ -299,12 +571,12 @@ impl RepositoryExt for Repository {
     fn parse_append_github(
         input: &[u8],
         buf: &mut StringBuf<'_>,
-    ) -> Result<Repository, AllocError> {
+    ) -> Result<Repository, ParseRepositoryError> {
         let mut remain = input;
         if remain.starts_with(b"github:") {
             remain = &remain[b"github:".len()..];
         }
-        let (before_hash, committish) = match strings::last_index_of_char(remain, b'#') {
+        let (before_hash, fragment) = match strings::last_index_of_char(remain, b'#') {
             Some(hash) => (&remain[..hash], Some(&remain[hash + 1..])),
             None => (remain, None),
         };
@@ -319,19 +591,32 @@ impl RepositoryExt for Repository {
             ..Default::default()
         };
 
-        if let Some(committish) = committish {
-            result.committish = buf.append(committish)?;
+        if let Some(fragment) = fragment {
+            let fragment = GitFragment::parse(fragment)?;
+            result.committish = buf.append(fragment.committish)?;
+            if !fragment.path.is_empty() {
+                result.path = buf.append(fragment.path)?;
+            }
         }
 
         Ok(result)
     }
 
     fn fallback_package_name<'a>(&'a self, string_buf: &'a [u8]) -> &'a [u8] {
+        // Two directories of one repository are two packages.
+        let path = self.path.slice(string_buf);
+        if !path.is_empty() {
+            return Dependency::lockfile_name_or_unnamed(bun_paths::basename(path));
+        }
         let mut repo = self.repo.slice(string_buf);
         if let Some(hash_index) = strings::index_of_char(repo, b'#') {
             repo = &repo[..hash_index as usize];
         }
         Dependency::fallback_package_name(repo)
+    }
+
+    fn install_tag<'a>(&'a self, buf: &'a [u8]) -> InstallTag<'a> {
+        InstallTag::new(self.resolved.slice(buf), self.path.slice(buf))
     }
 
     fn format_as(&self, label: &str, buf: &[u8], writer: &mut impl fmt::Write) -> fmt::Result {
@@ -364,11 +649,7 @@ impl RepositoryExt for Repository {
     }
 
     fn resolved_commit<'a>(&'a self, buf: &'a [u8]) -> &'a [u8] {
-        let resolved = self.resolved.slice(buf);
-        match strings::last_index_of_char(resolved, b'-') {
-            Some(i) => &resolved[i + 1..],
-            None => resolved,
-        }
+        commit_of_resolved(self.resolved.slice(buf))
     }
 
     fn try_ssh(url: &[u8]) -> Option<Vec<u8>> {
@@ -484,6 +765,10 @@ impl<'a> fmt::Display for StorePathFormatter<'a> {
                 self.repo.committish.fmt_store_path(self.string_buf)
             )?;
         }
+        let path = self.repo.path.slice(self.string_buf);
+        if !path.is_empty() {
+            write!(writer, "{}", BStr::new(&InstallTag::path_key(path)))?;
+        }
         Ok(())
     }
 }
@@ -512,6 +797,7 @@ impl<'a> fmt::Display for Formatter<'a> {
         }
         write!(writer, "{}", BStr::new(repo))?;
 
+        let mut has_ref = true;
         if !self.repository.resolved.is_empty() {
             writer.write_str("#")?;
             let resolved = self.repository.resolved_commit(self.buf);
@@ -523,6 +809,14 @@ impl<'a> fmt::Display for Formatter<'a> {
                 "{}",
                 BStr::new(self.repository.committish.slice(self.buf))
             )?;
+        } else {
+            has_ref = false;
+        }
+        // The spelling of pnpm, which `GitFragment` reads back from bun.lock.
+        let path = self.repository.path.slice(self.buf);
+        if !path.is_empty() {
+            writer.write_str(if has_ref { "&path:" } else { "#path:" })?;
+            write!(writer, "{}", BStr::new(path))?;
         }
         Ok(())
     }

@@ -97,6 +97,10 @@ where
             w.write(info.resolved.slice(sb))?;
             w.object_field(b"package_name")?;
             w.write(info.package_name.slice(sb))?;
+            if !info.path.is_empty() {
+                w.object_field(b"path")?;
+                w.write(info.path.slice(sb))?;
+            }
 
             let _ = w.end_object();
         }
@@ -492,6 +496,7 @@ fn format_version_name(v: FormatVersion) -> &'static str {
         FormatVersion::V1 => "v1",
         FormatVersion::V2 => "v2",
         FormatVersion::V3 => "v3",
+        FormatVersion::V4 => "v4",
         _ => "",
     }
 }

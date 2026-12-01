@@ -101,6 +101,8 @@ interface Commit {
   message: string;
   files: Record<string, string>;
   links?: Record<string, string>;
+  /** Submodules: path -> the commit of the other repository that the path is at. */
+  submodules?: Record<string, string>;
 }
 
 function fastImportData(text: string) {
@@ -112,7 +114,7 @@ function fastImportData(text: string) {
 // regenerates the static files that dumb HTTP clients read.
 async function commitTo(bare: string, commits: Commit[]) {
   let stream = "";
-  for (const { ref, from, message, files, links } of commits) {
+  for (const { ref, from, message, files, links, submodules } of commits) {
     stream += `commit ${ref}\n`;
     stream += `committer ${gitEnv.GIT_COMMITTER_NAME} <${gitEnv.GIT_COMMITTER_EMAIL}> 0 +0000\n`;
     stream += fastImportData(message);
@@ -124,6 +126,9 @@ async function commitTo(bare: string, commits: Commit[]) {
     }
     for (const [path, target] of Object.entries(links ?? {})) {
       stream += `M 120000 inline ${path}\n${fastImportData(target)}`;
+    }
+    for (const [path, commit] of Object.entries(submodules ?? {})) {
+      stream += `M 160000 ${commit} ${path}\n`;
     }
     stream += "\n";
   }
@@ -3157,8 +3162,8 @@ test.concurrent(
       tag: "nightly",
       // what the range parser would read as a comparator that everything satisfies
       word: "vnext",
-      // npm's attribute list: `path:` is not supported, and the root of the repository is not what it asks for
-      attributes: "1.0.0::path:packages/sub",
+      // a `:` that starts no `path:` is in no range
+      attributes: "1.0.0::pathspec:sub",
     };
     const aliases = Object.keys(ranges);
     const project = writeProject(
@@ -3198,6 +3203,3007 @@ test.concurrent(
     expect(skipped.exitCode).toBe(0);
   },
   30_000,
+);
+
+// `#path:<directory>` (issue #15506): the package is a directory of the
+// repository, as for pnpm (`#main&path:packages/a`) and npm (`#main::path:packages/a`).
+// The fixture is a repository that holds a package in its root and more in
+// directories, as a workspace does. Each index.js exports its own marker.
+const monoPackages: Record<string, { name?: string; marker: string }> = {
+  "": { name: "mono-root", marker: "mono-root" },
+  "packages/a": { name: "@mono/a", marker: "mono-a" },
+  "packages/b": { name: "@mono/b", marker: "mono-b" },
+  "packages/nested/deep": { name: "deep", marker: "mono-deep" },
+  // no package.json: it is named after its directory
+  "packages/unnamed": { marker: "mono-unnamed" },
+};
+
+function monoFiles(version = "1.0.0") {
+  const files: Record<string, string> = {
+    // not a directory
+    "packages/a-file": "a file\n",
+    "packages/a/lib/util.js": indexJs("mono-a-util"),
+  };
+  for (const [directory, { name, marker }] of Object.entries(monoPackages)) {
+    const at = (file: string) => (directory ? `${directory}/${file}` : file);
+    if (name) files[at("package.json")] = JSON.stringify({ name, version });
+    files[at("index.js")] = indexJs(version === "1.0.0" ? marker : `${marker}@${version}`);
+  }
+  return files;
+}
+
+const monoLinks = {
+  // stays in the package: installed as a copy of the file
+  "packages/a/inside.js": "lib/util.js",
+  // leaves the package: not installed
+  "packages/a/outside.js": "../../index.js",
+  // a directory of the repository only through a link
+  "packages/a-link": "a",
+};
+
+// What a test commits with the fixture.
+type MoreOfMonorepo = Partial<Pick<Commit, "files" | "links" | "submodules">>;
+
+// Creates `<root>/org/mono.git` with the branch `main`.
+async function makeMonorepo(root: string, more: MoreOfMonorepo = {}): Promise<string> {
+  mkdirSync(join(root, "org"), { recursive: true });
+  const bare = join(root, "org", "mono.git");
+  await git(join(root, "org"), "init", "-q", "--bare", "mono.git");
+  await commitTo(bare, [
+    {
+      ref: "refs/heads/main",
+      message: "main",
+      files: { ...monoFiles(), ...more.files },
+      links: { ...monoLinks, ...more.links },
+      submodules: more.submodules,
+    },
+  ]);
+  await git(bare, "symbolic-ref", "HEAD", "refs/heads/main");
+  await git(bare, "update-server-info");
+  return bare;
+}
+
+// The end of the install tag of a package in `path`: of its cache folder, its
+// `.bun-tag` and the third element of its bun.lock row. It is the first 16
+// bytes of the SHA-256 of the path.
+function pathKey(path: string) {
+  return `_p${new Bun.CryptoHasher("sha256").update(path).digest("hex").slice(0, 32)}`;
+}
+
+// The files of an installed package, without what bun adds to it.
+function filesOf(project: string, alias: string) {
+  return treeOf(join(project, "node_modules", alias)).filter(file => file !== ".bun-tag");
+}
+
+for (const linker of ["hoisted", "isolated"] as const) {
+  test.concurrent(
+    `installs the packages in directories of one git repository (${linker})`,
+    async () => {
+      using dir = tempDir(`git-dep-path-${linker}`, {});
+      const root = String(dir);
+      await using server = serveStatic(root);
+      const bare = await makeMonorepo(root);
+      const repoUrl = `git+http://localhost:${server.port}/org/mono.git`;
+      const sha = branchCommits(bare).main;
+
+      // alias -> [fragment, directory]
+      const dependencies: Record<string, [string, string]> = {
+        // pnpm's spellings: the path alone, after a committish, in front of it, with slashes around it
+        a: ["path:packages/a", "packages/a"],
+        b: ["main&path:/packages/b/", "packages/b"],
+        deep: [`path:packages/nested/deep&${sha}`, "packages/nested/deep"],
+        // npm's
+        "a-again": ["main::path:packages/a", "packages/a"],
+        unnamed: ["main&path:packages/unnamed", "packages/unnamed"],
+        // the repository itself, next to its directories
+        root: ["main", ""],
+      };
+      const aliases = Object.keys(dependencies);
+      const project = writeProject(
+        root,
+        Object.fromEntries(aliases.map(alias => [alias, `${repoUrl}#${dependencies[alias][0]}`])),
+      );
+      const resolutionOf = (directory: string) => `${repoUrl}#${sha}${directory ? `&path:${directory}` : ""}`;
+      const nameOf = (directory: string) => monoPackages[directory].name ?? directory.split("/").at(-1)!;
+      const rowOf = (directory: string) => [
+        `${nameOf(directory)}@${resolutionOf(directory)}`,
+        {},
+        `${sha}${directory ? pathKey(directory) : ""}`,
+      ];
+
+      const cache = join(root, "cache");
+      const { stdout, stderr, exitCode } = await runInstall(project, cache, {}, `--linker=${linker}`);
+      // one clone, and a checkout for each of the five packages
+      expect(normalizeBunSnapshot(stderr)).toMatchInlineSnapshot(`
+        "Resolving dependencies
+        Resolved, downloaded and extracted [6]
+        Saved lockfile"
+      `);
+      // `a` and `a-again` are one package
+      expect(installOutput(stdout)).toEqual([
+        expect.stringContaining("bun install v"),
+        "",
+        ...aliases.sort().map(alias => `+ ${alias}@${resolutionOf(dependencies[alias][1])}`),
+        "",
+        "5 packages installed",
+      ]);
+      expect(await installedVersions(project, aliases)).toEqual(
+        Object.fromEntries(aliases.map(alias => [alias, monoPackages[dependencies[alias][1]].marker])),
+      );
+
+      // only the directory is installed, and a link that stays in it is a file
+      expect(filesOf(project, "a")).toEqual(["index.js", "inside.js", "lib", "lib/util.js", "package.json"]);
+      expect(readFileSync(join(project, "node_modules", "a", "inside.js"), "utf8")).toBe(indexJs("mono-a-util"));
+      expect(lstatSync(join(project, "node_modules", "a", "inside.js")).isSymbolicLink()).toBe(false);
+      expect(filesOf(project, "unnamed")).toEqual(["index.js"]);
+      // the root has the directories as before
+      expect(filesOf(project, "root")).toContain("packages/b/index.js");
+
+      // one package for each directory: two aliases of `packages/a` share it
+      const lockfile = Bun.JSONC.parse(await Bun.file(join(project, "bun.lock")).text()) as {
+        lockfileVersion: number;
+        packages: Record<string, unknown[]>;
+      };
+      expect(lockfile.packages).toEqual({
+        a: rowOf("packages/a"),
+        "a-again": rowOf("packages/a"),
+        b: rowOf("packages/b"),
+        deep: rowOf("packages/nested/deep"),
+        root: rowOf(""),
+        unnamed: rowOf("packages/unnamed"),
+      });
+      // a bun that reads no `path:` does not load the file
+      expect(lockfile.lockfileVersion).toBe(4);
+      if (linker === "isolated") {
+        // a store entry for each directory (two packages of one name are in a test of their own)
+        const entries = readdirSync(join(project, "node_modules", ".bun")).filter(entry => entry !== "node_modules");
+        expect(entries.map(entry => entry.slice(0, entry.indexOf("@git+"))).sort()).toEqual(
+          ["@mono+a", "@mono+b", "deep", "mono-root", "unnamed"].sort(),
+        );
+        expect(storeEntryOf(project, "a")).toBe(storeEntryOf(project, "a-again"));
+      }
+
+      // one clone, and one checkout for each directory that holds that directory only
+      const cached = readdirSync(cache);
+      expect(cached.filter(entry => entry.endsWith(".git"))).toHaveLength(1);
+      expect(cached.filter(entry => entry.startsWith("@G@")).sort()).toEqual(
+        ["", "packages/a", "packages/b", "packages/nested/deep", "packages/unnamed"]
+          .map(directory => `@G@${sha}${directory ? pathKey(directory) : ""}`)
+          .sort(),
+      );
+      expect(treeOf(join(cache, `@G@${sha}${pathKey("packages/b")}`)).sort()).toEqual([
+        ".bun-tag",
+        "index.js",
+        "package.json",
+      ]);
+      expect(readFileSync(join(cache, `@G@${sha}${pathKey("packages/b")}`, ".bun-tag"), "utf8")).toBe(
+        sha + pathKey("packages/b"),
+      );
+      expect(exitCode).toBe(0);
+
+      // From bun.lock, with a cold and with a warm cache: the same packages, and nothing to save.
+      for (const cacheDir of [join(root, "cache-cold"), cache]) {
+        rmSync(join(project, "node_modules"), { recursive: true });
+        const again = await runInstall(project, cacheDir, {}, `--linker=${linker}`, "--frozen-lockfile");
+        expect(again.stderr).toBe("");
+        expect(await installedVersions(project, aliases)).toEqual(
+          Object.fromEntries(aliases.map(alias => [alias, monoPackages[dependencies[alias][1]].marker])),
+        );
+        expect(filesOf(project, "b")).toEqual(["index.js", "package.json"]);
+        expect(again.exitCode).toBe(0);
+      }
+
+      // `bun update` moves every directory to the new commit of the branch. `deep` is pinned.
+      await commitTo(bare, [
+        { ref: "refs/heads/main", from: "refs/heads/main", message: "2", files: monoFiles("2.0.0") },
+      ]);
+      const update = await runBun(project, cache, {}, "update", `--linker=${linker}`);
+      expect(update.stderr).toContain("Saved lockfile");
+      expect(await installedVersions(project, aliases)).toEqual({
+        a: "mono-a@2.0.0",
+        "a-again": "mono-a@2.0.0",
+        b: "mono-b@2.0.0",
+        deep: "mono-deep",
+        root: "mono-root@2.0.0",
+        unnamed: "mono-unnamed@2.0.0",
+      });
+      const moved = branchCommits(bare).main;
+      expect((await lockedPackages(project)).b).toEqual([
+        `@mono/b@${repoUrl}#${moved}&path:packages/b`,
+        {},
+        moved + pathKey("packages/b"),
+      ]);
+      expect(update.exitCode).toBe(0);
+    },
+    60_000,
+  );
+}
+
+test.concurrent("a git dependency moves to another directory of the same commit", async () => {
+  using dir = tempDir("git-dep-path-edit", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root);
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const project = writeProject(root, { pkg: `${repoUrl}#main&path:packages/a` });
+  {
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+    expect(stderr).toContain("Saved lockfile");
+    expect(await installedVersionOf(project, "pkg")).toBe("mono-a");
+    expect(exitCode).toBe(0);
+  }
+  // The alias and the commit stay. Only the directory says that the installed copy is another package.
+  writeProject(root, { pkg: `${repoUrl}#main&path:packages/b` });
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+  expect(stderr).toContain("Saved lockfile");
+  expect(await installedVersionOf(project, "pkg")).toBe("mono-b");
+  expect(filesOf(project, "pkg")).toEqual(["index.js", "package.json"]);
+  expect(exitCode).toBe(0);
+});
+
+// The projects of a machine share one cache, where only the key of its path tells the folder of a directory from the
+// folder of another directory of the commit. Two paths with one wyhash take milliseconds to make, as this pair was.
+for (const [linker, globalStore] of [
+  ["hoisted", false],
+  ["isolated", false],
+  // the entries of the isolated linker that the projects of a machine share, which are in the cache too
+  ["isolated", true],
+] as const) {
+  test.concurrent(
+    `two directories whose paths have one wyhash are two packages of a shared cache (${linker}${globalStore ? ", global store" : ""})`,
+    async () => {
+      using dir = tempDir("git-dep-path-collision", {});
+      const root = String(dir);
+      const paths = {
+        audited: "packages/3d2aaaa-auditedsZeP32we/lib-pkg",
+        payload: "packages/3d2aaaa-payloadsZeP32we/lib-pkg",
+      };
+      expect(Bun.hash.wyhash(paths.audited)).toBe(Bun.hash.wyhash(paths.payload));
+      const files: Record<string, string> = {};
+      for (const [marker, path] of Object.entries(paths)) {
+        files[`${path}/package.json`] = JSON.stringify({ name: "lib-pkg", version: "1.0.0" });
+        files[`${path}/index.js`] = indexJs(marker);
+      }
+      const bare = await makeSharedRepo(root, [{ name: "mono", branch: "main", files }]);
+      const sha = branchCommits(bare).main;
+      const tarball = await tarballOf("org-mono-aaaaaaa", files);
+      await using github = Bun.serve({ port: 0, fetch: () => new Response(tarball) });
+      const env = {
+        GITHUB_API_URL: `http://localhost:${github.port}`,
+        BUN_INSTALL_GLOBAL_STORE: globalStore ? "1" : undefined,
+      };
+      const cache = join(root, "cache");
+
+      // The second project finds what the install of the first one left in the cache.
+      for (const marker of ["payload", "audited"] as const) {
+        const project = join(root, marker);
+        mkdirSync(project);
+        writeFileSync(
+          join(project, "package.json"),
+          JSON.stringify({
+            name: marker,
+            dependencies: {
+              git: `git+${pathToFileURL(bare)}#main&path:${paths[marker]}`,
+              github: `github:org/mono#main&path:${paths[marker]}`,
+            },
+          }),
+        );
+        const { stderr, exitCode } = await runInstall(project, cache, env, `--linker=${linker}`);
+        expect(stderr).toContain("Saved lockfile");
+        expect(await installedVersions(project, ["git", "github"])).toEqual({ git: marker, github: marker });
+        expect(exitCode).toBe(0);
+
+        // and from bun.lock, where the tag of the row is all that names the cache folder
+        rmSync(join(project, "node_modules"), { recursive: true });
+        const frozen = await runInstall(project, cache, env, `--linker=${linker}`, "--frozen-lockfile");
+        expect(frozen.stderr).toBe("");
+        expect(await installedVersions(project, ["git", "github"])).toEqual({ git: marker, github: marker });
+        expect(frozen.exitCode).toBe(0);
+      }
+      expect(
+        readdirSync(cache)
+          .filter(entry => entry.startsWith("@G"))
+          .sort(),
+      ).toEqual(
+        [
+          `@G@${sha}${pathKey(paths.audited)}`,
+          `@G@${sha}${pathKey(paths.payload)}`,
+          `@GH@org-mono-aaaaaaa${pathKey(paths.audited)}@@@1`,
+          `@GH@org-mono-aaaaaaa${pathKey(paths.payload)}@@@1`,
+        ].sort(),
+      );
+      // an entry of the global store for each package of each project
+      const shared = existsSync(join(cache, "links")) ? readdirSync(join(cache, "links")) : [];
+      expect(shared.filter(entry => entry.startsWith("lib-pkg@"))).toHaveLength(globalStore ? 4 : 0);
+    },
+  );
+}
+
+test.concurrent("bun add names a git dependency after the package.json of its directory", async () => {
+  using dir = tempDir("git-dep-path-add", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root);
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const project = writeProject(root, {});
+  const { stderr, exitCode } = await runBun(project, join(root, "cache"), {}, "add", `${repoUrl}#main&path:packages/a`);
+  expect(stderr).toContain("Saved lockfile");
+  expect(JSON.parse(readFileSync(join(project, "package.json"), "utf8")).dependencies).toEqual({
+    "@mono/a": `${repoUrl}#main&path:packages/a`,
+  });
+  expect(await installedVersionOf(project, "@mono/a")).toBe("mono-a");
+  expect(exitCode).toBe(0);
+});
+
+// `bun add` reads its argument as package.json is read, and says which rule of `path:` the argument breaks.
+test.concurrent("bun add prints the rule that a path: breaks", async () => {
+  using dir = tempDir("git-dep-path-add-invalid", {});
+  const root = String(dir);
+  const project = writeProject(root, {});
+  const packageJson = readFileSync(join(project, "package.json"), "utf8");
+  // [the argument, the dependency in it, the rule and what breaks it]
+  const refused = [
+    [
+      "github:org/mono#main&path:packages/../x",
+      "github:org/mono#main&path:packages/../x",
+      `the path has a ".." component in "packages/../x"`,
+    ],
+    // the shorthand of a GitHub repository
+    ["org/mono#path:./a", "org/mono#path:./a", `the path has a "." component in "./a"`],
+    [
+      "git+https://localhost:1/org/mono.git#main&path:a&v2",
+      "git+https://localhost:1/org/mono.git#main&path:a&v2",
+      `a branch, tag, commit or range is given on both sides of "path:" in "main&path:a&v2"`,
+    ],
+    // with the name of the dependency in front
+    [
+      "ui@github:org/mono#path:a&path:b",
+      "github:org/mono#path:a&path:b",
+      `"path:" is given more than once in "path:a&path:b"`,
+    ],
+  ];
+  // No `bun add` here gets as far as the project: they run at the same time.
+  await Promise.all(
+    refused.map(async ([argument, dependency, rule]) => {
+      const { stderr, exitCode } = await runBun(project, join(root, "cache"), {}, "add", argument);
+      expect(stderr).toContain(`error: invalid git dependency "${dependency}": ${rule}\n`);
+      expect(stderr).not.toContain("unrecognised dependency format");
+      expect(exitCode).toBe(1);
+    }),
+  );
+  // `bunx` reads its package as `bun add` reads an argument
+  const bunx = await runBun(project, join(root, "cache"), {}, "x", refused[0][0]);
+  expect(bunx.stderr).toContain(`error: invalid git dependency "${refused[0][1]}": ${refused[0][2]}\n`);
+  expect(bunx.exitCode).toBe(1);
+  // an argument that is no dependency at all has the message that it had
+  const { stderr, exitCode } = await runBun(project, join(root, "cache"), {}, "add", "ftp://localhost:1/org/repo");
+  expect(stderr).toContain("error: unrecognised dependency format: ftp://localhost:1/org/repo\n");
+  expect(readFileSync(join(project, "package.json"), "utf8")).toBe(packageJson);
+  expect(existsSync(join(project, "bun.lock"))).toBe(false);
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent("a branch with & in its name is not read as a path", async () => {
+  using dir = tempDir("git-dep-path-ampersand", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root);
+  await commitTo(bare, [{ ref: "refs/heads/a&b", message: "a&b", files: packageFiles("amp", "amp") }]);
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  // a path that is only slashes is the root, as for pnpm
+  const project = writeProject(root, { amp: `${repoUrl}#a&b`, both: `${repoUrl}#a&b&path:/` });
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+  expect(stderr).toContain("Saved lockfile");
+  const sha = branchCommits(bare)["a&b"];
+  expect(await lockedPackages(project)).toEqual({
+    amp: [`amp@${repoUrl}#${sha}`, {}, sha],
+    both: [`amp@${repoUrl}#${sha}`, {}, sha],
+  });
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent(
+  "installs a directory of the version tag that satisfies a #semver: range",
+  async () => {
+    using dir = tempDir("git-dep-path-semver", {});
+    const root = String(dir);
+    const bare = await makeMonorepo(root);
+    await commitTo(
+      bare,
+      ["1.1.0", "1.2.0", "2.0.0"].map(version => ({
+        ref: `refs/tags/v${version}`,
+        message: version,
+        files: monoFiles(version),
+      })),
+    );
+    const commits = tagCommits(bare);
+
+    // One server is the git host, github.com (the tags of the repository) and
+    // api.github.com (the tarball of a commit).
+    const tarball = await tarballOf(`org-mono-${commits["v1.2.0"].slice(0, 7)}`, monoFiles("1.2.0"));
+    const tarballRequests: string[] = [];
+    await using server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const { pathname } = new URL(req.url);
+        if (pathname.startsWith("/repos/")) {
+          tarballRequests.push(pathname);
+          return pathname === `/repos/org/mono/tarball/${commits["v1.2.0"]}`
+            ? new Response(tarball)
+            : new Response("not found", { status: 404 });
+        }
+        const file = Bun.file(join(root, pathname));
+        return (await file.exists()) ? new Response(file) : new Response("not found", { status: 404 });
+      },
+    });
+    const origin = `http://localhost:${server.port}`;
+    const repoUrl = `git+${origin}/org/mono.git`;
+    const project = writeProject(root, {
+      // the range and the path in the order of pnpm, in the other order, and as npm joins them
+      pnpm: `${repoUrl}#semver:^1.0.0&path:packages/a`,
+      first: `${repoUrl}#path:packages/b&semver:2.x`,
+      npm: `${repoUrl}#semver:~1.1.0::path:packages/nested/deep`,
+      github: "github:org/mono#semver:^1.0.0&path:packages/b",
+    });
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {
+      GITHUB_API_URL: origin,
+      GITHUB_SERVER_URL: origin,
+    });
+    expect(stderr).toContain("Saved lockfile");
+    expect(await installedVersions(project, ["pnpm", "first", "npm", "github"])).toEqual({
+      pnpm: "mono-a@1.2.0",
+      first: "mono-b@2.0.0",
+      npm: "mono-deep@1.1.0",
+      github: "mono-b@1.2.0",
+    });
+    const short = commits["v1.2.0"].slice(0, 7);
+    expect(await lockedPackages(project)).toEqual({
+      first: [`@mono/b@${repoUrl}#${commits["v2.0.0"]}&path:packages/b`, {}, commits["v2.0.0"] + pathKey("packages/b")],
+      github: [
+        `@mono/b@github:org/mono#${short}&path:packages/b`,
+        {},
+        `org-mono-${short}${pathKey("packages/b")}`,
+        integrityOf(tarball),
+      ],
+      npm: [
+        `deep@${repoUrl}#${commits["v1.1.0"]}&path:packages/nested/deep`,
+        {},
+        commits["v1.1.0"] + pathKey("packages/nested/deep"),
+      ],
+      pnpm: [`@mono/a@${repoUrl}#${commits["v1.2.0"]}&path:packages/a`, {}, commits["v1.2.0"] + pathKey("packages/a")],
+    });
+    expect(tarballRequests).toEqual([`/repos/org/mono/tarball/${commits["v1.2.0"]}`]);
+    expect(exitCode).toBe(0);
+
+    // a tag that the range finds, of a commit that has no such directory
+    const missing = join(root, "missing");
+    mkdirSync(missing);
+    writeFileSync(
+      join(missing, "package.json"),
+      JSON.stringify({ name: "missing", dependencies: { sub: `${repoUrl}#semver:1.1.0::path:packages/sub` } }),
+    );
+    const failed = await runInstall(missing, join(root, "cache"), {});
+    expect(failed.stderr).toContain(
+      `error: the path "packages/sub" was not found in the repository of "sub" at ${commits["v1.1.0"]}`,
+    );
+    expect(failed.exitCode).toBe(1);
+  },
+  60_000,
+);
+
+test.concurrent(
+  "reports a path: that is not a directory of the repository",
+  async () => {
+    using dir = tempDir("git-dep-path-missing", {});
+    const root = String(dir);
+    const bare = await makeMonorepo(root);
+    const repoUrl = `git+${pathToFileURL(bare)}`;
+    const sha = branchCommits(bare).main;
+    // alias -> [fragment, what the path is]
+    const paths: Record<string, [string, string, string]> = {
+      missing: ["main&path:packages/zzz", "packages/zzz", "was not found"],
+      "missing-parent": ["main&path:nowhere/a", "nowhere/a", "was not found"],
+      // the prefix of a directory is not that directory
+      prefix: ["main&path:packages/neste", "packages/neste", "was not found"],
+      file: ["main&path:packages/a-file", "packages/a-file", "is not a directory"],
+      // a directory of the repository only through a link
+      link: ["main&path:packages/a-link", "packages/a-link", "is not a directory"],
+      // the names of git have a case, also where those of the disk have none
+      "other-case": ["main&path:Packages/A", "Packages/A", "was not found"],
+    };
+    for (const [alias, [fragment, path, why]] of Object.entries(paths)) {
+      const project = join(root, alias);
+      mkdirSync(project);
+      writeFileSync(
+        join(project, "package.json"),
+        JSON.stringify({ name: "project", dependencies: { [alias]: `${repoUrl}#${fragment}` } }),
+      );
+      const { stdout, stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+      expect(stderr).toContain(`error: the path "${path}" ${why} in the repository of "${alias}" at ${sha}`);
+      expect(stdout).not.toContain("installed");
+      expect(existsSync(join(project, "node_modules", alias))).toBe(false);
+      expect(existsSync(join(project, "bun.lock"))).toBe(false);
+      expect(exitCode).toBe(1);
+    }
+    // nothing of them is left in the cache
+    expect(readdirSync(join(root, "cache")).filter(entry => entry.startsWith("@G@"))).toEqual([]);
+
+    // an optional dependency is left out with a warning
+    const optional = join(root, "optional");
+    mkdirSync(optional);
+    writeFileSync(
+      join(optional, "package.json"),
+      JSON.stringify({
+        name: "optional",
+        dependencies: { a: `${repoUrl}#main&path:packages/a` },
+        optionalDependencies: { zzz: `${repoUrl}#main&path:packages/zzz` },
+      }),
+    );
+    const skipped = await runInstall(optional, join(root, "cache"), {});
+    expect(skipped.stderr).toContain(
+      `warn: the path "packages/zzz" was not found in the repository of "zzz" at ${sha}`,
+    );
+    expect(await installedVersions(optional, ["a", "zzz"])).toEqual({ a: "mono-a", zzz: null });
+    expect(skipped.exitCode).toBe(0);
+  },
+  60_000,
+);
+
+test.concurrent("refuses a path: that is not a path inside the repository", async () => {
+  using dir = tempDir("git-dep-path-invalid", {});
+  const root = String(dir);
+  const repoUrl = "git+https://localhost:1/org/mono.git";
+  // fragment -> the rule it breaks, and what of it breaks it
+  const fragments: Record<string, [string, string]> = {
+    "main&path:packages/../..": [`the path has a ".." component`, "packages/../.."],
+    "main&path:./packages/a": [`the path has a "." component`, "./packages/a"],
+    "main&path:packages//a": ["the path has an empty component", "packages//a"],
+    "main&path:packages\\a": ["the path has a backslash", "packages\\a"],
+    "main&path:C:/a": [`the path has a ":"`, "C:/a"],
+    "main&path:packages%2Fa": [`the path has a "%"`, "packages%2Fa"],
+    "main&path:a\u0007b": ["the path has a control character", "a\\x07b"],
+    [`main&path:${"a/".repeat(600)}a`]: ["the path is longer than 1024 bytes", `${"a/".repeat(600)}a`],
+    "main&path:a&path:b": [`"path:" is given more than once`, "main&path:a&path:b"],
+    "main&path:a::path:b": [`"path:" is given more than once`, "main&path:a::path:b"],
+    "main&path:a&v2": [`a branch, tag, commit or range is given on both sides of "path:"`, "main&path:a&v2"],
+    "semver:^1.0.0&path:a&main": [
+      `a branch, tag, commit or range is given on both sides of "path:"`,
+      "semver:^1.0.0&path:a&main",
+    ],
+    // `&` ends the value of `path:`, so a directory with `&` in its name has no spelling: `D` reads as a second ref
+    "main&path:packages/R&D": [
+      `a branch, tag, commit or range is given on both sides of "path:"`,
+      "main&path:packages/R&D",
+    ],
+  };
+  for (const repository of [repoUrl, "github:org/mono"]) {
+    // a control character in the fragment of a GitHub dependency is refused before the fragment is read
+    const refused = Object.entries(fragments).filter(
+      ([fragment]) => repository === repoUrl || !fragment.includes("\u0007"),
+    );
+    const project = writeProject(
+      root,
+      Object.fromEntries(refused.map(([fragment], i) => [`dep-${i}`, `${repository}#${fragment}`])),
+    );
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+    for (const [fragment, [rule, rejected]] of refused) {
+      const spec = `${repository}#${fragment}`.replaceAll("\u0007", "\\x07");
+      expect(stderr).toContain(`error: invalid git dependency "${spec}": ${rule} in "${rejected}"`);
+    }
+    expect(existsSync(join(project, "bun.lock"))).toBe(false);
+    expect(exitCode).toBe(1);
+  }
+});
+
+// A `path:` that bun refuses is reported where its dependency is resolved, as any other dependency that cannot be
+// installed is: with the package that declares it, as an error only for an install that needs the dependency, and
+// before anything is asked of its repository.
+const refusedPath = "github:org/mono#main&path:./packages/d";
+const refusedRule = `the path has a "." component in "./packages/d"`;
+const dependentsOnRefusedPath = {
+  "packages/wants/package.json": JSON.stringify({
+    name: "wants",
+    version: "1.0.0",
+    optionalDependencies: { bad: refusedPath },
+  }),
+  "packages/wants/index.js": indexJs("wants"),
+  "packages/needs/package.json": JSON.stringify({
+    name: "needs",
+    version: "1.0.0",
+    dependencies: { bad: refusedPath },
+  }),
+  "packages/needs/index.js": indexJs("needs"),
+};
+
+test.concurrent("a path: that is refused ends the install only of a dependency that is required", async () => {
+  using dir = tempDir("git-dep-path-invalid-optional", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root, { files: dependentsOnRefusedPath });
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const sha = branchCommits(bare).main;
+  const requests: string[] = [];
+  await using github = Bun.serve({
+    port: 0,
+    fetch(req) {
+      requests.push(new URL(req.url).pathname);
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const env = { GITHUB_API_URL: `http://localhost:${github.port}` };
+  const declaredBy = (name: string) => `declared by ${name}@${repoUrl}#${sha}&path:packages/${name}`;
+  const a = `${repoUrl}#main&path:packages/a`;
+
+  // an optional dependency of the project
+  {
+    const project = writeProject(join(root, "optional"), { a }, { optionalDependencies: { bad: refusedPath } });
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env);
+    expect(diagnostics(stderr)).toEqual([`warn: invalid git dependency "${refusedPath}": ${refusedRule}`]);
+    expect(stderr).toContain("Saved lockfile");
+    expect(await installedVersions(project, ["a", "bad"])).toEqual({ a: "mono-a", bad: null });
+    expect(Object.keys(await lockedPackages(project))).toEqual(["a"]);
+    expect(exitCode).toBe(0);
+  }
+  // an install that leaves the optional dependencies out says nothing of it
+  {
+    const project = writeProject(join(root, "omitted"), { a }, { optionalDependencies: { bad: refusedPath } });
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env, "--omit=optional");
+    expect(diagnostics(stderr)).toEqual([]);
+    expect(stderr).toContain("Saved lockfile");
+    expect(await installedVersions(project, ["a", "bad"])).toEqual({ a: "mono-a", bad: null });
+    expect(exitCode).toBe(0);
+  }
+  // an optional dependency of a package
+  {
+    const project = writeProject(join(root, "wants"), { wants: `${repoUrl}#main&path:packages/wants` });
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env);
+    expect(diagnostics(stderr)).toEqual([
+      `warn: invalid git dependency "${refusedPath}" ${declaredBy("wants")}: ${refusedRule}`,
+    ]);
+    expect(stderr).toContain("Saved lockfile");
+    expect(await installedVersions(project, ["wants", "bad"])).toEqual({ wants: "wants", bad: null });
+    expect(exitCode).toBe(0);
+
+    // the bun.lock that it saved has the dependency in the row of `wants`, and loads
+    expect(readFileSync(join(project, "bun.lock"), "utf8")).toContain(
+      `{ "optionalDependencies": { "bad": "${refusedPath}" } }`,
+    );
+    rmSync(join(project, "node_modules"), { recursive: true });
+    const frozen = await runInstall(project, join(root, "cache"), env, "--frozen-lockfile");
+    expect(diagnostics(frozen.stderr)).toEqual([]);
+    expect(await installedVersionOf(project, "wants")).toBe("wants");
+    expect(frozen.exitCode).toBe(0);
+  }
+  // an optional dependency of a package of the registry
+  {
+    await using registry = await serveRegistry({ wants: { optionalDependencies: { bad: refusedPath } }, ahead: {} });
+    const registryEnv = { ...env, BUN_CONFIG_REGISTRY: registry.url.href };
+    const project = writeProject(join(root, "registry"), { wants: "1.0.0" });
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), registryEnv);
+    expect(diagnostics(stderr)).toEqual([
+      `warn: invalid git dependency "${refusedPath}" declared by wants@1.0.0: ${refusedRule}`,
+    ]);
+    expect(await installedVersions(project, ["wants", "bad"])).toEqual({ wants: "wants-from-registry", bad: null });
+    expect(exitCode).toBe(0);
+
+    // A dependency of the project, behind one whose manifest the install waits for: it is reported once, when
+    // its turn comes.
+    const behind = writeProject(join(root, "behind"), { ahead: "1.0.0", bad: refusedPath });
+    const waited = await runInstall(behind, join(root, "cache"), registryEnv);
+    expect(diagnostics(waited.stderr)).toEqual([
+      `error: invalid git dependency "${refusedPath}": ${refusedRule}`,
+      `error: bad@${refusedPath} failed to resolve`,
+    ]);
+    expect(waited.exitCode).toBe(1);
+  }
+  // a dependency that a package needs
+  const needs = writeProject(join(root, "needs"), { needs: `${repoUrl}#main&path:packages/needs` });
+  {
+    const { stderr, exitCode } = await runInstall(needs, join(root, "cache"), env);
+    expect(diagnostics(stderr)).toEqual([
+      `error: invalid git dependency "${refusedPath}" ${declaredBy("needs")}: ${refusedRule}`,
+      `error: bad@${refusedPath} failed to resolve`,
+    ]);
+    expect(existsSync(join(needs, "bun.lock"))).toBe(false);
+    expect(exitCode).toBe(1);
+  }
+  // What is resolved for a dependency with a rule of the project is the rule. With `blockExoticSubdeps`, the rule
+  // for the name of a git dependency of another package replaces it before its repository is asked anything.
+  {
+    writeFileSync(
+      join(needs, "package.json"),
+      JSON.stringify({
+        name: "project",
+        dependencies: { needs: `${repoUrl}#main&path:packages/needs` },
+        overrides: { bad: `${repoUrl}#main&path:packages/b` },
+      }),
+    );
+    writeFileSync(join(needs, "bunfig.toml"), "[install]\nblockExoticSubdeps = true\n");
+    const { stderr, exitCode } = await runInstall(needs, join(root, "cache"), env);
+    expect(diagnostics(stderr)).toEqual([]);
+    expect(stderr).toContain("Saved lockfile");
+    expect(await installedVersions(needs, ["needs", "bad"])).toEqual({ needs: "needs", bad: "mono-b" });
+    expect(exitCode).toBe(0);
+  }
+  // and a rule that is refused is reported for the dependency that it replaces: `a`, once its repository has
+  // told that it is `@mono/a`
+  {
+    const project = join(root, "rule");
+    mkdirSync(project);
+    writeFileSync(
+      join(project, "package.json"),
+      JSON.stringify({ name: "project", dependencies: { a }, overrides: { "@mono/a": refusedPath } }),
+    );
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env);
+    expect(diagnostics(stderr)).toEqual([
+      `error: invalid git dependency "${refusedPath}": ${refusedRule}`,
+      `error: a@${a} failed to resolve`,
+    ]);
+    expect(exitCode).toBe(1);
+  }
+  // nothing was asked of GitHub for it
+  expect(requests).toEqual([]);
+});
+
+// bun.lock has the dependencies of a workspace as package.json spells them. One with a `path:` that bun refuses is in
+// it for as long as package.json has it, and does not keep the file from being read.
+test.concurrent("a bun.lock with a path: that is refused among the dependencies of a workspace loads", async () => {
+  using dir = tempDir("git-dep-path-invalid-locked", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root);
+  const a = `git+${pathToFileURL(bare)}#main&path:packages/a`;
+  const project = writeProject(root, { a });
+  const cache = join(root, "cache");
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toContain("Saved lockfile");
+    expect(exitCode).toBe(0);
+  }
+  // the optional dependency, as bun writes one that has no package
+  const lockPath = join(project, "bun.lock");
+  const dependencies = `      "dependencies": {\n        "a": "${a}",\n      },\n`;
+  const locked = readFileSync(lockPath, "utf8");
+  expect(locked).toContain(dependencies);
+  const withRefused = locked.replace(
+    dependencies,
+    `${dependencies}      "optionalDependencies": {\n        "bad": "${refusedPath}",\n      },\n`,
+  );
+  writeFileSync(lockPath, withRefused);
+  writeProject(root, { a }, { optionalDependencies: { bad: refusedPath } });
+  rmSync(join(project, "node_modules"), { recursive: true });
+
+  // an install that resolves nothing says nothing of it
+  const { stderr, exitCode } = await runInstall(project, cache, {}, "--frozen-lockfile");
+  expect(diagnostics(stderr)).toEqual([]);
+  expect(await installedVersionOf(project, "a")).toBe("mono-a");
+  expect(exitCode).toBe(0);
+  // and it is the file that an install without --frozen-lockfile keeps: nothing of package.json has changed
+  const again = await runInstall(project, cache, {});
+  expect(diagnostics(again.stderr)).toEqual([]);
+  expect(readFileSync(lockPath, "utf8")).toBe(withRefused);
+  expect(again.exitCode).toBe(0);
+});
+
+test.concurrent("an ancestor .gitattributes applies to a package in a directory", async () => {
+  using dir = tempDir("git-dep-path-attributes", {});
+  const root = String(dir);
+  const bare = join(root, "attrs.git");
+  await git(root, "init", "-q", "--bare", "attrs.git");
+  await commitTo(bare, [
+    {
+      ref: "refs/heads/main",
+      message: "main",
+      files: {
+        ".gitattributes": "*.txt text eol=crlf\n",
+        "packages/.gitattributes": "*.md text eol=crlf\n",
+        "packages/a/package.json": JSON.stringify({ name: "a", version: "1.0.0" }),
+        "packages/a/crlf.txt": "one\ntwo\n",
+        "packages/a/crlf.md": "one\ntwo\n",
+        "packages/a/lf.js": "one\ntwo\n",
+      },
+    },
+  ]);
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const project = writeProject(root, { a: `${repoUrl}#main&path:packages/a`, whole: `${repoUrl}#main` });
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+  expect(stderr).toContain("Saved lockfile");
+  const read = (alias: string, file: string) => readFileSync(join(project, "node_modules", alias, file), "utf8");
+  // what a checkout of the whole repository gives
+  expect({
+    txt: read("whole", "packages/a/crlf.txt"),
+    md: read("whole", "packages/a/crlf.md"),
+    js: read("whole", "packages/a/lf.js"),
+  }).toEqual({ txt: "one\r\ntwo\r\n", md: "one\r\ntwo\r\n", js: "one\ntwo\n" });
+  expect({ txt: read("a", "crlf.txt"), md: read("a", "crlf.md"), js: read("a", "lf.js") }).toEqual({
+    txt: "one\r\ntwo\r\n",
+    md: "one\r\ntwo\r\n",
+    js: "one\ntwo\n",
+  });
+  // the attribute files themselves are not a part of the package
+  expect(filesOf(project, "a")).toEqual(["crlf.md", "crlf.txt", "lf.js", "package.json"]);
+  expect(exitCode).toBe(0);
+});
+
+// git-lfs reads `.lfsconfig` from the root of the work tree, as git reads the `.gitattributes` of the folders above
+// a file. git itself notes the arguments that it was started with: what it lists and restores with the directory.
+test.concurrent(
+  "the .lfsconfig of the repository is restored with a directory and is not a part of the package",
+  async () => {
+    using dir = tempDir("git-dep-path-lfsconfig", {});
+    const root = String(dir);
+    const bare = await makeMonorepo(root, {
+      files: { ".lfsconfig": "[lfs]\n\tfetchexclude = nothing\n", ".gitattributes": "*.js text\n" },
+    });
+    const sha = branchCommits(bare).main;
+    const project = writeProject(root, { deep: `git+${pathToFileURL(bare)}#main&path:packages/nested/deep` });
+    const trace = join(root, "trace");
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), { GIT_TRACE2_EVENT: trace });
+    expect(stderr).toContain("Saved lockfile");
+    const started: string[][] = readFileSync(trace, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map(line => JSON.parse(line))
+      // the id of a git that another git started holds the id of that one
+      .filter(({ event, sid }) => event === "start" && !sid.includes("/"))
+      .map(({ argv }) => argv);
+    const pathspecsOf = (command: string) => {
+      const argv = started.find(argv => argv.includes(command)) ?? [];
+      return argv.slice(argv.indexOf("--") + 1);
+    };
+    expect({ listed: pathspecsOf("ls-tree"), restored: pathspecsOf("restore") }).toEqual({
+      listed: [
+        "packages/nested/deep",
+        ".gitattributes",
+        ".lfsconfig",
+        "packages/.gitattributes",
+        "packages/nested/.gitattributes",
+      ],
+      // what of it the commit has
+      restored: [".gitattributes", ".lfsconfig", "packages/nested/deep/"],
+    });
+    expect(filesOf(project, "deep")).toEqual(["index.js", "package.json"]);
+    expect(treeOf(join(root, "cache", `@G@${sha}${pathKey("packages/nested/deep")}`))).toEqual([
+      ".bun-tag",
+      "index.js",
+      "package.json",
+    ]);
+    expect(exitCode).toBe(0);
+  },
+);
+
+// Text that gzip cannot make smaller than about three quarters of it: the base64 of pseudo-random bytes (xorshift32).
+function incompressibleText(bytes: number) {
+  const words = new Uint32Array(bytes / 4);
+  let x = 0x2545f491;
+  for (let i = 0; i < words.length; i++) {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    words[i] = x;
+  }
+  return Buffer.from(words.buffer).toString("base64");
+}
+
+// The HTTP client reads at most 512 KiB from a socket at a time, and a tarball is extracted while it downloads only
+// if it arrives in more than one read. A tarball with this file at the root of the repository, outside of every
+// package directory, always does.
+const filler = { "filler.bin": incompressibleText(600 * 1024) };
+
+// What makes an install read a tarball of `filler` with the one extractor or the other.
+const extractors = {
+  // the whole tarball is in memory before its first entry is written
+  buffered: { BUN_FEATURE_FLAG_DISABLE_STREAMING_INSTALL: "1" },
+  // the entries are written while the tarball downloads
+  streaming: { BUN_INSTALL_STREAMING_MIN_SIZE: "1" },
+} as const;
+
+// What `bun install --verbose` prints of the extraction of the tarball of `name`, which tells the extractor that read
+// it. The buffered extractor prints `Extract` before it reads the tarball and `Extracted` after it. The streaming
+// extractor prints `Streamed` after the last entry, and nothing for a tarball that it fails.
+function extractionOf(stderr: string, name: string) {
+  return stderr
+    .split(/\r?\n/)
+    .filter(line => line.startsWith(`[${name}] `))
+    .map(line => line.slice(name.length + 3).split(" ")[0]);
+}
+const extracted = { buffered: ["Extract", "Extracted"], streaming: ["Streamed"] };
+const notExtracted = { buffered: ["Extract"], streaming: [] as string[] };
+
+// What the GitHub API serves for a commit is `git archive` of it: a pax header that names the commit, an entry for
+// each directory and for each link, and nothing of what `.gitattributes` marks `export-ignore`. `commits` names the
+// commits of `main`, oldest first. A name is what GitHub puts at the end of the root folder of the tarball, the first
+// digits of the commit, and the commit has `monoFiles` of the next version. `more` is in every commit. `bare` is the
+// repository, for a git dependency on the commit that the last tarball is made of.
+async function serveMonorepoTarballs(commits: string[], more: MoreOfMonorepo = {}) {
+  const dir = tempDir("github-mono", {});
+  const bare = await makeMonorepo(String(dir), more);
+  const tarballs = new Map<string, Uint8Array>();
+  for (const [i, commit] of commits.entries()) {
+    if (i > 0) {
+      const main = "refs/heads/main";
+      await commitTo(bare, [{ ref: main, from: main, message: commit, files: monoFiles(`${i + 1}.0.0`) }]);
+    }
+    const tarball = join(String(dir), `${commit}.tar.gz`);
+    await git(bare, "archive", "--format=tar.gz", `--prefix=org-mono-${commit}/`, "-o", tarball, "main");
+    tarballs.set(commit, readFileSync(tarball));
+  }
+  if (more.files?.["filler.bin"]) expect(tarballs.get(commits[0])!.length).toBeGreaterThan(512 * 1024);
+  // what `main` is for each request of it, in turn: the last one stays
+  const main = [...commits];
+  const requests: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      // GitHub reads the names of an owner and of a repository without their case
+      const ref = /^\/repos\/org\/mono\/tarball\/(.+)$/i.exec(new URL(req.url).pathname)?.[1];
+      if (!ref) return new Response("not found", { status: 404 });
+      requests.push(ref);
+      const commit = ref === "main" ? (main.length > 1 ? main.shift()! : main[0]) : ref;
+      const tarball = tarballs.get(commit);
+      return tarball ? new Response(tarball) : new Response("not found", { status: 404 });
+    },
+  });
+  return {
+    requests,
+    tarballs,
+    bare,
+    env: { GITHUB_API_URL: `http://localhost:${server.port}` },
+    async [Symbol.asyncDispose]() {
+      await server.stop(true);
+      dir[Symbol.dispose]();
+    },
+  };
+}
+
+for (const extraction of ["buffered", "streaming"] as const) {
+  test.concurrent(
+    `installs the packages in directories of one GitHub repository (${extraction})`,
+    async () => {
+      using dir = tempDir(`github-dep-path-${extraction}`, {});
+      const root = String(dir);
+      await using github = await serveMonorepoTarballs(["aaaaaaa"], { files: filler });
+      const env = { ...github.env, ...extractors[extraction] };
+      const project = writeProject(root, {
+        a: "github:org/mono#main&path:packages/a",
+        // the shorthand, and npm's separator
+        b: "org/mono#main::path:/packages/b",
+        unnamed: "github:org/mono#path:packages/unnamed&main",
+        root: "github:org/mono#main",
+      });
+      const aliases = ["a", "b", "root", "unnamed"];
+      const integrity = integrityOf(github.tarballs.get("aaaaaaa")!);
+      const rowOf = (name: string, directory: string) => [
+        `${name}@github:org/mono#aaaaaaa${directory ? `&path:${directory}` : ""}`,
+        {},
+        `org-mono-aaaaaaa${directory ? pathKey(directory) : ""}`,
+        integrity,
+      ];
+
+      const cache = join(root, "cache");
+      const { stdout, stderr, exitCode } = await runInstall(project, cache, env, "--verbose");
+      expect(diagnostics(stderr)).toEqual([]);
+      expect(Object.fromEntries(aliases.map(alias => [alias, extractionOf(stderr, alias)]))).toEqual(
+        Object.fromEntries(aliases.map(alias => [alias, extracted[extraction]])),
+      );
+      // Each of the four packages is a download. The buffered extractor is one more task for each.
+      expect(stderr).toContain(`Resolved, downloaded and extracted [${extraction === "buffered" ? 8 : 4}]`);
+      expect(stderr).toContain("Saved lockfile");
+      expect(stdout.split(/\r?\n/).filter(line => line.startsWith("+ "))).toEqual([
+        "+ a@github:org/mono#aaaaaaa&path:packages/a",
+        "+ b@github:org/mono#aaaaaaa&path:packages/b",
+        "+ root@github:org/mono#aaaaaaa",
+        "+ unnamed@github:org/mono#aaaaaaa&path:packages/unnamed",
+      ]);
+      expect(await installedVersions(project, aliases)).toEqual({
+        a: "mono-a",
+        b: "mono-b",
+        unnamed: "mono-unnamed",
+        root: "mono-root",
+      });
+      // Only the files of the directory. No extractor writes a link of a GitHub tarball, so `inside.js`, which a
+      // git dependency has as a copy of its target, is not installed.
+      expect(filesOf(project, "a")).toEqual(["index.js", "lib", "lib/util.js", "package.json"]);
+      expect(filesOf(project, "unnamed")).toEqual(["index.js"]);
+      expect(filesOf(project, "root")).toContain("packages/b/index.js");
+      expect(await lockedPackages(project)).toEqual({
+        a: rowOf("@mono/a", "packages/a"),
+        b: rowOf("@mono/b", "packages/b"),
+        root: rowOf("mono-root", ""),
+        unnamed: rowOf("unnamed", "packages/unnamed"),
+      });
+      // Each package is a download of the tarball of the repository. The first one asks for the branch, and the
+      // others for the commit that its archive names.
+      expect(github.requests).toEqual(["main", "aaaaaaa", "aaaaaaa", "aaaaaaa"]);
+      expect(
+        readdirSync(cache)
+          .filter(entry => entry.startsWith("@GH@"))
+          .sort(),
+      ).toEqual(
+        ["", "packages/a", "packages/b", "packages/unnamed"]
+          .map(directory => `@GH@org-mono-aaaaaaa${directory ? pathKey(directory) : ""}@@@1`)
+          .sort(),
+      );
+      expect(readFileSync(join(cache, `@GH@org-mono-aaaaaaa${pathKey("packages/a")}@@@1`, ".bun-tag"), "utf8")).toBe(
+        `org-mono-aaaaaaa${pathKey("packages/a")}`,
+      );
+      expect(exitCode).toBe(0);
+
+      // from bun.lock with a cold cache: the commit is requested, not the branch
+      rmSync(join(project, "node_modules"), { recursive: true });
+      github.requests.length = 0;
+      const again = await runInstall(project, join(root, "cache-cold"), env, "--frozen-lockfile");
+      expect(again.stderr).toBe("");
+      expect(github.requests).toEqual(["aaaaaaa", "aaaaaaa", "aaaaaaa", "aaaaaaa"]);
+      expect(await installedVersions(project, aliases)).toEqual({
+        a: "mono-a",
+        b: "mono-b",
+        unnamed: "mono-unnamed",
+        root: "mono-root",
+      });
+      expect(filesOf(project, "b")).toEqual(["index.js", "package.json"]);
+      expect(again.exitCode).toBe(0);
+    },
+    60_000,
+  );
+
+  test.concurrent(`reports a path: that is not a directory of the GitHub repository (${extraction})`, async () => {
+    using dir = tempDir(`github-dep-path-missing-${extraction}`, {});
+    const root = String(dir);
+    await using github = await serveMonorepoTarballs(["aaaaaaa"], { files: filler });
+    const env = { ...github.env, ...extractors[extraction] };
+    // alias -> [path, what the path is]
+    const paths: Record<string, [string, string]> = {
+      missing: ["packages/zzz", "was not found"],
+      // the prefix of a directory is not that directory
+      prefix: ["packages/neste", "was not found"],
+      file: ["packages/a-file", "is not a directory"],
+      // a directory of the repository only through a link, which the archive has as a link
+      link: ["packages/a-link", "is not a directory"],
+    };
+    const aliases = Object.keys(paths);
+    const project = writeProject(
+      root,
+      Object.fromEntries(aliases.map(alias => [alias, `github:org/mono#main&path:${paths[alias][0]}`])),
+    );
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env, "--verbose");
+    // The extractor says nothing of its own about a tarball that has no such directory.
+    expect(diagnostics(stderr).sort()).toEqual(
+      aliases
+        .flatMap(alias => [
+          `error: the path "${paths[alias][0]}" ${paths[alias][1]} in the archive of "${alias}"`,
+          `error: ${alias}@github:org/mono#main&path:${paths[alias][0]} failed to resolve`,
+        ])
+        .sort(),
+    );
+    expect(Object.fromEntries(aliases.map(alias => [alias, extractionOf(stderr, alias)]))).toEqual(
+      Object.fromEntries(aliases.map(alias => [alias, notExtracted[extraction]])),
+    );
+    expect(existsSync(join(project, "node_modules"))).toBe(false);
+    expect(existsSync(join(project, "bun.lock"))).toBe(false);
+    expect(readdirSync(join(root, "cache")).filter(entry => entry.startsWith("@GH@"))).toEqual([]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.concurrent(
+    `leaves out an optional GitHub dependency with a path: that is not a directory (${extraction})`,
+    async () => {
+      using dir = tempDir(`github-dep-path-optional-${extraction}`, {});
+      const root = String(dir);
+      await using github = await serveMonorepoTarballs(["aaaaaaa"], { files: filler });
+      const env = { ...github.env, ...extractors[extraction] };
+      const project = writeProject(
+        root,
+        { a: "github:org/mono#main&path:packages/a" },
+        {
+          optionalDependencies: {
+            zzz: "github:org/mono#main&path:packages/zzz",
+            file: "github:org/mono#main&path:packages/a-file",
+          },
+        },
+      );
+      const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env, "--verbose");
+      expect(diagnostics(stderr).sort()).toEqual([
+        `warn: the path "packages/a-file" is not a directory in the archive of "file"`,
+        `warn: the path "packages/zzz" was not found in the archive of "zzz"`,
+      ]);
+      expect({
+        a: extractionOf(stderr, "a"),
+        zzz: extractionOf(stderr, "zzz"),
+        file: extractionOf(stderr, "file"),
+      }).toEqual({ a: extracted[extraction], zzz: notExtracted[extraction], file: notExtracted[extraction] });
+      expect(stderr).toContain("Saved lockfile");
+      expect(await installedVersions(project, ["a", "zzz", "file"])).toEqual({ a: "mono-a", zzz: null, file: null });
+      expect(Object.keys(await lockedPackages(project))).toEqual(["a"]);
+      expect(exitCode).toBe(0);
+    },
+  );
+}
+
+// A package is the files of its directory. A directory that gives none is not installed: its links leave it or lead
+// nowhere, or it holds only what bun does not install from a git repository (a `node_modules` that is checked in, and
+// the `.bun-tag`, which is bun's own). The three sources are git and the two extractors of a GitHub tarball.
+for (const source of ["git", "buffered", "streaming"] as const) {
+  test.concurrent(`a directory that has no file to install is not a package (${source})`, async () => {
+    using dir = tempDir(`dep-path-no-file-${source}`, {});
+    const root = String(dir);
+    await using github = await serveMonorepoTarballs(["aaaaaaa"], {
+      files: {
+        ...filler,
+        "empty/modules/node_modules/x/index.js": indexJs("x"),
+        "empty/tag/.bun-tag": "0000000\n",
+      },
+      links: {
+        "empty/links/index.js": "../../index.js",
+        "empty/dangling/index.js": "nowhere.js",
+      },
+      submodules: { "empty/submodule": "0123456789012345678901234567890123456789" },
+    });
+    const sha = branchCommits(github.bare).main;
+    const env = source === "git" ? {} : { ...github.env, ...extractors[source] };
+    const specOf = (path: string) =>
+      source === "git" ? `git+${pathToFileURL(github.bare)}#main&path:${path}` : `github:org/mono#main&path:${path}`;
+    // git names the commit that it read, and a GitHub dependency is read from the archive of the commit
+    const whereOf = (alias: string) =>
+      source === "git" ? `in the repository of "${alias}" at ${sha}` : `in the archive of "${alias}"`;
+    // alias -> what is said of the directory `empty/<alias>`
+    const directories: Record<string, string> = {
+      links: "has no file to install",
+      dangling: "has no file to install",
+      ...(source === "git"
+        ? {
+            modules: "has no file to install",
+            tag: "has no file to install",
+            // a commit has a submodule as an entry that is no directory
+            submodule: "is not a directory",
+          }
+        : {
+            // An archive has a `node_modules` and a `.bun-tag` that are checked in as any other file, and an empty
+            // directory for a submodule.
+            submodule: "has no file to install",
+          }),
+    };
+    const aliases = Object.keys(directories);
+
+    const project = writeProject(root, Object.fromEntries(aliases.map(alias => [alias, specOf(`empty/${alias}`)])));
+    const cache = join(root, "cache");
+    const { stderr, exitCode } = await runInstall(project, cache, env, "--verbose");
+    expect(diagnostics(stderr).sort()).toEqual(
+      aliases
+        .flatMap(alias => [
+          `error: the path "empty/${alias}" ${directories[alias]} ${whereOf(alias)}`,
+          `error: ${alias}@${specOf(`empty/${alias}`)} failed to resolve`,
+        ])
+        .sort(),
+    );
+    if (source !== "git") {
+      expect(Object.fromEntries(aliases.map(alias => [alias, extractionOf(stderr, alias)]))).toEqual(
+        Object.fromEntries(aliases.map(alias => [alias, notExtracted[source]])),
+      );
+    }
+    expect(existsSync(join(project, "node_modules"))).toBe(false);
+    expect(existsSync(join(project, "bun.lock"))).toBe(false);
+    // nothing of them is left in the cache
+    expect(readdirSync(cache).filter(entry => entry.startsWith("@G"))).toEqual([]);
+    expect(exitCode).toBe(1);
+
+    // an optional dependency is left out with a warning
+    const optional = join(root, "optional");
+    mkdirSync(optional);
+    writeFileSync(
+      join(optional, "package.json"),
+      JSON.stringify({
+        name: "optional",
+        dependencies: { a: specOf("packages/a") },
+        optionalDependencies: { links: specOf("empty/links") },
+      }),
+    );
+    const skipped = await runInstall(optional, cache, env, "--verbose");
+    expect(diagnostics(skipped.stderr)).toEqual([
+      `warn: the path "empty/links" has no file to install ${whereOf("links")}`,
+    ]);
+    if (source !== "git") {
+      expect({ a: extractionOf(skipped.stderr, "a"), links: extractionOf(skipped.stderr, "links") }).toEqual({
+        a: extracted[source],
+        links: notExtracted[source],
+      });
+    }
+    expect(await installedVersions(optional, ["a", "links"])).toEqual({ a: "mono-a", links: null });
+    expect(existsSync(join(optional, "node_modules", "links"))).toBe(false);
+    expect(skipped.exitCode).toBe(0);
+  });
+}
+
+// The name of a directory is compared with the names that the archive has, byte by byte. A tar header has room for a
+// name of 100 bytes, and `git archive` writes a longer one into a record of its own: on Windows the two are made
+// into a file name in two ways, so the directory has a file of each.
+for (const source of ["git", "buffered", "streaming"] as const) {
+  test.concurrent(`installs a directory whose name is not ASCII (${source})`, async () => {
+    using dir = tempDir(`dep-path-unicode-${source}`, {});
+    const root = String(dir);
+    const directory = "packages/ünï-ça";
+    const longName = `${Buffer.alloc(120, "n").toString()}.js`;
+    await using github = await serveMonorepoTarballs(["aaaaaaa"], {
+      files: {
+        ...filler,
+        [`${directory}/package.json`]: JSON.stringify({ name: "unicode", version: "1.0.0" }),
+        [`${directory}/index.js`]: indexJs("unicode"),
+        [`${directory}/${longName}`]: indexJs("long"),
+      },
+    });
+    const repoUrl = `git+${pathToFileURL(github.bare)}`;
+    const project = writeProject(root, {
+      dep: source === "git" ? `${repoUrl}#main&path:${directory}` : `github:org/mono#main&path:${directory}`,
+    });
+    const env = source === "git" ? {} : { ...github.env, ...extractors[source] };
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env, "--verbose");
+    expect(diagnostics(stderr)).toEqual([]);
+    expect(stderr).toContain("Saved lockfile");
+    if (source !== "git") expect(extractionOf(stderr, "dep")).toEqual(extracted[source]);
+    expect(filesOf(project, "dep")).toEqual(["index.js", longName, "package.json"]);
+    expect(await installedVersionOf(project, "dep")).toBe("unicode");
+    expect(await lockedResolutions(project)).toEqual({
+      dep:
+        source === "git"
+          ? `unicode@${repoUrl}#${branchCommits(github.bare).main}&path:${directory}`
+          : `unicode@github:org/mono#aaaaaaa&path:${directory}`,
+    });
+    expect(exitCode).toBe(0);
+  });
+}
+
+// A git dependency is the directory of the commit. A GitHub dependency is the directory of the archive that GitHub
+// makes of the commit, and `.gitattributes` can leave a directory out of that archive.
+test.concurrent(
+  "a directory that .gitattributes marks export-ignore is in the repository and not in the archive of GitHub",
+  async () => {
+    using dir = tempDir("dep-path-export-ignore", {});
+    const root = String(dir);
+    await using github = await serveMonorepoTarballs(["aaaaaaa"], {
+      files: {
+        ".gitattributes": "packages/ignored export-ignore\n",
+        "packages/ignored/package.json": JSON.stringify({ name: "ignored", version: "1.0.0" }),
+        "packages/ignored/index.js": indexJs("ignored"),
+      },
+    });
+    const cache = join(root, "cache");
+
+    const fromGit = writeProject(join(root, "git"), {
+      dep: `git+${pathToFileURL(github.bare)}#main&path:packages/ignored`,
+    });
+    {
+      const { stderr, exitCode } = await runInstall(fromGit, cache, {});
+      expect(stderr).toContain("Saved lockfile");
+      expect(await installedVersionOf(fromGit, "dep")).toBe("ignored");
+      expect(filesOf(fromGit, "dep")).toEqual(["index.js", "package.json"]);
+      expect(exitCode).toBe(0);
+    }
+
+    const fromGithub = writeProject(join(root, "github"), { dep: "github:org/mono#main&path:packages/ignored" });
+    const { stderr, exitCode } = await runInstall(fromGithub, cache, github.env);
+    expect(diagnostics(stderr)).toEqual([
+      `error: the path "packages/ignored" was not found in the archive of "dep"`,
+      "error: dep@github:org/mono#main&path:packages/ignored failed to resolve",
+    ]);
+    expect(existsSync(join(fromGithub, "bun.lock"))).toBe(false);
+    expect(exitCode).toBe(1);
+  },
+);
+
+// A body that is no archive has no entry at all. That is not a directory that the archive lacks: the extractor
+// reports the tarball, not the path.
+test.concurrent("a GitHub tarball that is not an archive is not reported as a path: that was not found", async () => {
+  using dir = tempDir("github-dep-path-not-an-archive", {});
+  const root = String(dir);
+  const body = Buffer.alloc(600 * 1024, "this is not a gzip stream\n");
+  await using server = Bun.serve({ port: 0, fetch: () => new Response(body) });
+  await Promise.all(
+    (["buffered", "streaming"] as const).map(async extraction => {
+      const project = writeProject(join(root, extraction), { dep: "github:org/mono#main&path:packages/a" });
+      const env = { GITHUB_API_URL: `http://localhost:${server.port}`, ...extractors[extraction] };
+      const { stderr, exitCode } = await runInstall(project, join(root, `cache-${extraction}`), env, "--verbose");
+      expect({ extraction, diagnostics: diagnostics(stderr) }).toEqual({
+        extraction,
+        diagnostics: [
+          ...(extraction === "streaming"
+            ? [expect.stringContaining('error: Fail extracting tarball for "dep": archive is empty')]
+            : []),
+          "error: Fail extracting tarball from dep",
+          "error: dep@github:org/mono#main&path:packages/a failed to resolve",
+        ],
+      });
+      expect(extractionOf(stderr, "dep")).toEqual(notExtracted[extraction]);
+      expect(exitCode).toBe(1);
+    }),
+  );
+});
+
+// What tells a tarball from a repository is in front of the `#`: the name of a
+// directory can end like the name of a tarball.
+test.concurrent("a path: that looks like a tarball is a directory of the repository", async () => {
+  using dir = tempDir("github-dep-path-tarball-name", {});
+  const root = String(dir);
+  const tarball = await tarballOf("org-mono-aaaaaaa", {
+    "dist/pkg.tgz/package.json": JSON.stringify({ name: "in-tgz", version: "1.0.0" }),
+    "dist/pkg.tgz/index.js": indexJs("in-tgz"),
+    "x/tarball/package.json": JSON.stringify({ name: "in-tarball", version: "1.0.0" }),
+    "x/tarball/index.js": indexJs("in-tarball"),
+  });
+  const requests: string[] = [];
+  await using server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      requests.push(new URL(req.url).pathname);
+      return new Response(tarball);
+    },
+  });
+  const project = writeProject(root, {
+    "in-tgz": "org/mono#path:dist/pkg.tgz",
+    "in-tarball": "https://github.com/org/mono#path:x/tarball",
+  });
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {
+    GITHUB_API_URL: `http://localhost:${server.port}`,
+  });
+  expect(stderr).toContain("Saved lockfile");
+  // the default branch, and then the commit that it is
+  expect(requests).toEqual(["/repos/org/mono/tarball/", "/repos/org/mono/tarball/aaaaaaa"]);
+  expect(await installedVersions(project, ["in-tgz", "in-tarball"])).toEqual({
+    "in-tgz": "in-tgz",
+    "in-tarball": "in-tarball",
+  });
+  expect(await lockedResolutions(project)).toEqual({
+    "in-tarball": "in-tarball@github:org/mono#aaaaaaa&path:x/tarball",
+    "in-tgz": "in-tgz@github:org/mono#aaaaaaa&path:dist/pkg.tgz",
+  });
+  expect(exitCode).toBe(0);
+});
+
+// One install asks GitHub for a branch once. The archive that comes back names the commit of the branch, and every
+// other package of the branch, the root of the repository too, is downloaded by that commit. `main` of this server is
+// another commit for each request of it. Its package `top` depends on the directory `packages/a` of `main` itself.
+const topOfMonorepo = {
+  "packages/top/package.json": JSON.stringify({
+    name: "@mono/top",
+    version: "1.0.0",
+    dependencies: { "@mono/a": "github:org/mono#main&path:packages/a" },
+  }),
+  "packages/top/index.js": indexJs("mono-top"),
+};
+const onMain = (directory: string) => `github:org/mono#main&path:${directory}`;
+
+// The folders that a cache has for GitHub packages: one for each download that was extracted.
+function githubFoldersIn(cache: string) {
+  return existsSync(cache)
+    ? readdirSync(cache)
+        .filter(entry => entry.startsWith("@GH@"))
+        .sort()
+    : [];
+}
+// The names of those folders for packages of `org/mono`: [the first digits of the commit, the directory].
+const githubFolders = (packages: [string, string][]) =>
+  packages.map(([commit, directory]) => `@GH@org-mono-${commit}${directory ? pathKey(directory) : ""}@@@1`).sort();
+
+const oneCommitOfBranch: Record<
+  string,
+  {
+    // A package.json is resolved group by group, and a group in the order of its names.
+    dependencies: Record<string, string>;
+    peerDependencies?: Record<string, string>;
+    // the refs that the server is asked for, in turn
+    requests: string[];
+    // key of bun.lock -> `<name>@<resolution>`
+    locked: Record<string, string>;
+    installed: Record<string, string>;
+    // one download, and one folder of the cache, for each directory
+    cached: [string, string][];
+  }
+> = {
+  "two directories": {
+    dependencies: { a: onMain("packages/a"), b: onMain("packages/b") },
+    requests: ["main", "aaaaaaa"],
+    locked: {
+      a: "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+      b: "@mono/b@github:org/mono#aaaaaaa&path:packages/b",
+    },
+    installed: { a: "mono-a", b: "mono-b" },
+    cached: [
+      ["aaaaaaa", "packages/a"],
+      ["aaaaaaa", "packages/b"],
+    ],
+  },
+  "the root of the repository in front of a directory": {
+    dependencies: { "a-root": "github:org/mono#main", "b-directory": onMain("packages/b") },
+    requests: ["main", "aaaaaaa"],
+    locked: {
+      "a-root": "mono-root@github:org/mono#aaaaaaa",
+      "b-directory": "@mono/b@github:org/mono#aaaaaaa&path:packages/b",
+    },
+    installed: { "a-root": "mono-root", "b-directory": "mono-b" },
+    cached: [
+      ["aaaaaaa", ""],
+      ["aaaaaaa", "packages/b"],
+    ],
+  },
+  "the root of the repository behind a directory": {
+    dependencies: { "a-directory": onMain("packages/a"), "b-root": "github:org/mono#main" },
+    requests: ["main", "aaaaaaa"],
+    locked: {
+      "a-directory": "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+      "b-root": "mono-root@github:org/mono#aaaaaaa",
+    },
+    installed: { "a-directory": "mono-a", "b-root": "mono-root" },
+    cached: [
+      ["aaaaaaa", ""],
+      ["aaaaaaa", "packages/a"],
+    ],
+  },
+  "an owner in another letter case": {
+    dependencies: { a: onMain("packages/a"), b: "github:Org/mono#main&path:packages/b" },
+    requests: ["main", "aaaaaaa"],
+    locked: {
+      a: "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+      b: "@mono/b@github:Org/mono#aaaaaaa&path:packages/b",
+    },
+    installed: { a: "mono-a", b: "mono-b" },
+    cached: [
+      ["aaaaaaa", "packages/a"],
+      ["aaaaaaa", "packages/b"],
+    ],
+  },
+  "two names for one directory": {
+    dependencies: { a: onMain("packages/a"), "a-again": onMain("packages/a") },
+    requests: ["main"],
+    locked: {
+      a: "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+      "a-again": "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+    },
+    installed: { a: "mono-a", "a-again": "mono-a" },
+    cached: [["aaaaaaa", "packages/a"]],
+  },
+  "two names for a directory behind the root of the repository": {
+    dependencies: { "0-root": "github:org/mono#main", a: onMain("packages/a"), "a-again": onMain("packages/a") },
+    requests: ["main", "aaaaaaa"],
+    locked: {
+      "0-root": "mono-root@github:org/mono#aaaaaaa",
+      a: "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+      "a-again": "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+    },
+    installed: { "0-root": "mono-root", a: "mono-a", "a-again": "mono-a" },
+    cached: [
+      ["aaaaaaa", ""],
+      ["aaaaaaa", "packages/a"],
+    ],
+  },
+  "a package that depends on another directory of its branch": {
+    dependencies: { top: onMain("packages/top") },
+    requests: ["main", "aaaaaaa"],
+    locked: {
+      "@mono/a": "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+      top: "@mono/top@github:org/mono#aaaaaaa&path:packages/top",
+    },
+    installed: { top: "mono-top", "@mono/a": "mono-a" },
+    cached: [
+      ["aaaaaaa", "packages/a"],
+      ["aaaaaaa", "packages/top"],
+    ],
+  },
+  // a peer dependency waits for the other dependencies to be resolved, and asks for nothing until then
+  "a peer dependency": {
+    dependencies: { a: onMain("packages/a") },
+    peerDependencies: { b: onMain("packages/b") },
+    requests: ["main", "aaaaaaa"],
+    locked: {
+      a: "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+      b: "@mono/b@github:org/mono#aaaaaaa&path:packages/b",
+    },
+    installed: { a: "mono-a", b: "mono-b" },
+    cached: [
+      ["aaaaaaa", "packages/a"],
+      ["aaaaaaa", "packages/b"],
+    ],
+  },
+};
+
+for (const [what, expected] of Object.entries(oneCommitOfBranch)) {
+  test.concurrent(`locks one commit for the packages of one GitHub branch: ${what}`, async () => {
+    using dir = tempDir("github-dep-one-commit", {});
+    const root = String(dir);
+    await using github = await serveMonorepoTarballs(["aaaaaaa", "bbbbbbb", "ccccccc"], { files: topOfMonorepo });
+    const { dependencies, peerDependencies } = expected;
+    const project = writeProject(root, dependencies, peerDependencies ? { peerDependencies } : {});
+    const cache = join(root, "cache");
+    const { stderr, exitCode } = await runInstall(project, cache, github.env);
+    expect(diagnostics(stderr)).toEqual([]);
+    expect(stderr).toContain("Saved lockfile");
+    expect({
+      requests: github.requests,
+      locked: await lockedResolutions(project),
+      installed: await installedVersions(project, Object.keys(expected.installed)),
+      cached: githubFoldersIn(cache),
+    }).toEqual({
+      requests: expected.requests,
+      locked: expected.locked,
+      installed: expected.installed,
+      cached: githubFolders(expected.cached),
+    });
+    expect(exitCode).toBe(0);
+  });
+}
+
+test.concurrent("bun add of two directories of one GitHub branch adds them at one commit", async () => {
+  using dir = tempDir("github-dep-one-commit-add", {});
+  const root = String(dir);
+  await using github = await serveMonorepoTarballs(["aaaaaaa", "bbbbbbb", "ccccccc"]);
+  const project = writeProject(root, {});
+  const { stderr, exitCode } = await runBun(
+    project,
+    join(root, "cache"),
+    github.env,
+    "add",
+    onMain("packages/a"),
+    onMain("packages/b"),
+  );
+  expect(diagnostics(stderr)).toEqual([]);
+  expect(stderr).toContain("Saved lockfile");
+  expect({
+    requests: github.requests,
+    dependencies: JSON.parse(readFileSync(join(project, "package.json"), "utf8")).dependencies,
+    locked: await lockedResolutions(project),
+  }).toEqual({
+    requests: ["main", "aaaaaaa"],
+    dependencies: { "@mono/a": onMain("packages/a"), "@mono/b": onMain("packages/b") },
+    locked: {
+      "@mono/a": "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+      "@mono/b": "@mono/b@github:org/mono#aaaaaaa&path:packages/b",
+    },
+  });
+  expect(exitCode).toBe(0);
+});
+
+// All 40 digits of a commit cannot move, so no download of it waits for another one: each asks for the commit as
+// package.json names it. GitHub names the root folder of the archive with the first digits.
+test.concurrent("every package of a GitHub commit that is named in full asks for that commit", async () => {
+  using dir = tempDir("github-dep-full-commit", {});
+  const root = String(dir);
+  const commit = Buffer.alloc(40, "a").toString();
+  const tarball = await tarballOf("org-mono-aaaaaaa", monoFiles());
+  const requests: string[] = [];
+  await using server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      requests.push(new URL(req.url).pathname);
+      return new Response(tarball);
+    },
+  });
+  const project = writeProject(root, {
+    a: `github:org/mono#${commit}&path:packages/a`,
+    b: `github:org/mono#${commit}&path:packages/b`,
+  });
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {
+    GITHUB_API_URL: `http://localhost:${server.port}`,
+  });
+  expect(diagnostics(stderr)).toEqual([]);
+  expect(stderr).toContain("Saved lockfile");
+  expect(requests).toEqual([`/repos/org/mono/tarball/${commit}`, `/repos/org/mono/tarball/${commit}`]);
+  expect(await lockedResolutions(project)).toEqual({
+    a: "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+    b: "@mono/b@github:org/mono#aaaaaaa&path:packages/b",
+  });
+  expect(exitCode).toBe(0);
+});
+
+// Only the first dependency on a branch asks GitHub for the branch, and the others wait for its archive. When that
+// download fails, the next one asks for the branch itself: none waits for an archive that does not come.
+const failedDownloadOfBranch: Record<
+  string,
+  {
+    dependencies?: Record<string, string>;
+    // resolved in front of `dependencies`
+    optionalDependencies?: Record<string, string>;
+    args?: string[];
+    // with `<github>` for the address of the server
+    diagnostics: string[];
+    requests: string[];
+    // no bun.lock is saved for an install that fails
+    locked: Record<string, string> | null;
+    cached: [string, string][];
+    exitCode: number;
+  }
+> = {
+  "an optional dependency on a directory that the branch lacks": {
+    optionalDependencies: { zzz: onMain("packages/zzz") },
+    dependencies: { a: onMain("packages/a") },
+    diagnostics: [`warn: the path "packages/zzz" was not found in the archive of "zzz"`],
+    // the branch has moved when `a` asks for it
+    requests: ["main", "main"],
+    locked: { a: "@mono/a@github:org/mono#bbbbbbb&path:packages/a" },
+    cached: [["bbbbbbb", "packages/a"]],
+    exitCode: 0,
+  },
+  // `a` is the next one to ask for the branch, and `b` waits for the archive of `a`
+  "an optional dependency on a directory that the branch lacks, in front of two others": {
+    optionalDependencies: { zzz: onMain("packages/zzz") },
+    dependencies: { a: onMain("packages/a"), b: onMain("packages/b") },
+    diagnostics: [`warn: the path "packages/zzz" was not found in the archive of "zzz"`],
+    requests: ["main", "main", "bbbbbbb"],
+    locked: {
+      a: "@mono/a@github:org/mono#bbbbbbb&path:packages/a",
+      b: "@mono/b@github:org/mono#bbbbbbb&path:packages/b",
+    },
+    cached: [
+      ["bbbbbbb", "packages/a"],
+      ["bbbbbbb", "packages/b"],
+    ],
+    exitCode: 0,
+  },
+  "a dependency on a directory that the branch lacks": {
+    dependencies: { "0-zzz": onMain("packages/zzz"), a: onMain("packages/a") },
+    diagnostics: [
+      `error: the path "packages/zzz" was not found in the archive of "0-zzz"`,
+      "error: 0-zzz@github:org/mono#main&path:packages/zzz failed to resolve",
+    ],
+    requests: ["main", "main"],
+    locked: null,
+    // `a` is downloaded all the same
+    cached: [["bbbbbbb", "packages/a"]],
+    exitCode: 1,
+  },
+  "a branch that the repository lacks": {
+    dependencies: { a: "github:org/mono#nope&path:packages/a", b: "github:org/mono#nope&path:packages/b" },
+    diagnostics: [
+      "error: GET <github>/repos/org/mono/tarball/nope - 404",
+      "error: GET <github>/repos/org/mono/tarball/nope - 404",
+      "error: a@github:org/mono#nope&path:packages/a failed to resolve",
+      "error: b@github:org/mono#nope&path:packages/b failed to resolve",
+    ],
+    requests: ["nope", "nope"],
+    locked: null,
+    cached: [],
+    exitCode: 1,
+  },
+  // The first download gave the commit. A later one that fails has nobody waiting for it.
+  "a later dependency on a directory that the commit lacks": {
+    optionalDependencies: { a: onMain("packages/a"), zzz: onMain("packages/zzz") },
+    diagnostics: [`warn: the path "packages/zzz" was not found in the archive of "zzz"`],
+    requests: ["main", "aaaaaaa"],
+    locked: { a: "@mono/a@github:org/mono#aaaaaaa&path:packages/a" },
+    cached: [["aaaaaaa", "packages/a"]],
+    exitCode: 0,
+  },
+  "--offline, where no download starts": {
+    dependencies: { a: onMain("packages/a"), b: onMain("packages/b") },
+    args: ["--offline"],
+    diagnostics: [
+      `error: --offline: "a" is not in the cache`,
+      `error: --offline: "b" is not in the cache`,
+      "error: a@github:org/mono#main&path:packages/a failed to resolve",
+      "error: b@github:org/mono#main&path:packages/b failed to resolve",
+    ],
+    requests: [],
+    locked: null,
+    cached: [],
+    exitCode: 1,
+  },
+};
+
+for (const [what, expected] of Object.entries(failedDownloadOfBranch)) {
+  test.concurrent(
+    `the next dependency on a GitHub branch asks for it after a download that failed: ${what}`,
+    async () => {
+      using dir = tempDir("github-dep-first-fails", {});
+      const root = String(dir);
+      await using github = await serveMonorepoTarballs(["aaaaaaa", "bbbbbbb", "ccccccc"]);
+      const { dependencies = {}, optionalDependencies, args = [] } = expected;
+      const project = writeProject(root, dependencies, optionalDependencies ? { optionalDependencies } : {});
+      const cache = join(root, "cache");
+      const { stderr, exitCode } = await runInstall(project, cache, github.env, ...args);
+      expect({
+        diagnostics: diagnostics(stderr)
+          .map(line => line.replace(github.env.GITHUB_API_URL, "<github>"))
+          .sort(),
+        requests: github.requests,
+        locked: existsSync(join(project, "bun.lock")) ? await lockedResolutions(project) : null,
+        cached: githubFoldersIn(cache),
+      }).toEqual({
+        diagnostics: expected.diagnostics.toSorted(),
+        requests: expected.requests,
+        locked: expected.locked,
+        cached: githubFolders(expected.cached),
+      });
+      expect(exitCode).toBe(expected.exitCode);
+    },
+  );
+}
+
+// The same for a download that gets no answer. Without another attempt at a request, each of the two dependencies
+// has made its one.
+test.concurrent("the next dependency on a GitHub branch asks for it after a request that got no answer", async () => {
+  using dir = tempDir("github-dep-first-unanswered", {});
+  const root = String(dir);
+  let connections = 0;
+  using server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open(socket) {
+        connections++;
+        socket.end();
+      },
+      data() {},
+    },
+  });
+  const project = writeProject(root, { a: onMain("packages/a"), b: onMain("packages/b") });
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {
+    GITHUB_API_URL: `http://127.0.0.1:${server.port}`,
+    BUN_CONFIG_HTTP_RETRY_COUNT: "0",
+  });
+  expect(diagnostics(stderr).sort()).toEqual([
+    expect.stringMatching(/^error: \w+ downloading tarball a@github:org\/mono#main&path:packages\/a$/),
+    expect.stringMatching(/^error: \w+ downloading tarball b@github:org\/mono#main&path:packages\/b$/),
+    "error: a@github:org/mono#main&path:packages/a failed to resolve",
+    "error: b@github:org/mono#main&path:packages/b failed to resolve",
+  ]);
+  expect(connections).toBe(2);
+  expect(exitCode).toBe(1);
+});
+
+// A dependency that bun.lock has keeps the commit that it was locked at. The dependencies that an install resolves
+// are of one commit: what the branch is for the first of them.
+test.concurrent("a GitHub branch is read once for the dependencies that an install resolves", async () => {
+  using dir = tempDir("github-dep-one-commit-again", {});
+  const root = String(dir);
+  await using github = await serveMonorepoTarballs(["aaaaaaa", "bbbbbbb", "ccccccc"]);
+  const cache = join(root, "cache");
+  const aliases = ["a", "b", "root"];
+  const lockedAt = (a: string, others: string) => ({
+    a: `@mono/a@github:org/mono#${a}&path:packages/a`,
+    b: `@mono/b@github:org/mono#${others}&path:packages/b`,
+    root: `mono-root@github:org/mono#${others}`,
+  });
+
+  const project = writeProject(root, { a: onMain("packages/a") });
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, github.env);
+    expect(stderr).toContain("Saved lockfile");
+    expect(github.requests).toEqual(["main"]);
+    expect(exitCode).toBe(0);
+  }
+  // two more dependencies on the branch, which has moved
+  {
+    github.requests.length = 0;
+    writeProject(root, { a: onMain("packages/a"), b: onMain("packages/b"), root: "github:org/mono#main" });
+    const { stderr, exitCode } = await runInstall(project, cache, github.env);
+    expect(stderr).toContain("Saved lockfile");
+    expect({ requests: github.requests, locked: await lockedResolutions(project) }).toEqual({
+      requests: ["main", "bbbbbbb"],
+      locked: lockedAt("aaaaaaa", "bbbbbbb"),
+    });
+    expect(await installedVersions(project, aliases)).toEqual({
+      a: "mono-a",
+      b: "mono-b@2.0.0",
+      root: "mono-root@2.0.0",
+    });
+    expect(exitCode).toBe(0);
+  }
+  // `bun update` resolves all three again: they move to the commit that the branch is now
+  {
+    github.requests.length = 0;
+    const { stderr, exitCode } = await runBun(project, cache, github.env, "update");
+    expect(stderr).toContain("Saved lockfile");
+    expect({ requests: github.requests, locked: await lockedResolutions(project) }).toEqual({
+      requests: ["main", "ccccccc", "ccccccc"],
+      locked: lockedAt("ccccccc", "ccccccc"),
+    });
+    expect(await installedVersions(project, aliases)).toEqual({
+      a: "mono-a@3.0.0",
+      b: "mono-b@3.0.0",
+      root: "mono-root@3.0.0",
+    });
+    expect(exitCode).toBe(0);
+  }
+});
+
+// A git dependency reads the commit of a branch from its clone, as all 40 digits. A GitHub dependency reads it from
+// the name of the root folder of an archive, as the first digits. The two are not one record of the branch, also where
+// the clone URL is the one of the GitHub repository.
+test.concurrent("a git dependency and a GitHub dependency on one branch each read their own commit of it", async () => {
+  using dir = tempDir("github-dep-next-to-git", {});
+  const root = String(dir);
+  await using github = await serveMonorepoTarballs(["aaaaaaa"]);
+  const bare = await makeMonorepo(root);
+  await using gitHost = serveStatic(root);
+  const origin = `http://localhost:${gitHost.port}`;
+  const sha = branchCommits(bare).main;
+  // With GITHUB_SERVER_URL, the clone URL of the git dependency is the one of the repository `github:org/mono`. The
+  // dependencies of a package.json are resolved in the order of their names: each of the two is the first once.
+  for (const [githubAlias, gitAlias] of [
+    ["a-github", "b-git"],
+    ["b-github", "a-git"],
+  ]) {
+    const project = writeProject(join(root, githubAlias), {
+      [githubAlias]: onMain("packages/a"),
+      [gitAlias]: `git+${origin}/org/mono.git#main`,
+    });
+    const { stderr, exitCode } = await runInstall(project, join(root, `cache-${githubAlias}`), {
+      ...github.env,
+      GITHUB_SERVER_URL: origin,
+    });
+    expect(diagnostics(stderr)).toEqual([]);
+    expect(stderr).toContain("Saved lockfile");
+    expect(await lockedResolutions(project)).toEqual({
+      [githubAlias]: "@mono/a@github:org/mono#aaaaaaa&path:packages/a",
+      [gitAlias]: `mono-root@git+${origin}/org/mono.git#${sha}`,
+    });
+    expect(exitCode).toBe(0);
+  }
+});
+
+// A package in a directory of a monorepo often depends on the other directories of it: with `workspace:`, with a
+// version that the catalog of the monorepo has, or with `file:`. Only its own directory is installed. bun refuses
+// such a dependency with the package that declares it, and a note says which `overrides` entry installs it.
+//
+// The package `by-<what>` has one such dependency:
+// [its name, its specifier, what is said of it, the end of the `overrides` value in the note, the directory it is].
+const siblings = {
+  workspace: [
+    "@mono/leaf",
+    "workspace:*",
+    `its "workspace:" dependencies are the other directories, which are not installed`,
+    "&path:<directory of @mono/leaf>",
+    "packages/leaf",
+  ],
+  catalog: [
+    "@mono/leaf",
+    "catalog:",
+    `its "catalog:" dependencies are in the catalog of the repository, which is not read`,
+    "<what the catalog has for @mono/leaf>",
+    "packages/leaf",
+  ],
+  // the note has the directory that the path leads to
+  file: [
+    "@mono/leaf",
+    "file:../leaf",
+    `its "file:" dependency is another directory of it, which is not installed`,
+    "&path:packages/leaf",
+    "packages/leaf",
+  ],
+  // the root of the repository
+  "file-of-root": [
+    "mono-root",
+    "file:../..",
+    `its "file:" dependency is another directory of it, which is not installed`,
+    "",
+    "",
+  ],
+} as const;
+const siblingsInMonorepo = {
+  "packages/leaf/package.json": JSON.stringify({ name: "@mono/leaf", version: "1.0.0" }),
+  "packages/leaf/index.js": indexJs("mono-leaf"),
+  ...Object.fromEntries(
+    Object.entries(siblings).flatMap(([what, [dependency, spec]]) => [
+      [
+        `packages/by-${what}/package.json`,
+        JSON.stringify({ name: `by-${what}`, version: "1.0.0", dependencies: { [dependency]: spec } }),
+      ],
+      [`packages/by-${what}/index.js`, `module.exports = "by-${what} with " + require("${dependency}");\n`],
+    ]),
+  ),
+  "packages/by-optional/package.json": JSON.stringify({
+    name: "by-optional",
+    version: "1.0.0",
+    optionalDependencies: { "@mono/leaf": "workspace:*" },
+  }),
+  "packages/by-optional/index.js": indexJs("by-optional"),
+  // a folder that is no part of the repository
+  "packages/by-outside/package.json": JSON.stringify({
+    name: "by-outside",
+    version: "1.0.0",
+    dependencies: { outside: "file:../../../outside" },
+  }),
+  "packages/by-outside/index.js": indexJs("by-outside"),
+};
+const siblingRefusal = (what: keyof typeof siblings, declarer: string) =>
+  `error: refusing to resolve "${siblings[what][0]}@${siblings[what][1]}" declared by ${declarer}: the package is one directory of a repository, and ${siblings[what][2]}`;
+
+// The `error:`, `warn:` and `note:` lines of an install's stderr.
+function diagnosticsWithNotes(stderr: string): string[] {
+  return stderr.split(/\r?\n/).filter(line => /^(error|warn|note):/.test(line));
+}
+
+for (const source of ["git", "github"] as const) {
+  test.concurrent(
+    `refuses a dependency of a package in a directory on the rest of its repository by name (${source})`,
+    async () => {
+      using dir = tempDir(`dep-path-siblings-${source}`, {});
+      const root = String(dir);
+      await using github = await serveMonorepoTarballs(["aaaaaaa"], { files: siblingsInMonorepo });
+      // the repository at its commit, as a resolution has it
+      const repository =
+        source === "git"
+          ? `git+${pathToFileURL(github.bare)}#${branchCommits(github.bare).main}`
+          : "github:org/mono#aaaaaaa";
+      const specOf = (directory: string) => `${repository.slice(0, repository.indexOf("#"))}#main&path:${directory}`;
+      const resolutionOf = (directory: string) => repository + (directory ? `&path:${directory}` : "");
+
+      await Promise.all(
+        Object.entries(siblings).map(async ([what, [dependency, spec, , noted, directory]]) => {
+          const name = `by-${what}`;
+          const project = writeProject(join(root, what), { [name]: specOf(`packages/${name}`) });
+          const cache = join(root, `cache-${what}`);
+          const value = what === "catalog" ? noted : repository + noted;
+          const note = `note: to install it, add "overrides": { "${dependency}": "${value}" } to the root package.json`;
+          const { stderr, exitCode } = await runInstall(project, cache, github.env);
+          expect(diagnosticsWithNotes(stderr)).toEqual([
+            siblingRefusal(what as keyof typeof siblings, `${name}@${resolutionOf(`packages/${name}`)}`),
+            note,
+            `error: ${dependency}@${spec} failed to resolve`,
+          ]);
+          expect(existsSync(join(project, "bun.lock"))).toBe(false);
+          expect(exitCode).toBe(1);
+
+          // With the entry that the note has, for the directory of the dependency, the package and its
+          // dependency are installed.
+          const overrides: Record<string, string> = JSON.parse(
+            note.slice(note.indexOf("{"), note.lastIndexOf("}") + 1),
+          );
+          overrides[dependency] =
+            what === "catalog"
+              ? resolutionOf(directory)
+              : overrides[dependency].replace(`<directory of ${dependency}>`, directory);
+          writeFileSync(
+            join(project, "package.json"),
+            JSON.stringify({ name: "project", dependencies: { [name]: specOf(`packages/${name}`) }, overrides }),
+          );
+          const installed = await runInstall(project, cache, github.env);
+          expect(diagnosticsWithNotes(installed.stderr)).toEqual([]);
+          expect(installed.stderr).toContain("Saved lockfile");
+          expect(await lockedResolutions(project)).toEqual({
+            [dependency]: `${dependency}@${resolutionOf(directory)}`,
+            [name]: `${name}@${resolutionOf(`packages/${name}`)}`,
+          });
+          expect(installed.exitCode).toBe(0);
+          const required = await runBun(project, cache, {}, "-e", `console.log(require(${JSON.stringify(name)}))`);
+          expect(required.stdout).toBe(`${name} with ${dependency.replace("@mono/", "mono-")}\n`);
+          expect(required.exitCode).toBe(0);
+        }),
+      );
+
+      // an optional dependency is left out, as one that cannot be installed is
+      {
+        const project = writeProject(join(root, "optional"), { "by-optional": specOf("packages/by-optional") });
+        const { stderr, exitCode } = await runInstall(project, join(root, "cache-optional"), github.env);
+        expect(diagnosticsWithNotes(stderr)).toEqual([]);
+        expect(stderr).toContain("Saved lockfile");
+        expect(Object.keys(await lockedPackages(project))).toEqual(["by-optional"]);
+        expect(exitCode).toBe(0);
+      }
+      // A folder outside of the repository is in no directory of it, as for the package in its root. And a path
+      // that a rule of the project has is a folder of the project.
+      for (const [name, dependency, spec, overrides] of [
+        ["by-outside", "outside", "file:../../../outside", undefined],
+        ["by-file", "@mono/leaf", "file:../nowhere", { "@mono/leaf": "file:../nowhere" }],
+      ] as const) {
+        const project = join(root, `not-a-sibling-${name}`);
+        mkdirSync(project);
+        writeFileSync(
+          join(project, "package.json"),
+          JSON.stringify({ name: "project", dependencies: { [name]: specOf(`packages/${name}`) }, overrides }),
+        );
+        const { stderr, exitCode } = await runInstall(project, join(root, `cache-${name}`), github.env);
+        expect(diagnosticsWithNotes(stderr)).toEqual([
+          `error: package.json not found for "${spec}" dependency "${dependency}"`,
+          expect.stringMatching(/^error: .+ failed to resolve$/),
+        ]);
+        expect(exitCode).toBe(1);
+      }
+    },
+    60_000,
+  );
+}
+
+// The `workspace:` dependency of a package in a directory names another directory of its repository. A workspace of
+// the project that has the same name is another package. The package in the root of a repository has the whole
+// repository with it, and links the workspace of the project, as it did before a dependency could name a directory.
+test.concurrent("a workspace: dependency of a package in a directory is not a workspace of the project", async () => {
+  using dir = tempDir("dep-path-sibling-workspace", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root, {
+    files: {
+      ...siblingsInMonorepo,
+      // the package in the root of the repository has such a dependency too
+      "package.json": JSON.stringify({
+        name: "mono-root",
+        version: "1.0.0",
+        dependencies: { "@mono/leaf": "workspace:*" },
+      }),
+    },
+  });
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const sha = branchCommits(bare).main;
+  // A project with one dependency and, unless `workspaces` is empty, the workspace `mine/leaf`, which is named
+  // `@mono/leaf`.
+  const projectWith = (name: string, dep: string, more: { workspaces?: string[]; overrides?: object } = {}) => {
+    const project = join(root, name);
+    mkdirSync(join(project, "mine", "leaf"), { recursive: true });
+    writeFileSync(
+      join(project, "package.json"),
+      JSON.stringify({ name, workspaces: ["mine/*"], dependencies: { dep }, ...more }),
+    );
+    writeFileSync(
+      join(project, "mine", "leaf", "package.json"),
+      JSON.stringify({ name: "@mono/leaf", version: "9.9.9" }),
+    );
+    writeFileSync(join(project, "mine", "leaf", "index.js"), indexJs("leaf-of-the-project"));
+    return project;
+  };
+  const inDirectory = `${repoUrl}#main&path:packages/by-workspace`;
+  const cache = join(root, "cache");
+
+  {
+    const project = projectWith("in-directory", inDirectory);
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(diagnosticsWithNotes(stderr)).toEqual([
+      siblingRefusal("workspace", `by-workspace@${repoUrl}#${sha}&path:packages/by-workspace`),
+      `note: to install it, add "overrides": { "@mono/leaf": "${repoUrl}#${sha}&path:<directory of @mono/leaf>" } to the root package.json`,
+      "error: @mono/leaf@workspace:* failed to resolve",
+    ]);
+    expect(existsSync(join(project, "bun.lock"))).toBe(false);
+    expect(exitCode).toBe(1);
+  }
+  // A rule of the project is read in the project: it can name the workspace for the dependency.
+  {
+    const project = projectWith("by-rule", inDirectory, { overrides: { "@mono/leaf": "workspace:*" } });
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(diagnosticsWithNotes(stderr)).toEqual([]);
+    expect(stderr).toContain("Saved lockfile");
+    expect(await lockedResolutions(project)).toEqual({
+      "@mono/leaf": "@mono/leaf@workspace:mine/leaf",
+      dep: `by-workspace@${repoUrl}#${sha}&path:packages/by-workspace`,
+    });
+    expect(exitCode).toBe(0);
+  }
+  // and what is said of a rule that names a workspace which the project lacks is about the project
+  {
+    const project = projectWith("by-rule-without-workspace", inDirectory, {
+      workspaces: [],
+      overrides: { "@mono/leaf": "workspace:*" },
+    });
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(diagnosticsWithNotes(stderr)).toEqual([
+      `error: Workspace dependency "@mono/leaf" not found`,
+      "error: @mono/leaf@workspace:* failed to resolve",
+    ]);
+    expect(exitCode).toBe(1);
+  }
+
+  const project = projectWith("in-root", `${repoUrl}#main`);
+  const { stderr, exitCode } = await runInstall(project, cache, {});
+  expect(diagnosticsWithNotes(stderr)).toEqual([]);
+  expect(stderr).toContain("Saved lockfile");
+  expect(await lockedResolutions(project)).toEqual({
+    "@mono/leaf": "@mono/leaf@workspace:mine/leaf",
+    dep: `mono-root@${repoUrl}#${sha}`,
+  });
+  expect(exitCode).toBe(0);
+});
+
+// A project whose bun.lock has one package in a directory, `packages/a` of the monorepo. `install` is a frozen
+// install from an edited copy of that bun.lock.
+async function projectWithLockedDirectory(root: string) {
+  const bare = await makeMonorepo(root);
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const sha = branchCommits(bare).main;
+  const project = writeProject(root, { a: `${repoUrl}#main&path:packages/a` });
+  const cache = join(root, "cache");
+  const { stderr, exitCode } = await runInstall(project, cache, {});
+  expect(stderr).toContain("Saved lockfile");
+  expect(exitCode).toBe(0);
+  const lockPath = join(project, "bun.lock");
+  const written = readFileSync(lockPath, "utf8");
+  expect(written).toContain(`"lockfileVersion": 4,`);
+  expect(written).toContain(`"a": ["@mono/a@${repoUrl}#${sha}&path:packages/a", {}, "${sha}${pathKey("packages/a")}"]`);
+  const install = (lockfile: string) => {
+    writeFileSync(lockPath, lockfile);
+    rmSync(join(project, "node_modules"), { recursive: true, force: true });
+    return runInstall(project, cache, {}, "--frozen-lockfile");
+  };
+  return { repoUrl, sha, project, cache, lockPath, written, install };
+}
+
+// 32 hex digits that are not the key of `packages/a`
+const otherKeyDigits = "0123456789abcdef0123456789abcdef";
+
+const tagWithoutKey = `error: the tag of a git dependency with "path:" must end with "_p" and 32 hex digits`;
+
+test.concurrent("bun.lock rows of packages in directories are checked when they are read", async () => {
+  using dir = tempDir("git-dep-path-lock", {});
+  const root = String(dir);
+  const { repoUrl, sha, project, cache, lockPath, written, install } = await projectWithLockedDirectory(root);
+
+  // the tag of the repository root
+  {
+    const { stderr, exitCode } = await install(written.replace(sha + pathKey("packages/a"), sha));
+    expect(stderr).toContain(tagWithoutKey);
+    expect(existsSync(join(project, "node_modules", "a"))).toBe(false);
+    expect(exitCode).toBe(1);
+  }
+  // a path that leaves the repository
+  {
+    const { stderr, exitCode } = await install(
+      written.replace(`#${sha}&path:packages/a`, `#${sha}&path:packages/../../a`),
+    );
+    expect(stderr).toContain(`error: Invalid git resolution: the path has a ".." component in "`);
+    expect(exitCode).toBe(1);
+  }
+
+  // A row that a merge left in a file of an older version is read, and the next save stamps the file.
+  {
+    const { stderr, exitCode } = await install(written.replace(`"lockfileVersion": 4,`, `"lockfileVersion": 2,`));
+    expect(stderr).toBe("");
+    expect(await installedVersionOf(project, "a")).toBe("mono-a");
+    expect(exitCode).toBe(0);
+  }
+  writeFileSync(
+    join(project, "package.json"),
+    JSON.stringify({
+      name: "project",
+      version: "1.0.0",
+      dependencies: { a: `${repoUrl}#main&path:packages/a`, b: `${repoUrl}#main&path:packages/b` },
+    }),
+  );
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toContain("Saved lockfile");
+    expect(readFileSync(lockPath, "utf8")).toContain(`"lockfileVersion": 4,`);
+    expect(exitCode).toBe(0);
+  }
+
+  // A file of version 2 that has no package in a directory is saved as version 2.
+  writeFileSync(
+    join(project, "package.json"),
+    JSON.stringify({ name: "project", version: "1.0.0", dependencies: { root: `${repoUrl}#main` } }),
+  );
+  writeFileSync(lockPath, readFileSync(lockPath, "utf8").replace(`"lockfileVersion": 4,`, `"lockfileVersion": 2,`));
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toContain("Saved lockfile");
+    const saved = readFileSync(lockPath, "utf8");
+    expect(saved).toContain(`"lockfileVersion": 2,`);
+    expect(saved).not.toContain("path:");
+    expect(exitCode).toBe(0);
+  }
+});
+
+// The tag of a package in a directory is a commit and a key: `_p` and 32 hex digits.
+test.concurrent("the tag of a bun.lock row of a package in a directory has a commit and a key", async () => {
+  using dir = tempDir("git-dep-path-lock-tag", {});
+  const root = String(dir);
+  const { sha, project, cache, written } = await projectWithLockedDirectory(root);
+  const key = pathKey("packages/a");
+  // tag -> why the row is not read
+  const tags = {
+    // one digit is missing, there is one more, and one is no digit
+    [`${sha}_p${otherKeyDigits.slice(1)}`]: tagWithoutKey,
+    [`${sha}_p${otherKeyDigits}0`]: tagWithoutKey,
+    [`${sha}_p${otherKeyDigits.slice(1)}g`]: tagWithoutKey,
+    [`${sha}_q${otherKeyDigits}`]: tagWithoutKey,
+    // What is in front of the key is checked as the tag of a repository root is.
+    [key]: "error: Invalid git dependency tag",
+    [`.${key}`]: "error: Invalid git dependency tag",
+    [`..${key}`]: "error: Invalid git dependency tag",
+  };
+  // A row that is not read stops the install before it looks at the cache, so each tag has a copy of the project.
+  await Promise.all(
+    Object.entries(tags).map(async ([tag, why], i) => {
+      const copy = join(root, `copy-${i}`);
+      mkdirSync(copy);
+      writeFileSync(join(copy, "package.json"), readFileSync(join(project, "package.json")));
+      writeFileSync(join(copy, "bun.lock"), written.replace(sha + key, tag));
+      const { stderr, exitCode } = await runInstall(copy, cache, {}, "--frozen-lockfile");
+      expect({ tag, stderr }).toEqual({ tag, stderr: expect.stringContaining(why) });
+      expect(existsSync(join(copy, "node_modules"))).toBe(false);
+      expect(exitCode).toBe(1);
+    }),
+  );
+});
+
+// Only the shape of a key is read, so a bun that makes its keys in another way writes rows that this one reads. The
+// path of the row says which directory the package is.
+test.concurrent(
+  "a bun.lock row of a package in a directory is read with a key that this bun does not make",
+  async () => {
+    using dir = tempDir("git-dep-path-lock-key", {});
+    const root = String(dir);
+    const { sha, project, written } = await projectWithLockedDirectory(root);
+    const key = pathKey("packages/a");
+    // the key of another directory, and digits that are the hash of no path, in both cases of the letters
+    const otherKeys = [pathKey("packages/b"), `_p${otherKeyDigits}`, `_p${otherKeyDigits.toUpperCase()}`];
+    // each in a copy of the project, on a machine that has nothing of the package
+    await Promise.all(
+      otherKeys.map(async (otherKey, i) => {
+        expect(otherKey).not.toBe(key);
+        const copy = join(root, `copy-${i}`);
+        const cold = join(root, `cache-cold-${i}`);
+        mkdirSync(copy);
+        writeFileSync(join(copy, "package.json"), readFileSync(join(project, "package.json")));
+        writeFileSync(join(copy, "bun.lock"), written.replace(sha + key, sha + otherKey));
+        const { stderr, exitCode } = await runInstall(copy, cold, {}, "--frozen-lockfile");
+        expect(stderr).toBe("");
+        expect(await installedVersionOf(copy, "a")).toBe("mono-a");
+        expect(filesOf(copy, "a")).toEqual(["index.js", "inside.js", "lib", "lib/util.js", "package.json"]);
+        // the folder in the cache has the key that this bun makes
+        expect(readdirSync(cold).filter(entry => entry.startsWith("@G@"))).toEqual([`@G@${sha}${key}`]);
+        expect(exitCode).toBe(0);
+      }),
+    );
+  },
+);
+
+// A bun that does not read `path:` loads a bun.lock of version 1 and saves the row of a package in a directory
+// without its path. What it leaves is not a repository root whose commit is the tag.
+test.concurrent('a bun.lock row with the tag of a package in a directory and no "path:" is refused', async () => {
+  using dir = tempDir("git-dep-path-lock-no-path", {});
+  const root = String(dir);
+  const { sha, project, cache, lockPath, written, install } = await projectWithLockedDirectory(root);
+  const key = pathKey("packages/a");
+  const refusal = [
+    `error: a git dependency without "path:" has the tag of a package in a directory`,
+    `note: a bun that does not read "path:" saved this lockfile: restore it, or run "bun install" to resolve the dependencies again`,
+  ];
+  // the row without `&path:packages/a`, and the row that Bun v1.4.3 saves: the tag is in the place of the commit too
+  for (const resolution of [`#${sha}`, `#${sha}${key}`]) {
+    const edited = written.replace(`#${sha}&path:packages/a`, resolution);
+    expect(edited).not.toBe(written);
+    const { stdout, stderr, exitCode } = await install(edited);
+    for (const line of refusal) expect(stderr).toContain(line);
+    expect(stdout).not.toContain("installed");
+    expect(existsSync(join(project, "node_modules", "a"))).toBe(false);
+    expect(exitCode).toBe(1);
+  }
+  // Without --frozen-lockfile the file is not used, and the row is saved with its path again.
+  const { stderr, exitCode } = await runInstall(project, cache, {});
+  for (const line of refusal) expect(stderr).toContain(line);
+  expect(stderr).toContain("Saved lockfile");
+  expect(readFileSync(lockPath, "utf8")).toBe(written);
+  expect(await installedVersionOf(project, "a")).toBe("mono-a");
+  expect(exitCode).toBe(0);
+
+  // the row of a GitHub dependency
+  await using github = await serveMonorepoTarballs(["aaaaaaa"]);
+  const hub = join(root, "hub");
+  mkdirSync(hub);
+  writeFileSync(
+    join(hub, "package.json"),
+    JSON.stringify({ name: "hub", dependencies: { a: "github:org/mono#main&path:packages/a" } }),
+  );
+  {
+    const { stderr, exitCode } = await runInstall(hub, cache, github.env);
+    expect(stderr).toContain("Saved lockfile");
+    expect(exitCode).toBe(0);
+  }
+  const hubLock = readFileSync(join(hub, "bun.lock"), "utf8");
+  expect(hubLock).toContain(`"@mono/a@github:org/mono#aaaaaaa&path:packages/a", {}, "org-mono-aaaaaaa${key}"`);
+  writeFileSync(join(hub, "bun.lock"), hubLock.replace("#aaaaaaa&path:packages/a", "#aaaaaaa"));
+  rmSync(join(hub, "node_modules"), { recursive: true });
+  const frozen = await runInstall(hub, cache, github.env, "--frozen-lockfile");
+  for (const line of refusal) expect(frozen.stderr).toContain(line);
+  expect(existsSync(join(hub, "node_modules", "a"))).toBe(false);
+  expect(frozen.exitCode).toBe(1);
+});
+
+test.concurrent("bun.lockb of a package in a directory has a format that an older bun does not read", async () => {
+  using dir = tempDir("git-dep-path-lockb", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root);
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const cache = join(root, "cache");
+  const formatOf = (project: string) => readFileSync(join(project, "bun.lockb")).readUInt32LE(42);
+
+  const project = writeProject(root, { a: `${repoUrl}#main&path:packages/a`, b: `${repoUrl}#main&path:packages/b` });
+  writeFileSync(join(project, "bunfig.toml"), "[install]\nsaveTextLockfile = false\n");
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toContain("Saved lockfile");
+    expect(formatOf(project)).toBe(4);
+    expect(exitCode).toBe(0);
+  }
+  // and it is read back: the same directories from a cold cache
+  rmSync(join(project, "node_modules"), { recursive: true });
+  {
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache-cold"), {}, "--frozen-lockfile");
+    expect(stderr).toBe("");
+    expect(await installedVersions(project, ["a", "b"])).toEqual({ a: "mono-a", b: "mono-b" });
+    expect(filesOf(project, "b")).toEqual(["index.js", "package.json"]);
+    expect(exitCode).toBe(0);
+  }
+
+  // without one, the format that every bun reads
+  const plain = join(root, "plain");
+  mkdirSync(plain);
+  writeFileSync(
+    join(plain, "package.json"),
+    JSON.stringify({ name: "plain", dependencies: { root: `${repoUrl}#main` } }),
+  );
+  writeFileSync(join(plain, "bunfig.toml"), "[install]\nsaveTextLockfile = false\n");
+  const { stderr, exitCode } = await runInstall(plain, cache, {});
+  expect(stderr).toContain("Saved lockfile");
+  expect(formatOf(plain)).toBe(3);
+  expect(exitCode).toBe(0);
+
+  // A bun before v1.2.23 did not write zeros where the path is now. In a format
+  // that has no path, those bytes are not one: the root is installed.
+  const lockb = readFileSync(join(plain, "bun.lockb"));
+  // a repository is owner, repo, committish, resolved, package_name and path, 8 bytes each
+  const path = lockb.indexOf("main\0\0\0\0") + 3 * 8;
+  expect(lockb.subarray(path, path + 8)).toEqual(Buffer.alloc(8));
+  for (const [i, bytes] of [Buffer.from("packages"), Buffer.alloc(8, 0xff)].entries()) {
+    lockb.set(bytes, path);
+    writeFileSync(join(plain, "bun.lockb"), lockb);
+    rmSync(join(plain, "node_modules"), { recursive: true });
+    const { stderr, exitCode } = await runInstall(plain, join(root, `cache-old-${i}`), {}, "--frozen-lockfile");
+    expect(stderr).toBe("");
+    expect(await installedVersions(plain, ["root"])).toEqual({ root: "mono-root" });
+    expect(exitCode).toBe(0);
+  }
+
+  // In the format that has a path, the path is checked when the file is read. One that `path:` does not accept is
+  // refused, and so is a spelling of a directory (`/a`, `a/`) that is not the one an install saves.
+  const withPath = readFileSync(join(project, "bun.lockb"));
+  const slot = withPath.indexOf("main\0\0\0\0") + 3 * 8;
+  // `packages/a` or `packages/b`
+  expect(withPath.subarray(slot, slot + 8)).not.toEqual(Buffer.alloc(8));
+  // The last two are paths that a bun.lock row cannot give back: `&` ends the path there, and `\xff` is not UTF-8.
+  for (const invalid of ["../b", "a//b", "a\\b", "a:b", "/a", "a/", "a&b", "a\xffb"]) {
+    // a string of at most 8 bytes is in the row itself, with zeros after it
+    withPath.fill(0, slot, slot + 8).write(invalid, slot, "latin1");
+    writeFileSync(join(project, "bun.lockb"), withPath);
+    rmSync(join(project, "node_modules"), { recursive: true, force: true });
+    const { stderr, exitCode } = await runInstall(project, cache, {}, "--frozen-lockfile");
+    expect(stderr).toContain(`error: Invalid git dependency path "${invalid.replace("\xff", "\ufffd")}" in bun.lockb`);
+    expect(await installedVersions(project, ["a", "b"])).toEqual({ a: null, b: null });
+    expect(exitCode).toBe(1);
+  }
+});
+
+// The same row in bun.lockb: a bun that does not read `path:` loads a bun.lock of version 1 with a package in a
+// directory, and saves a bun.lockb of format 3 from it, with the tag of the package as the commit of a repository.
+test.concurrent("a bun.lockb package with the tag of a package in a directory and no path is refused", async () => {
+  using dir = tempDir("git-dep-path-lockb-no-path", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root);
+  const sha = branchCommits(bare).main;
+  const cache = join(root, "cache");
+  const project = writeProject(root, { root: `git+${pathToFileURL(bare)}#main` });
+  writeFileSync(join(project, "bunfig.toml"), "[install]\nsaveTextLockfile = false\n");
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toContain("Saved lockfile");
+    expect(exitCode).toBe(0);
+  }
+  const lockb = readFileSync(join(project, "bun.lockb"));
+  expect(lockb.readUInt32LE(42)).toBe(3);
+  // The commit is in the strings of the file, once. A tag of the same length goes in its place, so no byte moves.
+  const tag = `${sha.slice(0, 6)}_p${otherKeyDigits}`;
+  expect(tag).toHaveLength(sha.length);
+  const at = lockb.indexOf(sha);
+  expect(at).toBeGreaterThan(0);
+  expect(lockb.indexOf(sha, at + 1)).toBe(-1);
+  lockb.write(tag, at);
+  writeFileSync(join(project, "bun.lockb"), lockb);
+  rmSync(join(project, "node_modules"), { recursive: true });
+
+  const { stdout, stderr, exitCode } = await runInstall(project, cache, {}, "--frozen-lockfile");
+  expect(stderr).toContain(
+    `error: a git dependency without a path has the tag of a package in a directory: "${tag}" in bun.lockb`,
+  );
+  expect(stderr).toContain(
+    `note: a bun that does not read "path:" saved this lockfile: restore it, or run "bun install" to resolve the dependencies again`,
+  );
+  expect(stdout).not.toContain("installed");
+  expect(await installedVersions(project, ["root"])).toEqual({ root: null });
+  expect(exitCode).toBe(1);
+});
+
+// Bun v1.2.22 wrote fixtures/bun.lockb.v2-github: `bun install` of this project with `saveTextLockfile = false`, from
+// a tarball with the root folder `org-mono-aaaaaaa`. It has format 2, and bytes that are not zeros where the path is
+// now: a bun before v1.2.23 did not clear what follows the repository of a row.
+test.concurrent("the bytes that bun v1.2.22 left after a repository in bun.lockb are not a path", async () => {
+  using dir = tempDir("github-dep-path-lockb-v2", {});
+  const root = String(dir);
+  await using github = await serveMonorepoTarballs(["aaaaaaa"]);
+  const cache = join(root, "cache");
+  const project = writeProject(root, { root: "github:org/mono#main" });
+  writeFileSync(join(project, "bunfig.toml"), "[install]\nsaveTextLockfile = false\n");
+  // where the path of the row is, as in the test above
+  const pathOf = (lockb: Buffer) => {
+    const path = lockb.indexOf("main\0\0\0\0") + 3 * 8;
+    return lockb.subarray(path, path + 8);
+  };
+  const fixture = readFileSync(join(import.meta.dir, "fixtures", "bun.lockb.v2-github"));
+  expect(fixture.readUInt32LE(42)).toBe(2);
+  expect(pathOf(fixture)).not.toEqual(Buffer.alloc(8));
+  writeFileSync(join(project, "bun.lockb"), fixture);
+
+  // every file of the repository, from the cache folder of a package without a path
+  {
+    const { stdout, stderr, exitCode } = await runInstall(project, cache, github.env, "--frozen-lockfile");
+    expect(stderr).toBe("");
+    expectInstalled(stdout, { root: "github:org/mono#aaaaaaa" });
+    expect(await installedVersions(project, ["root"])).toEqual({ root: "mono-root" });
+    expect(filesOf(project, "root")).toEqual(expect.arrayContaining(Object.keys(monoFiles())));
+    expect(readdirSync(cache).filter(entry => entry.startsWith("@GH@"))).toEqual(["@GH@org-mono-aaaaaaa@@@1"]);
+    expect(exitCode).toBe(0);
+  }
+  // the next install saves the file in the format of a lockfile without a path, with zeros there
+  const { stderr, exitCode } = await runInstall(project, cache, github.env);
+  expect(stderr).toContain("Saved lockfile");
+  const saved = readFileSync(join(project, "bun.lockb"));
+  expect(saved.readUInt32LE(42)).toBe(3);
+  expect(pathOf(saved)).toEqual(Buffer.alloc(8));
+  expect(exitCode).toBe(0);
+});
+
+// The edit of `a git dependency moves to another directory of the same commit`, for a GitHub dependency. On a branch,
+// the edited dependency is resolved again. On a commit, bun.lock has a package of that commit for the dependency, and
+// only the directory says that it is not the one to keep.
+for (const committish of ["main", "aaaaaaa"]) {
+  for (const linker of ["hoisted", "isolated"] as const) {
+    test.concurrent(
+      `a GitHub dependency on #${committish} moves to another directory of the same commit (${linker})`,
+      async () => {
+        using dir = tempDir(`github-dep-path-edit-${linker}`, {});
+        const root = String(dir);
+        await using github = await serveMonorepoTarballs(["aaaaaaa"]);
+        const cache = join(root, "cache");
+        const rowOf = (name: string, directory: string) => [
+          `${name}@github:org/mono#aaaaaaa&path:${directory}`,
+          {},
+          `org-mono-aaaaaaa${pathKey(directory)}`,
+          integrityOf(github.tarballs.get("aaaaaaa")!),
+        ];
+        const project = writeProject(root, { pkg: `github:org/mono#${committish}&path:packages/a` });
+        {
+          const { stderr, exitCode } = await runInstall(project, cache, github.env, `--linker=${linker}`);
+          expect(stderr).toContain("Saved lockfile");
+          expect(await installedVersions(project, ["pkg"])).toEqual({ pkg: "mono-a" });
+          expect(await lockedPackages(project)).toEqual({ pkg: rowOf("@mono/a", "packages/a") });
+          expect(exitCode).toBe(0);
+        }
+        writeProject(root, { pkg: `github:org/mono#${committish}&path:packages/b` });
+        const { stderr, exitCode } = await runInstall(project, cache, github.env, `--linker=${linker}`);
+        expect(stderr).toContain("Saved lockfile");
+        expect(await installedVersions(project, ["pkg"])).toEqual({ pkg: "mono-b" });
+        expect(filesOf(project, "pkg")).toEqual(["index.js", "package.json"]);
+        expect(await lockedPackages(project)).toEqual({ pkg: rowOf("@mono/b", "packages/b") });
+        expect(exitCode).toBe(0);
+      },
+    );
+  }
+}
+
+// A package in a directory is used like any other package. `app` depends on another directory of its repository, has
+// a bin, and has a `prepare` script that writes the file that its `main` names.
+for (const linker of ["hoisted", "isolated"] as const) {
+  test.concurrent(
+    `a package in a directory of a git repository has dependencies, a bin and a prepare script (${linker})`,
+    async () => {
+      using dir = tempDir(`git-dep-path-package-${linker}`, {});
+      const root = String(dir);
+      const repoUrl = `git+${pathToFileURL(join(root, "shared-repo.git"))}`;
+      const bare = await makeSharedRepo(root, [
+        {
+          name: "tools",
+          branch: "main",
+          files: {
+            "packages/app/package.json": JSON.stringify({
+              name: "app",
+              version: "1.0.0",
+              main: "dist/index.js",
+              bin: { "app-cli": "cli.js" },
+              scripts: { prepare: "mkdir dist && cp main.js dist/index.js" },
+              dependencies: { lib: `${repoUrl}#main&path:packages/lib` },
+            }),
+            "packages/app/main.js": "module.exports = ['app', require('lib')].join('+');",
+            "packages/app/cli.js": "#!/usr/bin/env node\n",
+            "packages/lib/package.json": JSON.stringify({ name: "lib", version: "1.0.0" }),
+            "packages/lib/index.js": indexJs("lib"),
+          },
+        },
+      ]);
+      const sha = branchCommits(bare).main;
+      const project = join(root, "project");
+      mkdirSync(project);
+      writeFileSync(
+        join(project, "package.json"),
+        JSON.stringify({
+          name: "project",
+          version: "1.0.0",
+          dependencies: { app: `${repoUrl}#main&path:packages/app` },
+          trustedDependencies: ["app"],
+        }),
+      );
+      const load = (cache: string) => runBun(project, cache, {}, "-e", "console.log(require('app'))");
+      const bins = () => readdirSync(join(project, "node_modules", ".bin")).sort();
+      const linked = isWindows ? ["app-cli.bunx", "app-cli.exe"] : ["app-cli"];
+
+      const first = await runInstall(project, join(root, "cache"), {}, `--linker=${linker}`);
+      expect(first.stderr).toContain("Saved lockfile");
+      expect((await load(join(root, "cache"))).stdout).toBe("app+lib\n");
+      expect(bins()).toEqual(linked);
+      expect(await lockedPackages(project)).toEqual({
+        app: [
+          `app@${repoUrl}#${sha}&path:packages/app`,
+          {
+            dependencies: { lib: `${repoUrl}#main&path:packages/lib` },
+            hasInstallScript: true,
+            bin: { "app-cli": "cli.js" },
+          },
+          `${sha}${pathKey("packages/app")}`,
+        ],
+        lib: [`lib@${repoUrl}#${sha}&path:packages/lib`, {}, `${sha}${pathKey("packages/lib")}`],
+      });
+      expect(first.exitCode).toBe(0);
+
+      // bun.lock alone gives the same on a machine that has nothing of it
+      rmSync(join(project, "node_modules"), { recursive: true });
+      const frozen = await runInstall(project, join(root, "cache-cold"), {}, `--linker=${linker}`, "--frozen-lockfile");
+      expect(frozen.stderr).toBe("");
+      expect((await load(join(root, "cache-cold"))).stdout).toBe("app+lib\n");
+      expect(bins()).toEqual(linked);
+      expect(frozen.exitCode).toBe(0);
+    },
+  );
+}
+
+// The folders of a package in a directory come with it. `app` has a `file:` dependency on one of its own, as the
+// package in the root of a repository can have (`the dependencies of a file: folder inside a git dependency are
+// installed`). That folder depends on the one next to it: a path with `..` that stays in the directory of `app`.
+const appWithFolders = {
+  "packages/app/package.json": JSON.stringify({
+    name: "app",
+    version: "1.0.0",
+    dependencies: { inner: "file:./inner" },
+  }),
+  "packages/app/index.js": "module.exports = ['app', require('inner')].join('+');",
+  "packages/app/inner/package.json": JSON.stringify({
+    name: "inner",
+    version: "1.0.0",
+    dependencies: { next: "file:../next" },
+  }),
+  "packages/app/inner/index.js": "module.exports = ['inner', require('next')].join('+');",
+  "packages/app/next/package.json": JSON.stringify({ name: "next", version: "1.0.0" }),
+  "packages/app/next/index.js": indexJs("next"),
+};
+// What bun.lock has of the dependencies of `app`: the path of a folder is from the directory of `app`.
+const appFolders = { dependencies: { inner: "file:./inner", next: "file:next" } };
+
+// What a project has of `app`: what requiring it gives, the folder that it loads `inner` from, and bun.lock.
+async function appWithFoldersState(project: string, cache: string) {
+  const inner = dependencyOf(project, "app", "inner");
+  return {
+    "require('app')": await runBun(project, cache, {}, "-e", "console.log(require('app'))"),
+    "app's inner": existsSync(inner) ? realpathSync(inner) : null,
+    "bun.lock": await lockedPackages(project),
+  };
+}
+
+// `row` is what bun.lock has for `app`. A folder is not installed a second time: `inner` is a link to it.
+function appWithFoldersInstalled(project: string, row: unknown[]) {
+  return {
+    "require('app')": { stdout: "app+inner+next\n", stderr: "", exitCode: 0 },
+    "app's inner": join(realpathSync(join(project, "node_modules", "app")), "inner"),
+    "bun.lock": { app: row, "app/inner": ["inner@file:./inner", {}], "app/next": ["next@file:next", {}] },
+  };
+}
+
+for (const linker of ["hoisted", "isolated"] as const) {
+  test.concurrent(
+    `a file: folder inside a package in a directory of a git repository is installed (${linker})`,
+    async () => {
+      using dir = tempDir(`git-dep-path-folder-${linker}`, {});
+      const root = String(dir);
+      const bare = await makeMonorepo(root, { files: appWithFolders });
+      const repoUrl = `git+${pathToFileURL(bare)}`;
+      const sha = branchCommits(bare).main;
+      const project = writeProject(root, { app: `${repoUrl}#main&path:packages/app` });
+      const row = [`app@${repoUrl}#${sha}&path:packages/app`, appFolders, sha + pathKey("packages/app")];
+
+      const first = await runInstall(project, join(root, "cache"), {}, `--linker=${linker}`);
+      expect(diagnostics(first.stderr)).toEqual([]);
+      expect(first.stderr).toContain("Saved lockfile");
+      expect(await appWithFoldersState(project, join(root, "cache"))).toEqual(appWithFoldersInstalled(project, row));
+      expect(first.exitCode).toBe(0);
+
+      // bun.lock alone gives the same on a machine that has nothing of it
+      rmSync(join(project, "node_modules"), { recursive: true });
+      const cold = join(root, "cache-cold");
+      const frozen = await runInstall(project, cold, {}, `--linker=${linker}`, "--frozen-lockfile");
+      expect(frozen.stderr).toBe("");
+      expect(await appWithFoldersState(project, cold)).toEqual(appWithFoldersInstalled(project, row));
+      expect(frozen.exitCode).toBe(0);
+    },
+  );
+}
+
+for (const extraction of ["buffered", "streaming"] as const) {
+  test.concurrent(
+    `a file: folder inside a package in a directory of a GitHub repository is installed (${extraction})`,
+    async () => {
+      using dir = tempDir(`github-dep-path-folder-${extraction}`, {});
+      const root = String(dir);
+      await using github = await serveMonorepoTarballs(["aaaaaaa"], { files: { ...filler, ...appWithFolders } });
+      const env = { ...github.env, ...extractors[extraction] };
+      const project = writeProject(root, { app: "github:org/mono#main&path:packages/app" });
+      const row = [
+        "app@github:org/mono#aaaaaaa&path:packages/app",
+        appFolders,
+        `org-mono-aaaaaaa${pathKey("packages/app")}`,
+        integrityOf(github.tarballs.get("aaaaaaa")!),
+      ];
+
+      const first = await runInstall(project, join(root, "cache"), env, "--verbose");
+      expect(diagnostics(first.stderr)).toEqual([]);
+      expect(extractionOf(first.stderr, "app")).toEqual(extracted[extraction]);
+      expect(first.stderr).toContain("Saved lockfile");
+      expect(await appWithFoldersState(project, join(root, "cache"))).toEqual(appWithFoldersInstalled(project, row));
+      // the folders are in the tarball of `app`: neither is a download of its own
+      expect(github.requests).toEqual(["main"]);
+      expect(first.exitCode).toBe(0);
+
+      // from bun.lock alone, where each folder has a row of its own
+      rmSync(join(project, "node_modules"), { recursive: true });
+      github.requests.length = 0;
+      const cold = join(root, "cache-cold");
+      const frozen = await runInstall(project, cold, env, "--verbose", "--frozen-lockfile");
+      expect(diagnostics(frozen.stderr)).toEqual([]);
+      expect(extractionOf(frozen.stderr, "app")).toEqual(extracted[extraction]);
+      expect(await appWithFoldersState(project, cold)).toEqual(appWithFoldersInstalled(project, row));
+      expect(github.requests).toEqual(["aaaaaaa"]);
+      expect(frozen.exitCode).toBe(0);
+    },
+  );
+}
+
+// The isolated linker names a store entry after the package and where it comes from. Two directories of one commit
+// can hold packages of one name and version: only the directory tells their entries apart.
+test.concurrent(
+  "packages of one name in two directories of a commit are two entries of the isolated store",
+  async () => {
+    using dir = tempDir("git-dep-path-same-name", {});
+    const root = String(dir);
+    const same = JSON.stringify({ name: "same", version: "1.0.0" });
+    const bare = await makeSharedRepo(root, [
+      {
+        name: "twins",
+        branch: "main",
+        files: {
+          "x/same/package.json": same,
+          "x/same/index.js": indexJs("same-x"),
+          "y/same/package.json": same,
+          "y/same/index.js": indexJs("same-y"),
+        },
+      },
+    ]);
+    const repoUrl = `git+${pathToFileURL(bare)}`;
+    const project = writeProject(root, { x: `${repoUrl}#main&path:x/same`, y: `${repoUrl}#main&path:y/same` });
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {}, "--linker=isolated");
+    expect(stderr).toContain("Saved lockfile");
+    expect(await installedVersions(project, ["x", "y"])).toEqual({ x: "same-x", y: "same-y" });
+    const entries = readdirSync(join(project, "node_modules", ".bun")).filter(entry => entry !== "node_modules");
+    expect(entries.map(entry => entry.slice(0, entry.indexOf("@git+")))).toEqual(["same", "same"]);
+    expect(storeEntryOf(project, "x")).not.toBe(storeEntryOf(project, "y"));
+    expect(exitCode).toBe(0);
+  },
+);
+
+// The cache folder of a patched package has the name of the folder of the package, then the hash of the patch. For a
+// package in a directory that name has the directory in it: the patched copy is of that directory alone.
+test.concurrent("bun patch of a package in a directory patches that directory alone", async () => {
+  using dir = tempDir("git-dep-path-patch", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root);
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const sha = branchCommits(bare).main;
+  const cache = join(root, "cache");
+  const project = writeProject(root, { a: `${repoUrl}#main&path:packages/a`, b: `${repoUrl}#main&path:packages/b` });
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toContain("Saved lockfile");
+    expect(exitCode).toBe(0);
+  }
+  {
+    const { stdout, exitCode } = await runBun(project, cache, {}, "patch", "a");
+    expect(stdout).toContain("To patch @mono/a, edit the following folder:");
+    expect(exitCode).toBe(0);
+  }
+  writeFileSync(join(project, "node_modules", "a", "index.js"), indexJs("mono-a-patched"));
+  {
+    const { stderr, exitCode } = await runBun(project, cache, {}, "patch", "--commit", "node_modules/a");
+    expect(stderr).toContain("Saved lockfile");
+    expect(exitCode).toBe(0);
+  }
+  const { patchedDependencies } = JSON.parse(readFileSync(join(project, "package.json"), "utf8"));
+  expect(Object.keys(patchedDependencies)).toEqual([`@mono/a@${repoUrl}#${sha}&path:packages/a`]);
+
+  // from bun.lock and the patch file, on a machine that has nothing of them
+  rmSync(join(project, "node_modules"), { recursive: true });
+  const cold = join(root, "cache-cold");
+  const { stderr, exitCode } = await runInstall(project, cold, {}, "--frozen-lockfile");
+  expect(stderr).not.toContain("error:");
+  expect(await installedVersions(project, ["a", "b"])).toEqual({ a: "mono-a-patched", b: "mono-b" });
+  expect(
+    readdirSync(cold)
+      .filter(entry => entry.startsWith("@G@"))
+      .map(entry => entry.replace(/(?<=_patch_hash=)[0-9a-f]+$/, "<hash>"))
+      .sort(),
+  ).toEqual(
+    [
+      `@G@${sha}${pathKey("packages/a")}`,
+      `@G@${sha}${pathKey("packages/a")}_patch_hash=<hash>`,
+      `@G@${sha}${pathKey("packages/b")}`,
+    ].sort(),
+  );
+  expect(exitCode).toBe(0);
+});
+
+// A bun.lock keeps the version that it has until it holds what an older bun does not read: a package in a directory.
+test.concurrent("a bun.lock of version 1 gets version 4 with its first package in a directory", async () => {
+  using dir = tempDir("git-dep-path-lock-v1", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root);
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const sha = branchCommits(bare).main;
+  const cache = join(root, "cache");
+  const project = writeProject(root, { root: `${repoUrl}#main` });
+  const lockPath = join(project, "bun.lock");
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toContain("Saved lockfile");
+    expect(exitCode).toBe(0);
+  }
+  const v1 = readFileSync(lockPath, "utf8").replace(`"lockfileVersion": 2,`, `"lockfileVersion": 1,`);
+  expect(v1).toContain(`"lockfileVersion": 1,`);
+  writeFileSync(lockPath, v1);
+  // an install with nothing to save
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toBe("");
+    expect(readFileSync(lockPath, "utf8")).toBe(v1);
+    expect(exitCode).toBe(0);
+  }
+  // a save without a package in a directory
+  writeProject(root, { root: `${repoUrl}#main`, again: `${repoUrl}#main` });
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toContain("Saved lockfile");
+    const saved = readFileSync(lockPath, "utf8");
+    expect(saved).toContain(`"lockfileVersion": 1,`);
+    expect(saved).toContain(`"again": ["mono-root@${repoUrl}#${sha}", {}, "${sha}"]`);
+    expect(exitCode).toBe(0);
+  }
+  // a save with one
+  writeProject(root, { root: `${repoUrl}#main`, a: `${repoUrl}#main&path:packages/a` });
+  {
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toContain("Saved lockfile");
+    const saved = readFileSync(lockPath, "utf8");
+    expect(saved).toContain(`"lockfileVersion": 4,`);
+    expect(saved).toContain(`"a": ["@mono/a@${repoUrl}#${sha}&path:packages/a", {}, "${sha}${pathKey("packages/a")}"]`);
+    expect(exitCode).toBe(0);
+  }
+});
+
+// What a save looks at is the packages that the lockfile has, whatever the install did to put them there.
+test.concurrent("a bun.lock of version 2 has version 4 for as long as it has a package in a directory", async () => {
+  using dir = tempDir("git-dep-path-lock-v2", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root);
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const cache = join(root, "cache");
+  const project = writeProject(root, {});
+  const lockPath = join(project, "bun.lock");
+  const save = async (dependencies: Record<string, string>) => {
+    writeProject(root, dependencies);
+    const { stderr, exitCode } = await runInstall(project, cache, {});
+    expect(stderr).toContain("Saved lockfile");
+    expect(exitCode).toBe(0);
+    return readFileSync(lockPath, "utf8");
+  };
+  const a = `${repoUrl}#main&path:packages/a`;
+  expect(await save({ root: `${repoUrl}#main` })).toContain(`"lockfileVersion": 2,`);
+  // its first package in a directory
+  const withDirectory = await save({ root: `${repoUrl}#main`, a });
+  expect(withDirectory).toContain(`"lockfileVersion": 4,`);
+  // A merge can leave the row in a file of version 2. A save that resolves no package in a directory keeps the row
+  // that was read, and stamps the file.
+  writeFileSync(lockPath, withDirectory.replace(`"lockfileVersion": 4,`, `"lockfileVersion": 2,`));
+  const kept = await save({ root: `${repoUrl}#main`, a, again: `${repoUrl}#main` });
+  expect(kept).toContain(`"lockfileVersion": 4,`);
+  expect(kept).toContain("&path:packages/a");
+  // without the package, the version of a file that has none
+  const without = await save({ root: `${repoUrl}#main`, again: `${repoUrl}#main` });
+  expect(without).toContain(`"lockfileVersion": 2,`);
+  expect(without).not.toContain("path:");
+});
+
+// A package without a name is named after its directory. A bun.lock row is `<name>@<resolution>`, so a name with an
+// `@` is not one that the row can have: the package gets the name that the root of a repository gets then.
+test.concurrent(
+  "a package without a name in a directory with @ in its name is installed again from bun.lock",
+  async () => {
+    using dir = tempDir("git-dep-path-unsafe-name", {});
+    const root = String(dir);
+    const files = {
+      // no package.json, and one without a name
+      "packages/a@b/index.js": indexJs("a@b"),
+      "packages/lodash@4.17.21/package.json": JSON.stringify({ version: "4.17.21" }),
+      "packages/lodash@4.17.21/index.js": indexJs("lodash"),
+    };
+    const bare = await makeSharedRepo(root, [{ name: "mono", branch: "main", files }]);
+    const repoUrl = `git+${pathToFileURL(bare)}`;
+    const sha = branchCommits(bare).main;
+    const tarball = await tarballOf("org-mono-aaaaaaa", files);
+    await using github = Bun.serve({ port: 0, fetch: () => new Response(tarball) });
+    const env = { GITHUB_API_URL: `http://localhost:${github.port}` };
+    const project = writeProject(root, {
+      "no-manifest": `${repoUrl}#main&path:packages/a@b`,
+      "no-name": `${repoUrl}#main&path:packages/lodash@4.17.21`,
+      "from-github": "github:org/mono#main&path:packages/a@b",
+    });
+    const installed = { "no-manifest": "a@b", "no-name": "lodash", "from-github": "a@b" };
+
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env);
+    expect(stderr).toContain("Saved lockfile");
+    expect(await installedVersions(project, Object.keys(installed))).toEqual(installed);
+    expect(await lockedPackages(project)).toEqual({
+      "from-github": [
+        "unnamed-package@github:org/mono#aaaaaaa&path:packages/a@b",
+        {},
+        `org-mono-aaaaaaa${pathKey("packages/a@b")}`,
+        integrityOf(tarball),
+      ],
+      "no-manifest": [`unnamed-package@${repoUrl}#${sha}&path:packages/a@b`, {}, sha + pathKey("packages/a@b")],
+      "no-name": [
+        `unnamed-package@${repoUrl}#${sha}&path:packages/lodash@4.17.21`,
+        {},
+        sha + pathKey("packages/lodash@4.17.21"),
+      ],
+    });
+    expect(exitCode).toBe(0);
+
+    // bun.lock is read back, on a machine that has nothing of the packages
+    rmSync(join(project, "node_modules"), { recursive: true });
+    const frozen = await runInstall(project, join(root, "cache-cold"), env, "--frozen-lockfile");
+    expect(frozen.stderr).toBe("");
+    expect(await installedVersions(project, Object.keys(installed))).toEqual(installed);
+    expect(frozen.exitCode).toBe(0);
+  },
+);
+
+// Every path that `path:` accepts is written to bun.lock in a form that reads back as the same path. No directory
+// here has a package.json, so each package is named after its directory, and that name is in the row too.
+test.concurrent(
+  "a package in a directory with an unusual name is installed again from bun.lock",
+  async () => {
+    using dir = tempDir("git-dep-path-names", {});
+    const root = String(dir);
+    const directories = [
+      "with space/a b",
+      "packages/a+b",
+      "packages/a=b",
+      "packages/a,b",
+      "packages/a~b",
+      "packages/a!b",
+      "packages/(a)",
+      "packages/a'b",
+      "packages/[a]{b}$c;d^e`f",
+      "ünï-cödé/日本語",
+      "-dash/-dash",
+      ".config/.config",
+      "@scope/pkg",
+      // no space of a path is trimmed
+      " leading/a  b",
+      // names that a Windows file system does not have
+      ...(isWindows
+        ? []
+        : ['packages/a"b', "packages/a*b", "packages/a?b", "packages/a<b>|c", "packages/trailing ", "packages/dot."]),
+    ];
+    const bare = await makeSharedRepo(root, [
+      {
+        name: "mono",
+        branch: "main",
+        files: Object.fromEntries(directories.map(directory => [`${directory}/index.js`, indexJs(directory)])),
+      },
+    ]);
+    const repoUrl = `git+${pathToFileURL(bare)}`;
+    const sha = branchCommits(bare).main;
+    const aliases = directories.map((_, i) => `dep-${i}`);
+    const project = writeProject(
+      root,
+      Object.fromEntries(directories.map((directory, i) => [aliases[i], `${repoUrl}#main&path:${directory}`])),
+    );
+    const installed = Object.fromEntries(directories.map((directory, i) => [aliases[i], directory]));
+
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+    expect(stderr).toContain("Saved lockfile");
+    expect(await installedVersions(project, aliases)).toEqual(installed);
+    expect(await lockedPackages(project)).toEqual(
+      Object.fromEntries(
+        directories.map((directory, i) => [
+          aliases[i],
+          [`${directory.split("/").at(-1)}@${repoUrl}#${sha}&path:${directory}`, {}, sha + pathKey(directory)],
+        ]),
+      ),
+    );
+    expect(exitCode).toBe(0);
+
+    rmSync(join(project, "node_modules"), { recursive: true });
+    const frozen = await runInstall(project, join(root, "cache-cold"), {}, "--frozen-lockfile");
+    expect(frozen.stderr).toBe("");
+    expect(await installedVersions(project, aliases)).toEqual(installed);
+    expect(frozen.exitCode).toBe(0);
+  },
+  60_000,
+);
+
+// The checkout of a directory runs git with `--literal-pathspecs`, and git stops when another pathspec mode is set
+// next to that one. A hook that git runs under `git --icase-pathspecs` has such a mode in its environment.
+test.concurrent("the pathspec variables of git do not reach the checkout of a directory", async () => {
+  using dir = tempDir("git-dep-path-pathspec-env", {});
+  const root = String(dir);
+  const bare = await makeMonorepo(root);
+  const repoUrl = `git+${pathToFileURL(bare)}`;
+  const environments: Record<string, string>[] = [
+    { GIT_ICASE_PATHSPECS: "1" },
+    { GIT_GLOB_PATHSPECS: "1" },
+    // git refuses this pair for every pathspec, also for the `.` of the checkout of a repository root
+    { GIT_GLOB_PATHSPECS: "1", GIT_NOGLOB_PATHSPECS: "1" },
+    { GIT_LITERAL_PATHSPECS: "1", GIT_ICASE_PATHSPECS: "1", GIT_GLOB_PATHSPECS: "1" },
+  ];
+  await Promise.all(
+    environments.map(async (env, i) => {
+      const project = join(root, `project-${i}`);
+      mkdirSync(project);
+      writeFileSync(
+        join(project, "package.json"),
+        JSON.stringify({
+          name: "project",
+          dependencies: { a: `${repoUrl}#main&path:packages/a`, root: `${repoUrl}#main` },
+        }),
+      );
+      // a cold cache: the clone and both checkouts run
+      const { stderr, exitCode } = await runInstall(project, join(root, `cache-${i}`), env);
+      expect({ env, stderr }).toEqual({ env, stderr: expect.stringContaining("Saved lockfile") });
+      expect(await installedVersions(project, ["a", "root"])).toEqual({ a: "mono-a", root: "mono-root" });
+      expect(filesOf(project, "a")).toEqual(["index.js", "inside.js", "lib", "lib/util.js", "package.json"]);
+      expect(exitCode).toBe(0);
+    }),
+  );
+});
+
+// Each of the four variables is a pathspec mode. With a value that switches no mode on, git runs as before, so only
+// what a git of the install finds in its environment tells that none of them is passed on.
+test.concurrent.skipIf(isWindows)(
+  "no pathspec variable of git is in the environment of the git of an install",
+  async () => {
+    using dir = tempDir("git-dep-path-pathspec-inherited", { bin: {} });
+    const root = String(dir);
+    const bare = await makeMonorepo(root);
+    const seen = join(root, "seen");
+    // runs the real git, after it wrote down the pathspec variables that it got
+    writeFileSync(
+      join(root, "bin", "git"),
+      `#!/bin/sh\nenv | grep _PATHSPECS= >> ${quote(seen)}\nexec ${quote(Bun.which("git", { PATH: gitEnv.PATH })!)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const project = writeProject(root, { a: `git+${pathToFileURL(bare)}#main&path:packages/a` });
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {
+      PATH: `${join(root, "bin")}:${gitEnv.PATH}`,
+      GIT_LITERAL_PATHSPECS: "0",
+      GIT_GLOB_PATHSPECS: "0",
+      GIT_NOGLOB_PATHSPECS: "0",
+      GIT_ICASE_PATHSPECS: "0",
+    });
+    expect(stderr).toContain("Saved lockfile");
+    expect(await installedVersionOf(project, "a")).toBe("mono-a");
+    expect(readFileSync(seen, "utf8")).toBe("");
+    expect(exitCode).toBe(0);
+  },
 );
 
 // The git commands of an install used to run on thread-pool threads through

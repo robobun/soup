@@ -63,15 +63,18 @@ enum Origin {
     /// The URL of the tarball.
     Registry(Box<[u8]>),
     RemoteTarball(Box<[u8]>),
-    /// `url` is the one that `bun install` clones from first.
+    /// `url` is the one that `bun install` clones from first. `path` is the directory of the
+    /// package in the repository, and empty for its root.
     Git {
         url: Box<[u8]>,
         commit: Box<[u8]>,
+        path: Box<[u8]>,
     },
     Github {
         owner: Box<[u8]>,
         repo: Box<[u8]>,
         commit: Box<[u8]>,
+        path: Box<[u8]>,
     },
 }
 
@@ -163,17 +166,19 @@ impl Component {
         Some(purl)
     }
 
-    /// `git+https://host/owner/repo.git@<commit>`, the form SPDX and the package URL take.
+    /// `git+https://host/owner/repo.git@<commit>#<directory>`, the form SPDX and the package URL
+    /// take. The root of a repository has no `#<directory>`.
     fn vcs_url(&self) -> Option<Vec<u8>> {
-        let (repository, commit) = match &self.origin {
-            Origin::Git { url, commit } => (url.to_vec(), commit),
+        let (repository, commit, path) = match &self.origin {
+            Origin::Git { url, commit, path } => (url.to_vec(), commit, path),
             Origin::Github {
                 owner,
                 repo,
                 commit,
+                path,
             } => {
                 let parts: [&[u8]; 5] = [b"https://github.com/", owner, b"/", repo, b".git"];
-                (parts.concat(), commit)
+                (parts.concat(), commit, path)
             }
             _ => return None,
         };
@@ -183,7 +188,20 @@ impl Component {
             vcs_url.push(b'@');
             vcs_url.extend_from_slice(commit);
         }
+        if !path.is_empty() {
+            vcs_url.push(b'#');
+            percent_encode(&mut vcs_url, path, b"/");
+        }
         Some(vcs_url).filter(|url| is_url(url))
+    }
+
+    /// The hash of bun.lock, if it is of this package. A directory of a GitHub repository has the
+    /// hash of the archive of the whole repository.
+    fn own_hash(&self) -> Option<&(&'static str, Box<[u8]>)> {
+        match &self.origin {
+            Origin::Github { path, .. } if !path.is_empty() => None,
+            _ => self.hash.as_ref(),
+        }
     }
 
     /// Where the package can be downloaded, for the origins that have one place.
@@ -719,6 +737,7 @@ impl PmSbomCommand {
                     Origin::Git {
                         url: without_credentials(&url).into(),
                         commit: revision(repository, buf).into(),
+                        path: repository.path.slice(buf).into(),
                     }
                 }
                 ResolutionTag::Github => {
@@ -727,6 +746,7 @@ impl PmSbomCommand {
                         owner: repository.owner.slice(buf).into(),
                         repo: repository.repo.slice(buf).into(),
                         commit: revision(repository, buf).into(),
+                        path: repository.path.slice(buf).into(),
                     }
                 }
                 _ => Origin::Local,
@@ -1016,7 +1036,7 @@ impl Document<'_> {
         if let Some(purl) = component.purl() {
             json.field("purl", &purl);
         }
-        if let Some((algorithm, digest)) = &component.hash {
+        if let Some((algorithm, digest)) = component.own_hash() {
             json.key("hashes").open(b'[').open(b'{');
             json.field(
                 "alg",

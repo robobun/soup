@@ -13,6 +13,7 @@ use bun_wyhash::Wyhash11;
 use crate::npm;
 use crate::package_manager::INBOX;
 use crate::package_manager::directories::TemporaryDirectory;
+use crate::repository::InstallTag;
 use crate::{
     DependencyID, ExtractData, ExtractTarball, Lockfile, NetworkTask, PackageID, PackageManager,
     PatchTask, Resolution,
@@ -79,9 +80,19 @@ impl Id {
     }
 
     pub(crate) fn for_tarball(url: &[u8]) -> Id {
+        Self::for_github_tarball(url, b"")
+    }
+
+    /// `path` is `Repository::path`: each package of a repository is a download of its own, and
+    /// only the root has the id of the URL alone.
+    pub(crate) fn for_github_tarball(url: &[u8], path: &[u8]) -> Id {
         let mut hasher = Wyhash11::init(0);
         hasher.update(b"tarball:");
         hasher.update(url);
+        if !path.is_empty() {
+            hasher.update(b"&path:");
+            hasher.update(path);
+        }
         Id(hasher.final_())
     }
 
@@ -94,11 +105,11 @@ impl Id {
         Id((4u64 << 61) | (hasher.final_() & ((1u64 << 61) - 1)))
     }
 
-    pub(crate) fn for_git_checkout(url: &[u8], resolved: &[u8]) -> Id {
+    pub(crate) fn for_git_checkout(url: &[u8], tag: &InstallTag<'_>) -> Id {
         let mut hasher = Wyhash11::init(0);
         hasher.update(url);
         hasher.update(b"@");
-        hasher.update(resolved);
+        hasher.update(tag.as_bytes());
         Id((5u64 << 61) | (hasher.final_() & ((1u64 << 61) - 1)))
     }
 
@@ -109,6 +120,17 @@ impl Id {
         hasher.update(b"#");
         hasher.update(committish);
         Id((6u64 << 61) | (hasher.final_() & ((1u64 << 61) - 1)))
+    }
+
+    /// A branch or a tag of a GitHub repository, whose commit the first tarball of it tells.
+    /// `name` is `<owner>/<repo>` in lower case. Not persisted, like `for_git_commit`, and never
+    /// the id of one: a clone tells all the digits of a commit, and a tarball only the first.
+    pub(crate) fn for_github_ref(name: &[u8], committish: &[u8]) -> Id {
+        let mut hasher = Wyhash11::init(0);
+        hasher.update(name);
+        hasher.update(b"#");
+        hasher.update(committish);
+        Id((7u64 << 61) | (hasher.final_() & ((1u64 << 61) - 1)))
     }
 }
 
@@ -468,6 +490,14 @@ pub(crate) struct GitCheckoutRequest {
     pub(crate) name: StringOrTinyString,
     pub(crate) url: StringOrTinyString,
     pub(crate) resolved: StringOrTinyString,
+    /// `Repository::path` of `resolution`, which a worker must not read from the lockfile.
+    pub(crate) path: StringOrTinyString,
     pub(crate) resolution: Resolution,
     pub(crate) apply_patch_task: Option<Box<PatchTask>>,
+}
+
+impl GitCheckoutRequest {
+    pub(crate) fn tag(&self) -> InstallTag<'_> {
+        InstallTag::new(self.resolved.slice(), self.path.slice())
+    }
 }

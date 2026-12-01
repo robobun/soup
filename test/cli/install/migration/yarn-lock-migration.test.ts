@@ -2180,6 +2180,116 @@ ${yarnEntry("peer-deps-too", "1.0.0", `  peerDependencies:\n    no-deps "*"\n`)}
     expect(migrating.exitCode).toBe(0);
   });
 
+  // A repository with a package in its root and one in a directory.
+  const monoFiles = {
+    "package.json": JSON.stringify({ name: "mono-root", version: "1.0.0" }),
+    "index.js": "mono-root",
+    "packages/d/package.json": JSON.stringify({ name: "d", version: "1.0.0" }),
+    "packages/d/index.js": "d",
+  };
+  const pathKey = (path: string) => `_p${new Bun.CryptoHasher("sha256").update(path).digest("hex").slice(0, 32)}`;
+
+  // `bun install --yarn` in `project`, then `bun install` with that yarn.lock and no bun.lock. `d` is the dependency.
+  async function roundTripOfDirectory(project: string, env: NodeJS.Dict<string>) {
+    const run = async (...args: string[]) => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "install", ...args],
+        cwd: project,
+        env,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      return { errors: stderr.split("\n").filter(line => line.startsWith("error")), stderr, exitCode };
+    };
+    const installed = () => ({
+      index: fs.readFileSync(join(project, "node_modules", "d", "index.js"), "utf8"),
+      files: fs.readdirSync(join(project, "node_modules", "d")).sort(),
+    });
+
+    const exporting = await run("--yarn");
+    expect(exporting.errors).toEqual([]);
+    expect(installed()).toEqual({ index: "d", files: [".bun-tag", "index.js", "package.json"] });
+    expect(exporting.exitCode).toBe(0);
+    const yarnLock = fs.readFileSync(join(project, "yarn.lock"), "utf8");
+
+    fs.rmSync(join(project, "bun.lock"));
+    fs.rmSync(join(project, "node_modules"), { recursive: true });
+    const migrating = await run();
+    expect(migrating.errors).toEqual([]);
+    expect(migrating.stderr).toContain("migrated lockfile from yarn.lock");
+    // the directory, and not the root of the repository under its name
+    expect(installed()).toEqual({ index: "d", files: [".bun-tag", "index.js", "package.json"] });
+    expect(migrating.exitCode).toBe(0);
+    const lock = Bun.JSONC.parse(fs.readFileSync(join(project, "bun.lock"), "utf8")) as {
+      lockfileVersion: number;
+      packages: Record<string, unknown[]>;
+    };
+    return { yarnLock, lock };
+  }
+
+  test.concurrent("a package in a directory of a git repository comes back from the yarn.lock of --yarn", async () => {
+    using dir = tempDir("yarn-round-trip-git-path", { repo: monoFiles, project: {} });
+    const repo = join(String(dir), "repo");
+    let commit = "";
+    for (const args of [
+      ["-c", "init.defaultBranch=main", "init", "--quiet"],
+      ["add", "-A"],
+      ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "1"],
+      ["rev-parse", "HEAD"],
+    ]) {
+      await using proc = Bun.spawn({
+        cmd: ["git", ...args],
+        cwd: repo,
+        env: { ...bunEnv, GIT_CONFIG_NOSYSTEM: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      if (exitCode !== 0) throw new Error(`git ${args.join(" ")} exited with ${exitCode}: ${stderr}`);
+      commit = stdout.trim();
+    }
+    const url = `git+${Bun.pathToFileURL(repo).href}`;
+    const project = join(String(dir), "project");
+    fs.writeFileSync(
+      join(project, "package.json"),
+      JSON.stringify({ name: "round-trip", dependencies: { d: `${url}#main&path:packages/d` } }),
+    );
+
+    const { yarnLock, lock } = await roundTripOfDirectory(project, migrateEnv(dir));
+    expect(yarnLock).toContain(`\n"d@${url}#main&path:packages/d":\n`);
+    expect(yarnLock).toContain(`\n  resolved "${url}#${commit}&path:packages/d"\n`);
+    expect(lock.packages).toEqual({ d: [`d@${url}#${commit}&path:packages/d`, {}, commit + pathKey("packages/d")] });
+    expect(lock.lockfileVersion).toBe(4);
+  });
+
+  test.concurrent(
+    "a package in a directory of a GitHub repository comes back from the yarn.lock of --yarn",
+    async () => {
+      const tag = "org-mono-a7c7307";
+      const tarball = await githubTarball(tag, monoFiles);
+      await using github = Bun.serve({ port: 0, fetch: () => new Response(tarball) });
+      using dir = tempDir("yarn-round-trip-github-path", {
+        "package.json": JSON.stringify({
+          name: "round-trip",
+          dependencies: { d: "github:org/mono#main&path:packages/d" },
+        }),
+      });
+
+      const env = { ...migrateEnv(dir), GITHUB_API_URL: github.url.origin };
+      const { yarnLock, lock } = await roundTripOfDirectory(String(dir), env);
+      expect(yarnLock).toContain(`\n"d@github:org/mono#main&path:packages/d":\n`);
+      expect(yarnLock).toContain(`\n  resolved "github:org/mono#a7c7307&path:packages/d"\n`);
+      expect(Object.keys(lock.packages)).toEqual(["d"]);
+      expect(lock.packages.d.slice(0, 3)).toEqual([
+        "d@github:org/mono#a7c7307&path:packages/d",
+        {},
+        tag + pathKey("packages/d"),
+      ]);
+      expect(lock.lockfileVersion).toBe(4);
+    },
+  );
+
   test.concurrent.each(["hoisted", "isolated"])(
     "a git dependency is checked out at the commit yarn.lock pins (%s)",
     async linker => {
@@ -3246,6 +3356,12 @@ describe.concurrent("yarn.lock entries the migration cannot build a resolution f
       "^1.0.0",
       `broken@^1.0.0, broken@^1.2.0:\n  version "not-a-version"\n  resolved "${registryTarball("broken", "1.0.0")}"\n`,
       'skipping "broken@^1.0.0, broken@^1.2.0" from yarn.lock: invalid version "not-a-version"',
+    ],
+    [
+      "a git entry is in a directory that bun does not install",
+      "git+ssh://git@example.com/org/broken.git#main",
+      `"broken@git+ssh://git@example.com/org/broken.git#main":\n  version "1.0.0"\n  resolved "git+ssh://git@example.com/org/broken.git#0123456789abcdef0123456789abcdef01234567&path:packages/../broken"\n`,
+      'skipping "broken@git+ssh://git@example.com/org/broken.git#main" from yarn.lock: the path has a ".." component in "packages/../broken"',
     ],
   ];
 

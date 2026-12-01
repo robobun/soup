@@ -28,7 +28,7 @@ use crate::package_manager_real::add_remove_with_filter::{
 use crate::package_manager_real::package_json_write_back;
 use crate::package_manager_real::update_package_json_and_install::save_entry;
 use crate::pnpm::e_object_mut;
-use crate::repository::Repository;
+use crate::repository::{GitFragment, Repository};
 use crate::resolution::{Resolution, Tag as ResolutionTag, TaggedValue};
 use crate::versioned_url::VersionedURLType;
 use crate::{
@@ -750,6 +750,23 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             *e.value_ptr = idx;
         }
         locator_to_entry.put(&locator_key(name, reference), idx)?;
+    }
+    // package.json is written before bun.lock is saved, so a migration that's run again reads the
+    // git ranges that it already rewrote. Several of Yarn's fragments give one of Bun's, so an
+    // entry is found by the range that its descriptor is rewritten to.
+    let rewritten_git_descriptors: Vec<(Vec<u8>, usize)> = descriptor_to_entry
+        .iter()
+        .filter_map(|(descriptor, &idx)| {
+            let (name, range) = split_locator(descriptor)?;
+            let for_bun = yarn_git_range_for_bun(range)?;
+            Some(([name, b"@", &for_bun].concat(), idx))
+        })
+        .collect();
+    for (descriptor, idx) in rewritten_git_descriptors {
+        let e = descriptor_to_entry.get_or_put(&descriptor)?;
+        if !e.found_existing {
+            *e.value_ptr = idx;
+        }
     }
 
     let Some(&root_entry) = lockfile_workspaces.get(b".") else {
@@ -1556,19 +1573,34 @@ fn git_resolution(
     head: &[u8],
 ) -> Result<Resolution, Error> {
     let (url, fragment) = strings::split_once_char(head, b'#').unwrap_or((head, &b""[..]));
-    let mut commit = fragment;
+    let mut commit: Option<&[u8]> = None;
+    // `cwd=<directory>`: the package is in that directory of the repository.
+    let mut path: Vec<u8> = Vec::new();
     for kv in strings::split(fragment, b"&") {
         if let Some(c) = kv.strip_prefix(b"commit=") {
-            commit = c;
-        } else if kv.starts_with(b"workspace=") || kv.starts_with(b"cwd=") {
+            commit = Some(c);
+        } else if let Some(cwd) = kv.strip_prefix(b"cwd=") {
+            let cwd = decoded_or_as_written(cwd);
+            match GitFragment::checked_path(&cwd) {
+                Ok(checked) => path = checked.to_vec(),
+                Err(err) => bail!(
+                    log,
+                    "yarn.lock entry \"{}@{}\" is in a directory of a git repository that bun does not install: {}",
+                    shown(name),
+                    shown(head),
+                    err,
+                ),
+            }
+        } else if kv.starts_with(b"workspace=") {
             bail!(
                 log,
-                "yarn.lock entry \"{}@{}\" is a package inside a git repository, which bun does not support",
+                "yarn.lock entry \"{}@{}\" is a workspace of a git repository, which bun installs only by its directory (\"cwd=\" in Yarn, \"path:\" in bun)",
                 shown(name),
                 shown(head),
             );
         }
     }
+    let commit = commit.unwrap_or(if path.is_empty() { fragment } else { b"" });
     let repo = match url.strip_prefix(b"github:") {
         Some(gh) => sbuf!(this).append(&[b"https://github.com/", gh, b".git"].concat())?,
         None => sbuf!(this).append(url.strip_prefix(b"git+").unwrap_or(url))?,
@@ -1585,6 +1617,7 @@ fn git_resolution(
             String::default()
         },
         package_name: sbuf!(this).append(name)?,
+        path: sbuf!(this).append(&path)?,
     })))
 }
 
@@ -1992,6 +2025,9 @@ fn yarn_only_range_for_bun(name: &[u8], spec: &[u8]) -> Option<Vec<u8>> {
     if let Some(path) = range.strip_prefix(b"portal:").filter(|p| !p.is_empty()) {
         return Some([b"file:".as_slice(), path].concat());
     }
+    if let Some(git) = yarn_git_range_for_bun(range) {
+        return Some(git);
+    }
     range
         .strip_prefix(b"link:")
         .filter(|path| strings::is_npm_package_name(path))
@@ -2004,7 +2040,8 @@ fn yarn_only_range_for_bun(name: &[u8], spec: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// package.json is written before bun.lock is saved, so a migration that's run again can find
-/// ranges that it already rewrote.
+/// ranges that it already rewrote. A git range can be the rewrite of several: the entries of
+/// yarn.lock are indexed by the rewritten range of their descriptors too.
 fn range_before_rewrite(range: &[u8]) -> Option<Vec<u8>> {
     if let Some(path) = range.strip_prefix(b"file:") {
         return Some([b"portal:".as_slice(), path].concat());
@@ -2012,6 +2049,81 @@ fn range_before_rewrite(range: &[u8]) -> Option<Vec<u8>> {
     range
         .strip_prefix(b"link:./")
         .map(|path| [b"link:".as_slice(), path].concat())
+}
+
+/// Yarn reads the fragment of a git range as `key=value` pairs when it starts with a key.
+fn starts_with_key(fragment: &[u8]) -> bool {
+    let key = fragment
+        .iter()
+        .take_while(|c| c.is_ascii_lowercase())
+        .count();
+    key > 0 && fragment.get(key) == Some(&b'=')
+}
+
+/// Yarn names the ref of a git range with `commit=`, `head=` or `tag=`, a range of version tags
+/// with `semver=`, and the directory of the package with `cwd=`. Returns the range with the
+/// fragment that Bun reads. Returns `None` for a range without such a fragment, and for one that
+/// Bun has no fragment for: another key (`workspace=`), a key that is there twice, a directory
+/// that `GitFragment` refuses, or a value that Bun reads in another way.
+fn yarn_git_range_for_bun(range: &[u8]) -> Option<Vec<u8>> {
+    let (url, fragment) = strings::split_once_char(range, b'#')?;
+    if !starts_with_key(fragment) {
+        return None;
+    }
+    let [mut commit, mut head, mut tag, mut semver, mut cwd]: [Option<Vec<u8>>; 5] =
+        Default::default();
+    for pair in strings::split(fragment, b"&").filter(|pair| !pair.is_empty()) {
+        let (key, value) = strings::split_once_char(pair, b'=').unwrap_or((pair, b""));
+        let parameter = match key {
+            b"commit" => &mut commit,
+            b"head" => &mut head,
+            b"tag" => &mut tag,
+            b"semver" => &mut semver,
+            b"cwd" => &mut cwd,
+            _ => return None,
+        };
+        // Yarn parses the pairs with Node's `querystring`, to which a `+` is a space.
+        let value = decoded_or_as_written(&strings::replace_char(value, b'+', b' '));
+        if parameter.replace(value).is_some() {
+            return None;
+        }
+    }
+    // Of several, Yarn takes the first one in this order.
+    let committish = commit
+        .or(head)
+        .or(tag)
+        .or_else(|| semver.map(|versions| [b"semver:".as_slice(), &versions].concat()))
+        .unwrap_or_default();
+    let cwd = cwd.unwrap_or_default();
+    let path = GitFragment::checked_path(&cwd).ok()?;
+
+    let mut for_bun = committish.clone();
+    if !path.is_empty() {
+        if !for_bun.is_empty() {
+            for_bun.push(b'&');
+        }
+        for_bun.extend_from_slice(b"path:");
+        for_bun.extend_from_slice(path);
+    }
+    // The next migration would rewrite it once more.
+    if starts_with_key(&for_bun) {
+        return None;
+    }
+    let rewritten = if for_bun.is_empty() {
+        url.to_vec()
+    } else {
+        [url, b"#", &for_bun].concat()
+    };
+    let sliced = semver::SlicedString::init(&rewritten, &rewritten);
+    let read_back = Dependency::parse(String::default(), None, &rewritten, &sliced, None, None)?;
+    let (dependency::Value::Git(repository) | dependency::Value::Github(repository)) =
+        read_back.value
+    else {
+        return None;
+    };
+    (repository.committish.slice(&rewritten) == committish
+        && repository.path.slice(&rewritten) == path)
+        .then_some(rewritten)
 }
 
 fn append_dependency(
@@ -2139,7 +2251,7 @@ fn edit_package_json(
     let bump = bun_alloc::Arena::new();
     let mut changed: Vec<&'static str> = Vec::new();
 
-    let mut any = false;
+    let (mut any, mut any_git) = (false, false);
     for group in [
         b"dependencies".as_slice(),
         b"devDependencies",
@@ -2165,16 +2277,23 @@ fn edit_package_json(
             } else {
                 key
             };
-            if let Some((_, _, new_spec)) =
+            if let Some((_, from, new_spec)) =
                 (rewrites.iter()).find(|(of, from, _)| &**of == name && &**from == value)
             {
                 prop.value = Some(string_expr(new_spec));
-                any = true;
+                if yarn_git_range_for_bun(from).is_some() {
+                    any_git = true;
+                } else {
+                    any = true;
+                }
             }
         }
     }
     if any {
         changed.push("rewrote patch:/portal:/link:/npm: ranges");
+    }
+    if any_git {
+        changed.push("rewrote commit=/head=/tag=/semver=/cwd= of git ranges");
     }
 
     if !patched.is_empty() {

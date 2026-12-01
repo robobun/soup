@@ -233,10 +233,11 @@ pub fn unrooted_entry_destination(name: &[OSPathChar]) -> Option<OSPath> {
     Some(path)
 }
 
-/// An entry's path without its first `count` components. `None` if it has fewer.
-pub fn skip_path_components(mut path: &[OSPathChar], count: usize) -> Option<&[OSPathChar]> {
-    let sep = b'/' as OSPathChar;
-    let leading_seps = |path: &[OSPathChar]| path.iter().take_while(|c| **c == sep).count();
+/// An entry's path without its first `count` components. `None` if it has fewer. The path is
+/// the entry's own bytes, or what [`os_path`] makes of them: both have the same components.
+pub fn skip_path_components<T: strings::PathByte>(mut path: &[T], count: usize) -> Option<&[T]> {
+    let sep = T::from_u8(b'/');
+    let leading_seps = |path: &[T]| path.iter().take_while(|c| **c == sep).count();
     path = &path[leading_seps(path)..];
     for _ in 0..count {
         if path.is_empty() {
@@ -408,6 +409,20 @@ pub trait ArchiveAppender {
     /// See [`tar::Reader::skipped_header`].
     fn on_skipped_header(&mut self) {}
 
+    /// An appender that sets this can extract one directory of the archive. It is asked about
+    /// every entry, links too.
+    const HAS_SUBDIRECTORY: bool = false;
+
+    /// `path` is the entry's path as the archive has it, without the components that
+    /// `depth_to_skip` takes. Returns how many more of its components lead into the directory,
+    /// or `None` to leave the entry out.
+    fn subdirectory_entry(&mut self, _path: &[u8], _kind: bun_sys::FileKind) -> Option<usize> {
+        None
+    }
+
+    /// A file was made for an entry.
+    fn on_file(&mut self) {}
+
     fn append(&mut self, path: &[u8]) -> crate::Result<&[u8]> {
         let _ = path;
         unreachable!()
@@ -532,11 +547,21 @@ impl Archiver {
                 // https://github.com/npm/cli/blob/93883bb6459208a916584cad8c6c72a315cf32af/node_modules/pacote/lib/fetcher.js#L434
             }
 
+            let mut depth_to_skip = options.depth_to_skip;
+            if A::HAS_SUBDIRECTORY {
+                let Some(depth) = skip_path_components(entry.path(), depth_to_skip)
+                    .and_then(|path| appender.subdirectory_entry(path, kind))
+                else {
+                    continue;
+                };
+                depth_to_skip += depth;
+            }
+
             if options.skip_symlinks && kind == bun_sys::FileKind::SymLink {
                 continue;
             }
 
-            let Some(pathname) = skip_path_components(pathname_z, options.depth_to_skip) else {
+            let Some(pathname) = skip_path_components(pathname_z, depth_to_skip) else {
                 continue;
             };
             let destination = if options.npm {
@@ -680,6 +705,7 @@ impl Archiver {
                     };
 
                     let output = File::from_fd(file_handle_native);
+                    appender.on_file();
 
                     let size: usize = usize::try_from(entry.size().max(0)).unwrap();
 

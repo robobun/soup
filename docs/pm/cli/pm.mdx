@@ -420,7 +420,7 @@ The packages, their versions, their hashes and the dependency graph come from `b
 
 A `license` that is an identifier of the [SPDX license list](https://spdx.org/licenses/) is written as that identifier, a valid SPDX expression such as `(MIT OR Apache-2.0)` as an expression, and any other text (`SEE LICENSE IN LICENSE.md`) as the name of a license.
 
-A dependency on a git repository or on a tarball URL has the place it comes from in its package URL (`pkg:npm/pkg@1.0.0?vcs_url=git%2Bhttps://github.com/owner/repo.git%40<commit>`). A user name or a password in such a URL is not written to the document. A private workspace has no package URL.
+A dependency on a git repository or on a tarball URL has the place it comes from in its package URL (`pkg:npm/pkg@1.0.0?vcs_url=git%2Bhttps://github.com/owner/repo.git%40<commit>`). For a package in a directory of its repository (`path:`), the directory follows the commit after a `#` (`...%40<commit>%23packages/ui`, and `git+https://github.com/owner/repo.git@<commit>#packages/ui` as the SPDX download location). A user name or a password in such a URL is not written to the document. A private workspace has no package URL.
 
 ## diff
 

@@ -28,6 +28,7 @@ use crate::package_manager::Options::{Enable, LogLevel};
 use crate::package_manager::WorkspaceFilter;
 use crate::package_manager::patch_package::{isolated_store_folders, package_for_folder};
 use crate::package_manager::workspace_selection::{self, RootSelection};
+use crate::repository::InstallTag;
 use crate::{DependencyID, Features, PackageID, PackageManager, ResolutionTag, invalid_package_id};
 
 const STORE_DIR: &[u8] = b"node_modules/.bun";
@@ -1131,8 +1132,14 @@ impl<'a> HoistedTree<'a> {
                     && without_build(&version) == without_build(expected.as_bytes())
             }
             ResolutionTag::Git | ResolutionTag::Github => {
-                sys::File::read_from(package.fd(), b".bun-tag")
-                    .is_ok_and(|tag| tag.as_slice() == res.repository().resolved.slice(buf))
+                let repository = res.repository();
+                sys::File::read_from(package.fd(), b".bun-tag").is_ok_and(|tag| {
+                    InstallTag::matches(
+                        &tag,
+                        repository.resolved.slice(buf),
+                        repository.path.slice(buf),
+                    )
+                })
             }
             ResolutionTag::Folder | ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
                 installed_package_json(&package).is_some_and(|(name, _)| name == expected_name)

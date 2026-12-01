@@ -19,13 +19,13 @@ use bun_spawn::SpawnResultExt as _;
 use bun_spawn::{ProcessHandle, Rusage, SpawnOptions, Status};
 use bun_sys::Fd;
 
-use crate::cache_publish::UnfinishedEntry;
+use crate::cache_publish::{RenameError, StagedEntry, UnfinishedEntry};
 use crate::install::{ExtractData, ExtractDataJson};
 use crate::package_manager::directories::{CacheDirectory, cache_directory_if_open};
 use crate::package_manager::{INBOX, THREAD_POOL};
 use crate::package_manager_task::{self as Task, Job};
 use crate::repository::{
-    GitEnv, Repository, RepositoryExt as _, is_safe_resolved_tag, is_semver_committish,
+    GitEnv, InstallTag, Repository, RepositoryExt as _, is_safe_resolved_tag, is_semver_committish,
     max_satisfying_tag, semver_range,
 };
 use crate::{Error, PackageManager};
@@ -83,10 +83,11 @@ enum Step {
     /// `git ls-remote --tags <repository>` (commit task of a `semver:` committish).
     Tags,
     /// `git ls-tree -r -z <resolved>` in the bare repository (checkout task). Holds the
-    /// `--git-dir=<path>` argument that names that repository.
+    /// `--git-dir=<path>` argument that names that repository. For a package in a directory of
+    /// the repository, only that directory and `settings_above` it are listed.
     ListTree(Vec<u8>),
     /// `git restore --source=<resolved>` from the bare repository into `<tmp>` (checkout task).
-    /// Holds the output of the `ListTree` step.
+    /// Holds the output of the `ListTree` step, and what it lists is what is restored.
     Checkout(Vec<u8>),
 }
 
@@ -143,22 +144,31 @@ impl Finalize {
 }
 
 /// Strips the fresh checkout in `staging`, moves it into the cache, and reads its `package.json`.
+/// For a package in a directory of the repository, that directory is the checkout, and what
+/// else was restored is dropped with the staging folder. A directory that is left without a
+/// file is no package (`NoFileToInstall`): `run_tasks` reports it.
 fn finish_checkout(
     req: &Task::GitCheckoutRequest,
     log: &bun_ast::Log,
     staging: CacheStaging,
     tree: &[u8],
 ) -> Result<ExtractData, Error> {
-    let (name, resolved) = (req.name.slice(), req.resolved.slice());
+    let (name, path, tag) = (req.name.slice(), req.path.slice(), req.tag());
 
-    let dir = bun_sys::Dir::borrow(&staging.entry.parent()).open_at(staging.entry.name())?;
+    let dir = staging.open(path)?;
+    let tree_inside = (!path.is_empty()).then(|| listed_inside(tree, path));
     let _ = dir.delete_tree(b".git");
     // `.bun-tag` is the cache-hit marker; a checked-in one is replaced.
     let _ = dir.delete_tree(b".bun-tag");
-    let prepared = copy_linked_files(&dir, tree)
+    // A link of a package in a directory is resolved in that directory only.
+    let prepared = copy_linked_files(&dir, tree_inside.as_deref().unwrap_or(tree))
         .map_err(|err| ("replacing links", err))
         .and_then(|()| strip_node_modules(&dir).map_err(|err| ("cleaning \"node_modules\"", err)))
         .and_then(|()| {
+            // The root of a repository is a package whatever it holds.
+            if !path.is_empty() && !has_file(&dir).map_err(|err| ("listing the files", err))? {
+                return Ok(false);
+            }
             bun_sys::File::openat(
                 dir.fd(),
                 bun_core::zstr!(".bun-tag"),
@@ -172,11 +182,15 @@ fn finish_checkout(
                     },
                 0o664,
             )
-            .and_then(|f| f.write_all(resolved))
+            .and_then(|f| f.write_all(tag.as_bytes()))
             .map_err(|err| ("writing \".bun-tag\"", err))
+            .map(|()| true)
         });
     // Windows cannot rename a directory with an open handle inside it.
     drop(dir);
+    if matches!(prepared, Ok(false)) {
+        return Err(Error::NoFileToInstall);
+    }
     if let Err((what, err)) = prepared {
         log.add_error_fmt(
             None,
@@ -191,9 +205,85 @@ fn finish_checkout(
         return Err(Error::InstallFailed);
     }
 
-    let folder_name = checkout_folder_name(resolved);
-    let package_dir = staging.publish(log, name, &folder_name, &is_usable_checkout)?;
+    let folder_name = checkout_folder_name(&tag);
+    let package_dir = staging.publish(log, name, path, &folder_name, &is_usable_checkout)?;
     read_package_json(req, log, read_package_json_in(&package_dir))
+}
+
+/// Whether the folder `dir` holds a file, at any depth.
+fn has_file(dir: &bun_sys::Dir) -> bun_sys::Maybe<bool> {
+    let mut walker = bun_core::handle_oom(bun_sys::walker_skippable::walk(dir.fd(), &[], &[]));
+    walker.resolve_unknown_entry_types = true;
+    while let Some(entry) = walker.next()? {
+        if entry.kind == bun_sys::EntryKind::File {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The files above the folder `path` that decide what git writes for the files in it, so they
+/// are restored with it: the `.gitattributes` of each folder above, and the `.lfsconfig` of the
+/// root, which git-lfs reads from the work tree.
+fn settings_above(path: &[u8]) -> Vec<Vec<u8>> {
+    const NAME: &[u8] = b".gitattributes";
+    let mut files = vec![NAME.to_vec(), b".lfsconfig".to_vec()];
+    let mut searched = 0;
+    while let Some(sep) = strings::index_of_char_pos(path, b'/', searched) {
+        files.push([&path[..=sep], NAME].concat());
+        searched = sep + 1;
+    }
+    files
+}
+
+/// Reads what `git ls-tree -r -z` listed for the folder `path` and for `settings_above(path)`.
+/// Returns the pathspecs to restore: the folder, and the settings that are files. The commit
+/// has no such folder (`FileNotFound`), or a file, a link or a submodule by that name (`NotDir`):
+/// `run_tasks` reports which.
+fn listed_pathspecs(tree: &[u8], path: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    let mut pathspecs: Vec<Vec<u8>> = Vec::new();
+    let mut has_files = false;
+    for entry in strings::split(tree, b"\0") {
+        let Some((head, listed)) = strings::split_once_char(entry, b'\t') else {
+            continue;
+        };
+        if listed == path {
+            return Err(Error::NotDir);
+        }
+        if inside(listed, path).is_some() {
+            has_files = true;
+        } else if head.starts_with(b"100644 ") || head.starts_with(b"100755 ") {
+            pathspecs.push(listed.to_vec());
+        }
+    }
+    if !has_files {
+        return Err(Error::FileNotFound);
+    }
+    pathspecs.push([path, b"/"].concat());
+    Ok(pathspecs)
+}
+
+/// The path of `listed` in the folder `path`, if it is in it.
+fn inside<'a>(listed: &'a [u8], path: &[u8]) -> Option<&'a [u8]> {
+    listed.strip_prefix(path)?.strip_prefix(b"/")
+}
+
+/// The entries of a `git ls-tree -r -z` listing that are in the folder `path`, as a listing of
+/// that folder.
+fn listed_inside(tree: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut folder: Vec<u8> = Vec::new();
+    for entry in strings::split(tree, b"\0") {
+        let Some((head, listed)) = strings::split_once_char(entry, b'\t') else {
+            continue;
+        };
+        if let Some(listed) = inside(listed, path) {
+            folder.extend_from_slice(head);
+            folder.push(b'\t');
+            folder.extend_from_slice(listed);
+            folder.push(0);
+        }
+    }
+    folder
 }
 
 /// git was told to check out each symlink as a plain file. This replaces it with a copy of its
@@ -450,7 +540,7 @@ fn read_package_json(
     let cache = cache_directory_if_open().expect("`GitSubprocess::start` opened it");
     let json_path = bun_paths::Path::from_parts(&[
         &cache.path,
-        &checkout_folder_name(&resolved),
+        &checkout_folder_name(&req.tag()),
         b"package.json",
     ]);
     let path = bun_resolver::fs::FileSystem::get()
@@ -468,10 +558,10 @@ fn read_package_json(
     })
 }
 
-/// `@G@<resolved>`: the cache folder of a checkout.
-fn checkout_folder_name(resolved: &[u8]) -> Vec<u8> {
+/// `@G@<tag>`: the cache folder of a checkout.
+fn checkout_folder_name(tag: &InstallTag<'_>) -> Vec<u8> {
     let mut buf = [0u8; 512];
-    crate::package_manager_real::cached_git_folder_name_print(&mut buf, resolved, None)
+    crate::package_manager_real::cached_git_folder_name_print(&mut buf, tag, None)
         .as_bytes()
         .to_vec()
 }
@@ -499,31 +589,64 @@ impl CacheStaging {
         bun_sys::Dir::borrow(&self.entry.parent()).make_path(self.entry.name())
     }
 
-    /// Opens `folder_name`, which is either the staging folder renamed into place, or a folder that
-    /// already exists and passes `is_complete`.
+    /// Opens the folder `path` of the staging folder, or the staging folder for an empty `path`,
+    /// without following a link.
+    fn open(&self, path: &[u8]) -> bun_sys::Maybe<bun_sys::Dir> {
+        use bun_sys::O;
+        let mut dir = bun_sys::Dir::borrow(&self.entry.parent()).open_at(self.entry.name())?;
+        if !path.is_empty() {
+            for component in strings::split(path, b"/") {
+                dir = dir.open_at_with(component, O::RDONLY | O::CLOEXEC | O::NOFOLLOW)?;
+            }
+        }
+        Ok(dir)
+    }
+
+    /// Opens `folder_name`, which is either the staged folder renamed into place, or a folder that
+    /// already exists and passes `is_complete`. The staged folder is the folder `path` of the
+    /// staging folder, or all of it for an empty `path`. What is not moved is deleted.
     fn publish(
         self,
         log: &bun_ast::Log,
         name: &[u8],
+        path: &[u8],
         folder_name: &[u8],
         is_complete: &dyn Fn(&bun_sys::Dir) -> bool,
     ) -> Result<bun_sys::Dir, Error> {
         let cache_dir = self.entry.parent();
         let folder_name = bun_core::ZBox::from_bytes(folder_name);
-        self.entry
-            .finish(|staged| staged.publish_and_open(cache_dir, &folder_name, is_complete))
-            .map_err(|err| {
-                log.add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "could not move \"{}\" to the cache directory: {}",
-                        for_terminal(BStr::new(name)),
-                        err
-                    ),
-                );
-                Error::InstallFailed
-            })
+        let published = if path.is_empty() {
+            self.entry
+                .finish(|staged| staged.publish_and_open(cache_dir, &folder_name, is_complete))
+        } else {
+            let (above, leaf) = match strings::last_index_of_char(path, b'/') {
+                Some(sep) => (&path[..sep], &path[sep + 1..]),
+                None => (&path[..0], path),
+            };
+            let leaf = bun_core::ZBox::from_bytes(leaf);
+            // The handle of the folder above is closed before `self.entry` deletes that folder.
+            self.open(above)
+                .map_err(RenameError::from)
+                .and_then(|above| {
+                    StagedEntry::new(above.fd(), &leaf).publish_and_open(
+                        cache_dir,
+                        &folder_name,
+                        is_complete,
+                    )
+                })
+        };
+        published.map_err(|err| {
+            log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "could not move \"{}\" to the cache directory: {}",
+                    for_terminal(BStr::new(name)),
+                    err
+                ),
+            );
+            Error::InstallFailed
+        })
     }
 }
 
@@ -706,7 +829,7 @@ fn finish_clone(
     replaces: bool,
 ) -> Result<(), Error> {
     let name = req.name.slice();
-    let repo = staging.publish(log, name, &bare_repo_folder_name(id), &|repo| {
+    let repo = staging.publish(log, name, b"", &bare_repo_folder_name(id), &|repo| {
         !replaces && is_own_clone(repo)
     })?;
     if let Err(err) = write_clone_config(&repo, url) {
@@ -1049,7 +1172,10 @@ impl GitSubprocess {
         let req = self.task().request_git_checkout();
         let clone_id = Task::Id::for_git_clone(req.url.slice());
         let resolved = req.resolved.slice().to_vec();
-        if !is_safe_resolved_tag(&resolved) {
+        let path = req.path.slice().to_vec();
+        let tag = InstallTag::new(&resolved, &path);
+        // `resolved` is an argument of git, and the tag is the name of a folder in the cache.
+        if !is_safe_resolved_tag(&resolved) || !is_safe_resolved_tag(tag.as_bytes()) {
             self.log_failure(format_args!(
                 "invalid git commit \"{}\" for \"{}\"",
                 bun_core::fmt::escape_control_chars(&resolved),
@@ -1058,7 +1184,7 @@ impl GitSubprocess {
             return Err(Error::InstallFailed);
         }
 
-        match (self.cache_dir.handle).open_at(&checkout_folder_name(&resolved)) {
+        match (self.cache_dir.handle).open_at(&checkout_folder_name(&tag)) {
             Ok(dir) => {
                 if is_tagged_checkout(&dir) {
                     let json = read_package_json_in(&dir);
@@ -1075,11 +1201,36 @@ impl GitSubprocess {
         let git_dir = self.git_dir_arg(clone_id);
         self.step.set(Step::ListTree(git_dir.clone()));
         // `is_safe_resolved_tag` rejects a leading `-`, so git cannot read `resolved` as an option.
-        self.spawn(&[&git_dir, b"ls-tree", b"-r", b"-z", &resolved])
+        if path.is_empty() {
+            return self.spawn(&[&git_dir, b"ls-tree", b"-r", b"-z", &resolved]);
+        }
+        // Only the folder of the package is listed and restored, not the repository around it.
+        let settings = settings_above(&path);
+        let mut args: Vec<&[u8]> = vec![
+            b"--literal-pathspecs",
+            &git_dir,
+            b"ls-tree",
+            b"-r",
+            b"-z",
+            &resolved,
+            b"--",
+            &path,
+        ];
+        args.extend(settings.iter().map(Vec::as_slice));
+        self.spawn(&args)
     }
 
     /// `tree` is the output of `git ls-tree -r -z`.
     fn spawn_checkout(self: &RefPtr<Self>, git_dir: &[u8], tree: Vec<u8>) -> Result<(), Error> {
+        let req = self.task().request_git_checkout();
+        let (resolved, path) = (req.resolved.slice().to_vec(), req.path.slice().to_vec());
+        // For a package in a directory: that directory, and the settings above it.
+        let pathspecs = if path.is_empty() {
+            Vec::new()
+        } else {
+            listed_pathspecs(&tree, &path)?
+        };
+
         let tmp_path = self.new_staging()?;
         let staging = self.staging.get().as_ref();
         staging.expect("`new_staging` has set it").create()?;
@@ -1095,28 +1246,33 @@ impl GitSubprocess {
         let index = [b"GIT_INDEX_FILE=".as_slice(), &tmp_path, b".index"].concat();
         let index = CString::new(index).map_err(|_| Error::InvalidCharacter)?;
         let work_tree = [b"--work-tree=".as_slice(), &tmp_path].concat();
-        let resolved = self.task().request_git_checkout().resolved.slice();
-        let source = [b"--source=".as_slice(), resolved].concat();
+        let source = [b"--source=".as_slice(), &resolved].concat();
+        let mut args: Vec<&[u8]> = Vec::with_capacity(13 + pathspecs.len());
+        // A literal pathspec has no wildcard and no `:(magic)`.
+        if !pathspecs.is_empty() {
+            args.push(b"--literal-pathspecs");
+        }
+        args.extend_from_slice(&[
+            git_dir,
+            &work_tree,
+            b"-c",
+            b"core.longpaths=true",
+            // git writes each symlink as a plain file that holds its target, and
+            // `copy_linked_files` processes those files afterwards.
+            b"-c",
+            b"core.symlinks=false",
+            b"restore",
+            b"--quiet",
+            &source,
+            b"--worktree",
+            b"--",
+        ]);
+        match &pathspecs[..] {
+            [] => args.push(b"."),
+            pathspecs => args.extend(pathspecs.iter().map(Vec::as_slice)),
+        }
         self.step.set(Step::Checkout(tree));
-        self.spawn_with(
-            &[
-                git_dir,
-                &work_tree,
-                b"-c",
-                b"core.longpaths=true",
-                // git writes each symlink as a plain file that holds its target, and
-                // `copy_linked_files` processes those files afterwards.
-                b"-c",
-                b"core.symlinks=false",
-                b"restore",
-                b"--quiet",
-                &source,
-                b"--worktree",
-                b"--",
-                b".",
-            ],
-            Some(index.as_c_str()),
-        )
+        self.spawn_with(&args, Some(index.as_c_str()))
     }
 
     // ── the child ───────────────────────────────────────────────────────────

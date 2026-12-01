@@ -45,4 +45,13 @@ bun add "github:lodash/lodash#semver:^4.17.0"
 
 ---
 
+To install a package that is in a directory of the repository, such as one package of a monorepo, add `path:<directory>` after the branch, tag, commit or range. Bun installs that directory only.
+
+```sh terminal icon="terminal"
+bun add "github:acme/monorepo#main&path:packages/ui"
+bun add "github:acme/monorepo#path:packages/ui"
+```
+
+---
+
 See [`bun install`](/pm/cli/install).

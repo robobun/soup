@@ -867,7 +867,7 @@ negatable_names! { Architecture: u16, ARCHITECTURE_NAMES => [
 
 // ─── Repository (data) ────────────────────────────────────────────────────
 // MOVE_DOWN from `bun_install::repository` — the on-disk lockfile shape
-// (`extern struct` of five `Semver.String` handles). Install-tier behaviour
+// (`extern struct` of six `Semver.String` handles). Install-tier behaviour
 // (git CLI exec, parse, fmt, download/checkout) stays in
 // `bun_install::repository::RepositoryExt`; only data + buffer-relative
 // comparators live here so [`ResolutionValue`] / [`DependencyVersionValue`]
@@ -881,6 +881,9 @@ pub struct Repository {
     pub committish: SemverString,
     pub resolved: SemverString,
     pub package_name: SemverString,
+    /// The directory of the package in the repository (`#main&path:packages/a`). Empty for the
+    /// repository root. The last field: bun.lockb has the five above at their offsets.
+    pub path: SemverString,
 }
 
 // Manual `Clone` so the inherent buffer-relative `clone(&self, buf, builder)`
@@ -907,6 +910,10 @@ impl Repository {
         if committish_order != Ordering::Equal {
             return committish_order;
         }
+        let path_order = self.path.order(rhs.path, lhs_buf, rhs_buf);
+        if path_order != Ordering::Equal {
+            return path_order;
+        }
         // Unconditional so the order stays transitive; an empty `resolved` is
         // an ordinary value here, not a wildcard like in `eql`.
         self.resolved.order(rhs.resolved, lhs_buf, rhs_buf)
@@ -922,6 +929,7 @@ impl Repository {
             committish: builder.append::<SemverString>(self.committish.slice(buf)),
             resolved: builder.append::<SemverString>(self.resolved.slice(buf)),
             package_name: builder.append::<SemverString>(self.package_name.slice(buf)),
+            path: builder.append::<SemverString>(self.path.slice(buf)),
         }
     }
 
@@ -930,6 +938,9 @@ impl Repository {
             return false;
         }
         if !self.repo.eql(rhs.repo, lhs_buf, rhs_buf) {
+            return false;
+        }
+        if !self.path.eql(rhs.path, lhs_buf, rhs_buf) {
             return false;
         }
         if self.resolved.is_empty() || rhs.resolved.is_empty() {

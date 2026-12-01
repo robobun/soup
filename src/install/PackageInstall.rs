@@ -18,6 +18,7 @@ use bun_threading::work_pool::{OwnedTask, Task as WorkPoolTask};
 
 use crate::package_installer::NodeModulesFolder;
 use crate::package_manager::{INBOX, THREAD_POOL};
+use crate::repository::InstallTag;
 use crate::{
     BuntagHashBuf, DependencyID, Integrity, Lockfile, Npm, PackageID, PackageManager, Resolution,
     TruncatedPackageNameHash, bun_fs, bun_json, buntaghashbuf_make, initialize_store, resolution,
@@ -1019,13 +1020,11 @@ impl<'a> PackageInstall<'a> {
     ) -> bool {
         let verified = match resolution.tag {
             resolution::Tag::Git | resolution::Tag::Github => {
-                let lockfile = self.lockfile;
-                let resolved = resolution
-                    .repository()
-                    .resolved
-                    .slice(&lockfile.buffers.string_bytes);
+                let buf = self.lockfile.buffers.string_bytes.as_slice();
+                let repository = resolution.repository();
+                let (resolved, path) = (repository.resolved.slice(buf), repository.path.slice(buf));
                 self.verify_bun_tag(
-                    &|tag| strings::eql_long(resolved, tag),
+                    &|tag| InstallTag::matches(tag, resolved, path),
                     root_node_modules_dir,
                 )
             }

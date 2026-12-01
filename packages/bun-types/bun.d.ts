@@ -13981,7 +13981,7 @@ declare module "bun" {
    * The structure of Bun's lockfile, `bun.lock`
    */
   type BunLockFile = {
-    lockfileVersion: 0 | 1 | 2;
+    lockfileVersion: 0 | 1 | 2 | 3 | 4;
     workspaces: {
       [workspace: string]: BunLockFileWorkspacePackage;
     };
@@ -14017,9 +14017,12 @@ declare module "bun" {
      * workspace   -> [ "name@workspace:path" ] // workspace is only path
      * tarball     -> [ "name@tarball", INFO ]
      * root        -> [ "name@root:", { bin, binDir } ]
-     * git         -> [ "name@git+repo", INFO, .bun-tag string (TODO: remove this) ]
-     * github      -> [ "name@github:user/repo", INFO, .bun-tag string (TODO: remove this) ]
+     * git         -> [ "name@git+repo#commit", INFO, commit ]
+     * github      -> [ "name@github:user/repo#commit", INFO, "user-repo-commit" ]
      * ```
+     *
+     * A git or github package in a directory of its repository has `&path:<directory>` after the commit
+     * of its resolution, and its third element ends with `_p` and 32 hex digits, a key of the directory.
      */
     packages: {
       [pkg: string]: BunLockFilePackageArray;

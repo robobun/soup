@@ -9,7 +9,7 @@ use bun_http::{self as http, AsyncHTTP};
 use bun_ptr::{IntrusivePtr as _, Unique};
 
 use crate::bun_fs::FileSystem;
-use crate::extract_tarball;
+use crate::extract_tarball::{self, FolderKey};
 use crate::network_task::Callback as NetworkTaskCallback;
 use crate::npm;
 use crate::patch_install::Callback as PatchTaskCallback;
@@ -675,6 +675,7 @@ pub(crate) fn run_tasks(
                     );
 
                     let _ = manager.task_queue.remove(&task.task_id);
+                    settle_github_ref(manager, extract, None, install_peer)?;
 
                     continue;
                 };
@@ -735,6 +736,7 @@ pub(crate) fn run_tasks(
                     );
 
                     let _ = manager.task_queue.remove(&task.task_id);
+                    settle_github_ref(manager, extract, None, install_peer)?;
 
                     continue;
                 }
@@ -864,25 +866,41 @@ pub(crate) fn run_tasks(
                         continue;
                     };
 
-                    add_error_or_warning_pretty!(
-                        manager.log,
-                        is_required,
-                        "{} extracting tarball from <b>{}<r>",
-                        err.name(),
-                        bun_core::fmt::for_terminal(bstr::BStr::new(alias)),
-                    );
+                    match missing_directory(err, tarball.github().1) {
+                        Some(why) => add_error_or_warning(
+                            manager.log,
+                            is_required,
+                            // GitHub's archive of a commit has nothing that `.gitattributes`
+                            // marks `export-ignore`, and no link of it is installed.
+                            format_args!(
+                                "the path \"{}\" {} in the archive of \"{}\"",
+                                bun_core::fmt::escape_control_chars(tarball.github().1),
+                                why,
+                                bun_core::fmt::for_terminal(bstr::BStr::new(alias)),
+                            ),
+                        ),
+                        None => add_error_or_warning_pretty!(
+                            manager.log,
+                            is_required,
+                            "{} extracting tarball from <b>{}<r>",
+                            err.name(),
+                            bun_core::fmt::for_terminal(bstr::BStr::new(alias)),
+                        ),
+                    }
                     fail_update_requests(manager, task.id, alias, Some(subject), false);
 
                     // Resolve phase: drain the
                     // `task_queue` entry too so a later install-phase
                     // `enqueue_download` doesn't wedge on `found_existing`.
                     let _ = manager.task_queue.remove(&task.id);
+                    settle_github_ref(manager, tarball, None, install_peer)?;
 
                     continue;
                 };
 
                 manager.extracted_count += 1;
                 bun_core::analytics::Features::extracted_packages_inc();
+                settle_github_ref(manager, tarball, Some(&data.resolved), install_peer)?;
 
                 if let Caller::HoistedLinker(installer) = &mut caller {
                     installer.fix_cached_lockfile_package_slices();
@@ -945,7 +963,7 @@ pub(crate) fn run_tasks(
                             let git = res.git();
                             let checkout_id = Task::Id::for_git_checkout(
                                 manager.lockfile.str(&git.repo),
-                                manager.lockfile.str(&git.resolved),
+                                &git.install_tag(manager.lockfile.buffers.string_bytes.as_slice()),
                             );
                             if is_required {
                                 installer.on_package_download_error(
@@ -1010,7 +1028,7 @@ pub(crate) fn run_tasks(
                         let git = *res.git();
                         let checkout_id = Task::Id::for_git_checkout(
                             manager.lockfile.str(&git.repo),
-                            manager.lockfile.str(&git.resolved),
+                            &git.install_tag(manager.lockfile.buffers.string_bytes.as_slice()),
                         );
 
                         if manager.has_created_network_task(checkout_id, is_required) {
@@ -1130,6 +1148,27 @@ pub(crate) fn run_tasks(
                             err,
                             manager.lockfile.str(repo),
                         );
+                    } else if let Some(why) = missing_directory(err, git_checkout.path.slice()) {
+                        // Like a committish that the repository lacks, this is about the
+                        // dependency, and an optional one is left out.
+                        let is_required = manager.is_network_task_required(task.id);
+                        for waiter in forget_failed_git_task(manager, task.id, alias.slice()).iter()
+                        {
+                            if let &bun_install::TaskCallbackContext::Dependency(id) = waiter {
+                                manager.lockfile.unbind_refreshing(id);
+                            }
+                        }
+                        add_error_or_warning(
+                            manager.log,
+                            is_required,
+                            format_args!(
+                                "the path \"{}\" {} in the repository of \"{}\" at {}",
+                                bun_core::fmt::escape_control_chars(git_checkout.path.slice()),
+                                why,
+                                bun_core::fmt::for_terminal(bstr::BStr::new(alias.slice())),
+                                bstr::BStr::new(git_checkout.resolved.slice()),
+                            ),
+                        );
                     } else {
                         bun_ast::add_error_pretty!(
                             manager.log,
@@ -1178,6 +1217,19 @@ pub(crate) fn run_tasks(
     }
 
     Ok(())
+}
+
+/// What to say of `path` when the package of a repository could not be fetched because the
+/// repository has no directory there, or one that gives no file. `None` for another failure,
+/// and for the root.
+fn missing_directory(err: crate::Error, path: &[u8]) -> Option<&'static str> {
+    match err {
+        _ if path.is_empty() => None,
+        crate::Error::FileNotFound => Some("was not found"),
+        crate::Error::NotDir => Some("is not a directory"),
+        crate::Error::NoFileToInstall => Some("has no file to install"),
+        _ => None,
+    }
 }
 
 /// Returns `(failed, retry)`. `failed` means the connection died before a response, or during a 2xx
@@ -1339,6 +1391,64 @@ pub(crate) fn alloc_github_remote_url(this: &PackageManager, repository: &Reposi
     )
     .expect("unreachable");
     out
+}
+
+/// What `git_commits` knows a branch or a tag of a GitHub repository by. The first tarball of it
+/// in an install tells its commit, and every other package of it is downloaded by that commit.
+/// GitHub reads the names of an owner and of a repository without their case. `None` for a
+/// commit, which names itself, and for a `semver:` range, which `git ls-remote` resolves.
+pub(crate) fn github_ref_id(this: &PackageManager, repository: &Repository) -> Option<Task::Id> {
+    let committish = this.lockfile.str(&repository.committish);
+    if crate::repository::is_full_commit(committish)
+        || crate::repository::is_semver_committish(committish)
+    {
+        return None;
+    }
+    let mut name = [
+        this.lockfile.str(&repository.owner),
+        b"/",
+        this.lockfile.str(&repository.repo),
+    ]
+    .concat();
+    name.make_ascii_lowercase();
+    Some(Task::Id::for_github_ref(&name, committish))
+}
+
+/// The download of `tarball` has ended. If it was the first one of its branch or tag (see
+/// `github_ref_id`), the dependencies that waited for the commit are enqueued again. With
+/// `resolved`, the name of the root folder of the archive, they find the commit. Without it the
+/// download has failed, and the first of them asks for the branch or tag itself.
+fn settle_github_ref(
+    manager: &mut PackageManager,
+    tarball: &ExtractTarball,
+    resolved: Option<&[u8]>,
+    install_peer: bool,
+) -> crate::Result<()> {
+    if !matches!(tarball.subject, Task::Subject::Dependency(_))
+        || tarball.resolution.tag != bun_install::ResolutionTag::Github
+    {
+        return Ok(());
+    }
+    let Some(ref_id) = github_ref_id(manager, tarball.resolution.github()) else {
+        return Ok(());
+    };
+    // The ref has its commit: this was a download by it, which no dependency waits for.
+    if manager.git_commits.contains_key(&ref_id) {
+        return Ok(());
+    }
+    match resolved {
+        Some(resolved) => {
+            let commit = crate::repository::commit_of_resolved(resolved).to_vec();
+            manager.git_commits.insert(ref_id, commit);
+        }
+        None => {
+            let _ = manager.network_dedupe_map.remove(&ref_id);
+        }
+    }
+    let Some(waiting) = manager.task_queue.remove(&ref_id) else {
+        return Ok(());
+    };
+    process_dependency_list(manager, &waiting, install_peer)
 }
 
 /// A later dependency that joins an entry left in `task_queue` waits forever. Returns the waiters.
@@ -1601,7 +1711,21 @@ pub fn generate_network_task_for_tarball(
     };
 
     let extract_tarball = ExtractTarball {
-        registry: directories::folder_cache_key(this, scope),
+        folder: match package.resolution.tag {
+            // Copied here: extract workers must not read lockfile buffers.
+            bun_install::ResolutionTag::Github => {
+                let repository = package.resolution.github();
+                let stored = |text: &[u8]| match text {
+                    [] => &b""[..],
+                    text => bun_core::handle_oom(FileSystem::get().dirname_store().append(text)),
+                };
+                FolderKey::Github {
+                    resolved: stored(this.lockfile.str(&repository.resolved)),
+                    path: stored(this.lockfile.str(&repository.path)),
+                }
+            }
+            _ => FolderKey::Registry(directories::folder_cache_key(this, scope)),
+        },
         name: stored_string(pkg_name),
         resolution: package.resolution,
         temp_dir,
@@ -1611,14 +1735,6 @@ pub fn generate_network_task_for_tarball(
         integrity: package.meta.integrity,
         stays_unpinned: subject.stays_unpinned(this),
         url: stored_string(url),
-        // Copied here: extract workers must not read lockfile buffers.
-        github_resolved: if package.resolution.tag == bun_install::ResolutionTag::Github
-            && let resolved @ [_, ..] = this.lockfile.str(&package.resolution.github().resolved)
-        {
-            bun_core::handle_oom(FileSystem::get().dirname_store().append(resolved))
-        } else {
-            b""
-        },
     };
 
     if let Err(err) = network_task.for_tarball(this, extract_tarball, scope, authorization) {
