@@ -28,6 +28,10 @@
 //! does: the serial runner records each test as it finishes, the `--parallel`
 //! coordinator replays the workers' records in file order (see
 //! `parallel/aggregate.rs`).
+//!
+//! The custom reporters (`ReporterHost.rs`) are fed from here: each entry
+//! goes to their process when it is complete, whether or not the document is
+//! written as well.
 
 use std::io::Write as _;
 
@@ -36,6 +40,7 @@ use bun_core::fmt::format_json_string_utf8;
 use bun_core::{Output, time};
 use bun_sys::{Fd, File, O};
 
+use crate::cli::test::reporter_host;
 use crate::test_command::{TestCaseReport, TestFailure};
 use crate::test_runner::execution::{Basic, Result as TestResult};
 
@@ -91,6 +96,8 @@ pub(crate) struct JsonReporter {
     /// Finished files, in completion order.
     files: Vec<FileResult>,
     current: Option<CurrentFile>,
+    /// `--reporter=json`. Without it the entries are only for the custom reporters.
+    writes_document: bool,
 }
 
 struct CurrentFile {
@@ -104,10 +111,11 @@ struct CurrentFile {
 }
 
 impl JsonReporter {
-    pub(crate) fn init() -> Box<JsonReporter> {
+    pub(crate) fn init(writes_document: bool) -> Box<JsonReporter> {
         Box::new(JsonReporter {
             files: Vec::new(),
             current: None,
+            writes_document,
         })
     }
 
@@ -127,6 +135,15 @@ impl JsonReporter {
             counts: TestCounts::default(),
             message: Vec::new(),
         });
+        if reporter_host::is_running() {
+            let mut event: Vec<u8> = Vec::new();
+            let _ = write!(
+                &mut event,
+                "{{\"event\":\"fileStart\",\"path\":{}}}",
+                format_json_string_utf8(path, Default::default()),
+            );
+            reporter_host::send(&event);
+        }
     }
 
     /// Appends the file's `testResults` entry. An error the file threw outside
@@ -173,6 +190,16 @@ impl JsonReporter {
         json.extend_from_slice(&current.assertions);
         json.extend_from_slice(b"]}");
 
+        if reporter_host::is_running() {
+            let mut event: Vec<u8> = Vec::with_capacity(json.len() + 32);
+            event.extend_from_slice(b"{\"event\":\"fileResult\",\"result\":");
+            event.extend_from_slice(&json);
+            event.push(b'}');
+            reporter_host::send(&event);
+        }
+        if !self.writes_document {
+            json = Vec::new();
+        }
         self.files.push(FileResult {
             status,
             counts,
@@ -223,10 +250,8 @@ impl JsonReporter {
             }
         };
 
-        let out = &mut current.assertions;
-        if !out.is_empty() {
-            out.push(b',');
-        }
+        let mut entry: Vec<u8> = Vec::new();
+        let out = &mut entry;
         out.extend_from_slice(b"{\"ancestorTitles\":[");
         for (i, &(name, _)) in t.scopes.iter().enumerate() {
             if i > 0 {
@@ -278,15 +303,35 @@ impl JsonReporter {
             _ => out.extend_from_slice(b"null"),
         }
         out.push(b'}');
+
+        if reporter_host::is_running() {
+            let mut event: Vec<u8> = Vec::with_capacity(entry.len() + current.path.len() + 80);
+            let _ = write!(
+                &mut event,
+                "{{\"event\":\"testCaseResult\",\"path\":{},\"numPassingAsserts\":{},\"result\":",
+                format_json_string_utf8(&current.path, Default::default()),
+                t.assertions,
+            );
+            event.extend_from_slice(&entry);
+            event.push(b'}');
+            reporter_host::send(&event);
+        }
+        if !current.assertions.is_empty() {
+            current.assertions.push(b',');
+        }
+        current.assertions.extend_from_slice(&entry);
     }
 
     /// Finishes the current file, if any, and writes the document to `outfile`
-    /// or to stdout.
+    /// or to stdout. Without `--reporter=json` the entries were only for the
+    /// custom reporters, and there is no document.
     pub(crate) fn write(&mut self, outfile: Option<&[u8]>) {
         self.end_file(None);
-        let mut contents: Vec<u8> = Vec::new();
-        self.write_document(&mut contents);
-        write_report(outfile, &contents);
+        if self.writes_document {
+            let mut contents: Vec<u8> = Vec::new();
+            self.write_document(&mut contents);
+            write_report(outfile, &contents);
+        }
     }
 
     /// The whole document. As in Jest, a file that threw outside of its tests

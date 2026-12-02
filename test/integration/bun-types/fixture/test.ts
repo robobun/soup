@@ -13,6 +13,15 @@ import {
   type Matchers,
   mock,
   type Mock,
+  type Reporter,
+  type ReporterAggregatedResult,
+  type ReporterConstructor,
+  type ReporterContext,
+  type ReporterGlobalConfig,
+  type ReporterTestCaseResult,
+  type ReporterTestContext,
+  type ReporterTestFile,
+  type ReporterTestFileResult,
   spyOn,
   test,
   type TestOptions,
@@ -815,3 +824,30 @@ describe.todo(class Foo {});
 // @ts-expect-error
 describe.skip({ name: "label" });
 describe.skip(class Foo {}, () => {});
+
+// A custom reporter: the default export of a module named by `--reporter=<module>`
+class SlowTestsReporter implements Reporter {
+  slow: string[] = [];
+  constructor(globalConfig: ReporterGlobalConfig, options: Record<string, unknown>, context: ReporterContext) {
+    expectType<string>(globalConfig.rootDir);
+    expectType<Record<string, unknown>>(options);
+    expectType<boolean>(context.firstRun);
+  }
+  onTestCaseResult(test: ReporterTestFile, result: ReporterTestCaseResult) {
+    expectType<"passed" | "failed" | "pending" | "todo">(result.status);
+    if (result.duration > 100) this.slow.push(`${result.fullName} (${test.path})`);
+  }
+  async onRunComplete(contexts: Set<ReporterTestContext>, results: ReporterAggregatedResult) {
+    expectType<ReporterTestFileResult[]>(results.testResults);
+    expectType<boolean>(results.wasInterrupted);
+  }
+}
+const reporterConstructor: ReporterConstructor = SlowTestsReporter;
+const objectReporter: Reporter = {
+  onTestFileResult(test, result, results) {
+    expectType<string>(result.testFilePath);
+    expectType<number>(results.numTotalTests);
+  },
+  // @ts-expect-error
+  onTestCaseResult(test: string) {},
+};
