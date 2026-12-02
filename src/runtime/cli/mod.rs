@@ -102,6 +102,11 @@ pub(crate) mod test {
     #[path = "GlobalSetup.rs"]
     pub(crate) mod global_setup;
 
+    /// `--reporter=<module>` and `reporters`: custom reporters, in a process
+    /// of their own.
+    #[path = "ReporterHost.rs"]
+    pub(crate) mod reporter_host;
+
     /// `collectCoverageFrom`: the files the coverage report is about, loaded
     /// or not.
     #[path = "CoverageInclude.rs"]

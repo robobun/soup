@@ -3701,4 +3701,239 @@ declare module "bun:test" {
   }
 
   export const expectTypeOf: typeof import("./vendor/expect-type").expectTypeOf;
+
+  /**
+   * A custom reporter of `bun test`: the default export of a module that
+   * `--reporter=<module>` or `reporters` in `bunfig.toml` names. It has the
+   * interface of a Jest reporter, and every method is optional.
+   *
+   * The export is a class, which is constructed once per run, or an object with
+   * these methods. Reporters run in a process of their own, next to the test
+   * files and not with them, so a reporter shares no global, module or mock with
+   * a test file. A method can return a promise: the next event waits for it, and
+   * `bun test` waits for {@link Reporter.onRunComplete} before it exits.
+   *
+   * @example
+   * ```ts
+   * // slow-tests.ts, used as `bun test --reporter=./slow-tests.ts`
+   * import type { Reporter, ReporterTestCaseResult, ReporterTestFile } from "bun:test";
+   *
+   * export default class SlowTests implements Reporter {
+   *   slow: string[] = [];
+   *
+   *   onTestCaseResult(test: ReporterTestFile, result: ReporterTestCaseResult) {
+   *     if ((result.duration ?? 0) > 100) this.slow.push(`${result.fullName} (${test.path})`);
+   *   }
+   *
+   *   onRunComplete() {
+   *     if (this.slow.length > 0) console.log(`Slow tests:\n${this.slow.join("\n")}`);
+   *   }
+   * }
+   * ```
+   */
+  export interface Reporter {
+    /** Before the first test file is loaded. */
+    onRunStart?(results: ReporterAggregatedResult, options: ReporterOnStartOptions): void | Promise<void>;
+    /** Before a test file is loaded. */
+    onTestFileStart?(test: ReporterTestFile): void | Promise<void>;
+    /** Jest's older name of {@link Reporter.onTestFileStart}. Called when that one is not defined. */
+    onTestStart?(test: ReporterTestFile): void | Promise<void>;
+    /** When a test has ended: passed, failed, skipped or todo. */
+    onTestCaseResult?(test: ReporterTestFile, result: ReporterTestCaseResult): void | Promise<void>;
+    /** When a test file is done. `results` is the run so far, with this file in it. */
+    onTestFileResult?(
+      test: ReporterTestFile,
+      result: ReporterTestFileResult,
+      results: ReporterAggregatedResult,
+    ): void | Promise<void>;
+    /** Jest's older name of {@link Reporter.onTestFileResult}. Called when that one is not defined. */
+    onTestResult?(
+      test: ReporterTestFile,
+      result: ReporterTestFileResult,
+      results: ReporterAggregatedResult,
+    ): void | Promise<void>;
+    /** When the run is over. `bun test` exits after the promise that this returns is settled. */
+    onRunComplete?(contexts: Set<ReporterTestContext>, results: ReporterAggregatedResult): void | Promise<void>;
+    /** Asked after {@link Reporter.onRunComplete}. An error that this returns fails the run. */
+    getLastError?(): Error | void;
+  }
+
+  /**
+   * What a reporter module exports when it exports a class. `options` is the
+   * second item of the reporter's `[module, options]` pair in `bunfig.toml`, or
+   * an empty object.
+   */
+  export interface ReporterConstructor {
+    new (globalConfig: ReporterGlobalConfig, options: Record<string, unknown>, context: ReporterContext): Reporter;
+  }
+
+  /**
+   * The part of Jest's `GlobalConfig` that `bun test` has values for. The other
+   * keys that reporters commonly read (`verbose`, `silent`, `useStderr`,
+   * `testPathPatterns`, ...) are there too, with Jest's defaults.
+   */
+  export interface ReporterGlobalConfig {
+    /** `--bail`: the number of failures that end the run. 0 when it is not set. */
+    bail: number;
+    ci: boolean;
+    collectCoverage: boolean;
+    coverageDirectory: string;
+    /** The number of `--parallel` workers, or 1. */
+    maxWorkers: number;
+    passWithNoTests: boolean;
+    /** Every reporter of the run: the absolute path of its module, and its options. */
+    reporters: [path: string, options: Record<string, unknown>][];
+    /** The directory that `bun test` runs in. */
+    rootDir: string;
+    /** `--test-name-pattern` */
+    testNamePattern?: string;
+    /** The default timeout of a test, in milliseconds. */
+    testTimeout: number;
+    /** `"all"` with `--update-snapshots`, and `"none"` in CI. */
+    updateSnapshot: "all" | "new" | "none";
+    watch: boolean;
+    watchAll: boolean;
+  }
+
+  /** The third argument of a reporter's constructor. */
+  export interface ReporterContext {
+    firstRun: boolean;
+    previousSuccess: boolean;
+  }
+
+  export interface ReporterOnStartOptions {
+    estimatedTime: number;
+    showStatus: boolean;
+  }
+
+  /** Jest's `TestContext`: the project that a test file belongs to. A run of `bun test` has one. */
+  export interface ReporterTestContext {
+    config: {
+      cwd: string;
+      displayName: undefined;
+      id: string;
+      rootDir: string;
+      roots: string[];
+    };
+  }
+
+  /** Jest's `Test`: a test file. */
+  export interface ReporterTestFile {
+    context: ReporterTestContext;
+    duration: undefined;
+    /** The absolute path of the file. */
+    path: string;
+  }
+
+  /** Jest's `AssertionResult`: the result of one test. */
+  export interface ReporterTestCaseResult {
+    /** The names of the `describe` blocks around the test, from the outside in. */
+    ancestorTitles: string[];
+    /** In milliseconds. */
+    duration: number;
+    failing: boolean;
+    failureDetails: { message: string }[];
+    /** The name, message and stack of the error that failed the test. */
+    failureMessages: string[];
+    /** The names of the `describe` blocks and of the test, with a space between them. */
+    fullName: string;
+    /** 1 for a test that ran, 0 for one that is skipped or todo. */
+    invocations: number;
+    /** Where the test is defined, 1-based. */
+    location: { line: number; column: number } | null;
+    /** The number of `expect()` calls in the test. */
+    numPassingAsserts: number;
+    retryReasons: string[];
+    /** A skipped test is `"pending"`. */
+    status: "passed" | "failed" | "pending" | "todo";
+    title: string;
+  }
+
+  /** Jest's `TestResult`: the results of one test file. */
+  export interface ReporterTestFileResult {
+    console: undefined;
+    displayName: undefined;
+    /** The failures of the file as one text, or `null` when there are none. */
+    failureMessage: string | null;
+    leaks: boolean;
+    numFailingTests: number;
+    numPassingTests: number;
+    /** Skipped tests. */
+    numPendingTests: number;
+    numTodoTests: number;
+    openHandles: unknown[];
+    perfStats: {
+      /** Milliseconds since the Unix epoch. */
+      start: number;
+      end: number;
+      runtime: number;
+      slow: boolean;
+      loadTestEnvironmentStart: number;
+      loadTestEnvironmentEnd: number;
+      setupFilesStart: number;
+      setupFilesEnd: number;
+      setupAfterEnvStart: number;
+      setupAfterEnvEnd: number;
+    };
+    /** Every test of the file is skipped, or `--test-name-pattern` left none of them. */
+    skipped: boolean;
+    snapshot: {
+      added: number;
+      fileDeleted: boolean;
+      matched: number;
+      unchecked: number;
+      uncheckedKeys: string[];
+      unmatched: number;
+      updated: number;
+    };
+    /**
+     * An error that the file threw outside of its tests: while it was loaded, or
+     * between two tests. Also set for the file that the test process ended in.
+     */
+    testExecError?: { message: string; stack: string };
+    /** The absolute path of the file. */
+    testFilePath: string;
+    testResults: ReporterTestCaseResult[];
+  }
+
+  /** Jest's `AggregatedResult`: the results of the run. */
+  export interface ReporterAggregatedResult {
+    numFailedTestSuites: number;
+    numFailedTests: number;
+    numPassedTestSuites: number;
+    numPassedTests: number;
+    numPendingTestSuites: number;
+    numPendingTests: number;
+    /** The test files that threw outside of their tests. */
+    numRuntimeErrorTestSuites: number;
+    numTodoTests: number;
+    /** The number of test files of the run, also of those that have not run yet. */
+    numTotalTestSuites: number;
+    numTotalTests: number;
+    openHandles: unknown[];
+    snapshot: {
+      added: number;
+      didUpdate: boolean;
+      failure: boolean;
+      filesAdded: number;
+      filesRemoved: number;
+      filesRemovedList: string[];
+      filesUnmatched: number;
+      filesUpdated: number;
+      matched: number;
+      total: number;
+      unchecked: number;
+      uncheckedKeysByFile: unknown[];
+      unmatched: number;
+      updated: number;
+    };
+    /** Milliseconds since the Unix epoch. */
+    startTime: number;
+    /** In {@link Reporter.onRunComplete}: the run completed, no test failed, no file threw, and no reporter did. */
+    success: boolean;
+    /** The files that are done, in the order in which they ended. */
+    testResults: ReporterTestFileResult[];
+    /** The test process ended before the run did: a test called `process.exit()`, or the process crashed. */
+    wasInterrupted: boolean;
+  }
 }

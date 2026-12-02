@@ -401,6 +401,23 @@ json = "path/to/results.json"  # Output path for the JSON report
 bun test --reporter=json --reporter-outfile=./results.json
 ```
 
+#### Custom Reporters
+
+`reporters` lists the modules of [custom reporters](/test/reporters#custom-reporters), which have the interface of a Jest reporter. An entry is a module, or a `[module, options]` pair:
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+reporters = [
+  "./my-reporter.ts",
+  ["jest-html-reporter", { outputPath = "reports/tests.html" }],
+]
+```
+
+```bash terminal icon="terminal"
+# Equivalent command line usage, without the options. It replaces the list.
+bun test --reporter=./my-reporter.ts --reporter=jest-html-reporter
+```
+
 #### Multiple Reporters
 
 You can use multiple reporters simultaneously:
