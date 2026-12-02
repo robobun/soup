@@ -15751,6 +15751,237 @@ Files: `src/install/repository.rs` (`GitFragment`, `InstallTag`), `src/install_t
 `test/cli/install/migration/yarn-lock-migration.test.ts`,
 `test/integration/bun-types/fixture/install.ts`.
 
+### 2026-12-02: custom reporters for `bun test`, `--reporter=<module>` with the interface of a Jest reporter
+
+`bun test` reports to the console, as dots, as JUnit XML and, in this fork, as Jest's JSON
+document. A report of any other shape took a second program: one that parses the XML or the JSON
+after the run, or one that connects to the inspector socket, which is what the docs called a
+custom reporter. A module that gets the results as they come, which Jest, Vitest, Mocha and
+`node:test` have, was missing. oven-sh/bun#2984 asks for it since May 2023 (56 thumbs up, "the
+number one developer experience issue with Bun at the moment", and JetBrains wrote there that the
+test tree of their IDEs needs it). Its first lines ask for Jest's interface, "in order to be able
+to use the already existing tools for jest". Now:
+
+```sh
+bun test --reporter=./slow-tests.ts
+bun test --reporter=jest-html-reporter --reporter=./slow-tests.ts --reporter=junit --reporter-outfile=junit.xml
+```
+
+```ts
+// slow-tests.ts
+import type {
+  Reporter,
+  ReporterAggregatedResult,
+  ReporterTestCaseResult,
+  ReporterTestFile,
+} from "bun:test";
+
+export default class SlowTests implements Reporter {
+  slow: string[] = [];
+
+  onTestCaseResult(test: ReporterTestFile, result: ReporterTestCaseResult) {
+    if (result.duration > 100)
+      this.slow.push(`${result.fullName} (${test.path})`);
+  }
+
+  async onRunComplete(contexts: unknown, results: ReporterAggregatedResult) {
+    await Bun.write("slow-tests.txt", this.slow.join("\n"));
+    console.log(
+      `${this.slow.length} of ${results.numTotalTests} tests took more than 100ms`,
+    );
+  }
+}
+```
+
+```toml
+# bunfig.toml
+[test]
+reporters = ["./slow-tests.ts", ["jest-html-reporter", { outputPath = "reports/tests.html" }]]
+```
+
+What it is:
+
+- `--reporter` can be given more than once. `junit`, `json` and `dots` are the built-in
+  reporters. Any other value is a module, resolved from the project root like a test file on the
+  command line: a path, or the name of a package. The console output stays as it is, as it does
+  with `--reporter=junit`. `reporters` in `[test]` is Jest's key with Jest's shape, a module or a
+  `[module, options]` pair, and the flag replaces the key, as `--global-setup` replaces
+  `globalSetup`.
+- The interface is Jest's: `constructor(globalConfig, options, context)`, `onRunStart`,
+  `onTestFileStart`, `onTestCaseResult`, `onTestFileResult`, `onRunComplete` and `getLastError`,
+  each of them optional. `onTestStart` and `onTestResult`, the names Jest had before, are called
+  when the newer ones are missing. The module exports a class (`export default`,
+  `module.exports`, or what a compiler makes of `export default`) or an object with the methods.
+  The arguments are Jest's `Test`, `AssertionResult`, `TestResult` and `AggregatedResult` with
+  the fields that Jest fills, so that a reporter written for Jest runs as it is. Checked by hand
+  with seven, none of them changed: `jest-junit` 17.0.0 and `jest-html-reporter` 4.4.3 from npm
+  wrote their files from `reporters` with their options, `jest-slow-test-reporter` 1.0.0 printed
+  its list, and Jest 30's own `DefaultReporter`, `VerboseReporter`, `SummaryReporter` and
+  `GitHubActionsReporter` printed what they print under Jest. The tests in the repository use
+  fixtures of their own and no registry. `"default"` in the list (Jest's name for the console
+  output, which is always on here) and a path that starts with `<rootDir>/` are read as they
+  are in a Jest configuration.
+- A method can return a promise. The next event waits for it, so a reporter sees a run in order.
+  The first test file is loaded when `onRunStart` has settled, and `bun test` exits after
+  `onRunComplete` has settled and after what the reporter left running has finished (a file it
+  writes without waiting for it).
+- A module that does not resolve, throws when it is loaded or in its constructor, or exports no
+  reporter (no default export, a function that is no class, an object without a method of a
+  reporter) fails the run before a test file is loaded. A method that throws, or an error from
+  `getLastError()`, fails the run with exit code 1 when every test passed, and the other
+  reporters still get every event. So does an error of what a reporter left running after
+  `onRunComplete`, and a `process.exitCode` that a reporter set, which is how reporters for Jest
+  give their verdict. A reporter that ends its process in `onRunComplete` with code 0 is done.
+  A reporter process that dies in the middle of a run is named with how it ended
+  (`it exited with code 3`), and the tests go on.
+- When the test process ends before the run does (a test calls `process.exit()`, the process
+  crashes or is killed), the reporters still get `onRunComplete`, with `wasInterrupted` set,
+  `success` false and the file that the process ended in reported with the tests it got to, as
+  a file that threw. `--bail` ends a run the normal way, as in Jest. Ctrl-C in a terminal goes
+  to the reporters too and ends them with the run, which is also what Jest does.
+- The types are in `bun:test`, with `Reporter` in front of Jest's names (`Test` and
+  `TestContext` are taken there): `Reporter`, `ReporterConstructor`, `ReporterTestFile`,
+  `ReporterTestCaseResult`, `ReporterTestFileResult`, `ReporterAggregatedResult`,
+  `ReporterGlobalConfig`.
+
+Where a reporter runs decided the design, and the answer is the one of `globalSetup`
+(2026-10-31): in a process of its own, the host. In the test process a reporter would lose its
+timers and its open files between two files of `--isolate`, which closes every handle of the
+process, and with `--parallel` it would be in the coordinator, which runs no test. It would also
+share a process with the tests. A test file that mocks `node:fs`, turns on fake timers or sets
+the system time to 1999 would do that to the reporter as well, which Jest avoids by running
+reporters in the parent of its workers. A test has all three in one file and a reporter that
+waits on a timer and writes a file. The price is one more `bun` process for a run that has a
+custom reporter, and nothing for a run that has none.
+
+How it is built:
+
+- `ReporterHost.rs` starts `bun -e` with `reporter-host-entry.ts`, which is embedded in the
+  binary, through the `spawn_host` of `GlobalSetup.rs` (the function now returns the process and
+  its two pipes, and both hosts use it, so the flags, the environment and the working directory
+  of the two are the same). On its fd 4 the host reads the run, one JSON document per line:
+  `fileStart`, `testCaseResult`, `fileResult`, `runComplete`. On its fd 3 it answers with one
+  byte when its reporters are constructed and `onRunStart` has returned (`R`, or `E`), which is
+  when `bun test` loads the first file, and with one more when the last reporter is done (`D`,
+  or `F`). After `D` the exit code of the host still counts. The waits are blocking reads with
+  no time limit, as in Jest: a reporter may upload its report.
+- The events come from `JsonReporter`. The entries that it builds for `--reporter=json`, one per
+  test and one per file, are Jest's shapes already, so each is sent to the host when it is
+  complete, and the document itself is written only with `--reporter=json`. That is why the
+  serial runner, `--isolate` and the replay of the `--parallel` coordinator feed the reporters
+  with no call site of their own. `TestOptions::collects_json_records()` takes the place of the
+  four reads of `reporters.json` that mean "collect the records", and a worker gets
+  `--reporter=json` for either.
+- The entry script turns the entries into what Jest hands its reporters: the counts and
+  `perfStats` of a file, its `failureMessage` in Jest's layout, `testExecError` for an error the
+  file threw outside of its tests, and the running `AggregatedResult`.
+- The end. The three places where a run ends and writes its JUnit and JSON files, its timings
+  and its list of failed files (the last file, `--bail`, the abort of the coordinator) call
+  `reporter_host::finish()` after those, because its wait has no limit. It sends `runComplete`,
+  or nothing when a signal stopped the workers of `--parallel`. A pre-exit callback closes the
+  pipe for the ways out that are not the end of a run, and the pipe closes by itself when the
+  process dies, so the host never waits for a test process that is gone. Under `--watch` every
+  run has a host of its own.
+- One change to the JSON reporter itself: after `--parallel --bail` its document listed the
+  files that no worker got to as passed files without tests, where a serial `--bail` leaves
+  them out. The replay leaves them out now, for the document and for the reporters.
+
+Tests: 18 in `test/cli/test/bun-test.test.ts`, next to those of `--reporter=json`. They cover
+the whole sequence of calls with their arguments for a run with a failing test, a skipped one, a
+todo and a file that throws while it loads, the same run under `--isolate` and `--parallel`, the
+hostile test file above, four module shapes and a package from `node_modules` next to
+`--reporter=json` on stdout, `reporters` in bunfig.toml with options of every TOML type, also
+under `--parallel` where the workers read that file too, the order of `onRunStart` and the first
+file, and the failures and the exits listed above. On the released 1.4.3-canary.1 all 18 fail.
+On the debug build they pass, and so do the rest of `bun-test.test.ts` (327 in all),
+`global-setup.test.ts` (95), `parallel.test.ts` (67), `test-last-failed.test.ts` (8), the type
+test (29 of 30: the one about bindgen schemas needs `vendor/WebKit`, which this container does
+not have, and fails here without this commit too) and the source lints (233, with the released
+binary, as the fork's workflow runs them). `cargo check --workspace` passes for
+`x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, and `cargo clippy` has nothing to say about
+the three crates.
+
+Two readers went over the first version of the code, one for the Rust half and one for the
+shapes against Jest 30's sources. Neither could run anything, so each point was checked here
+before it was taken. Fixed from their lists: tests started before `onRunStart` had settled, an
+interrupted run lost the tests of the file it ended in and called itself a success, a module
+with only named exports was a reporter that did nothing, `globalConfig` lacked the
+`testPathPatterns` that Jest 30's `SummaryReporter` calls, the wait for the reporters came
+before the timings and the `--last-failed` list were saved, an error after `onRunComplete` and
+a `process.exitCode` of a reporter did not reach the exit code, `process.exit(0)` in
+`onRunComplete` was an error, the options of a reporter were pasted into the script as source
+(a `__proto__` key was not a key), and `"default"` and `<rootDir>` of a Jest configuration were
+modules that are not found.
+
+Not done, and known:
+
+- No `onTestCaseStart`, no console output of the tests in `result.console`, no coverage data,
+  and the snapshot counts of the results are zero. `numPassingAsserts` is the number of
+  `expect()` calls of a test, the failed one included. A test that `-t` or `.only` leaves out is
+  not reported, where Jest reports it as pending, and `duration` is 0 for a skipped test, where
+  Jest has `null`. `--rerun-each` reports every repeat of a test in one file result. Under
+  `--dry-run` the reporters get every test as pending, as `--reporter=json` does.
+- A test that ends the process with `process.exit(0)` ends it with 0 also when a reporter then
+  fails in `onRunComplete`: the error is printed, and nothing on that way out can change the
+  code. The `globalSetup` host has a hook of the VM for this, and it has one slot.
+- A reporter that is slow slows the run down once the pipe to it is full, and one that never
+  returns stops it, as in Jest. A reporter that prints to stdout prints into the document of a
+  `--reporter=json` that has no outfile.
+- With `--parallel` the reporters get the run at its end, file after file in the order of the
+  run, because that is when the coordinator replays the records of its workers. Jest reports
+  its workers while they run.
+- A restart of `--watch` in the middle of a run does not wait for the host of the run it
+  interrupts, which is then in its `onRunComplete`. The `globalSetup` host has a hand-off for
+  that, and this one does not. A change to a reporter's own file does not start a run.
+- Windows is type-checked and was not run. `bun test` waits there for `onRunComplete` and not
+  for the end of the host, like the `globalSetup` host.
+- A value of `--reporter` that is not a built-in name is a module, so a built-in reporter that
+  is added later takes its name from a package of that name. `--reporter=yaml` used to be
+  `unsupported reporter format` and is now `reporter not found: "yaml"`, with a note that lists
+  the built-in ones.
+- The commit stands on two others of this stack: the JSON reporter (2026-08-24) and the host of
+  `globalSetup` (2026-10-31).
+- No design review was run for this one. The place of a reporter follows the review of the
+  `globalSetup` host, which weighed the test process, a second VM and a process of its own.
+
+Rebase notes. Upstream had 21 new commits, one of them oven-sh/bun#49254, "Replace libuv with
+Rust on Windows" (630 files). All 92 patches are on top of oven-sh/bun c24943ad0f, and nothing
+is dropped. Ten patches had conflicts. Six were one line each: the count of task tags in
+`dispatch.rs` for `wc`, the `for` loops, the background commands and `test` (upstream has 71
+tags now), a comment next to `import.meta.hot`, and a line of `src/archive/lib.rs` under
+`path:`. Four were ported onto the code that replaced libuv, and their entries say how:
+`append: true` of `Bun.write` (upstream's new Windows jobs for writing and copying a file, and
+its small-write fast path, take the option), `--watch-path` (`every_event` on the new Windows
+watcher), `performance.eventLoopUtilization()` (the count moved from `epoll_kqueue.c` and
+`libuv.c` into the tick in `loop.c` that every platform shares now, so there is one
+implementation), and `process.title` (the console title of Windows is set in Rust upstream).
+Three more patches merged cleanly and did not compile for Windows: `devEngines` read the OS
+release through `uv_os_uname` and now through `bun_sys::windows::system::version()` as
+`os.release()` does, `--filter '[rev]'` kept a uv loop for its three git calls, which a
+synchronous spawn no longer needs, and the `globalSetup` host gave its process to the uv loop.
+`wc`, `head`, `tail`, `sort`, `uniq` and `cut` open their files with upstream's new
+`IOReader::init_exclusive`, which closes the file at its end on Windows as the reader did
+before. After the rebase: the debug build on Linux, `cargo check --workspace` for Windows and
+macOS, and on the debug build the tests of what was ported: the shell builtins (`wc` 27, `head`
+41, `tail` 41, `sort` 37, `uniq` 26, `cut`, `test` 37, `wait` 14, `cat` 12, background 221,
+`exec` 30), `bun-write` (134), `filesink` (97), `perf_hooks` (29) with Node's
+`test-perf-hooks-eventlooputilization.js` and `test-setproctitle.js`, `process.test.js` (270;
+the one failure compares with the `node` of the container and fails on the released binary
+too), `watch.test.ts` (42), `hot.test.ts` (53) and `bun-install-git-deps` (284). None of the
+Windows ports was run.
+
+Files: `src/runtime/cli/test/ReporterHost.rs` (new), `src/runtime/cli/test/reporter-host-entry.ts`
+(new, with `reporter-host-entry-globals.d.ts`), `src/runtime/cli/test/JsonReporter.rs` (the
+events), `src/runtime/cli/test/GlobalSetup.rs` (`spawn_host` and `SpawnedHost`, shared),
+`src/runtime/cli/test_command.rs`, `src/runtime/cli/test/parallel/runner.rs`,
+`src/runtime/cli/test/parallel/aggregate.rs`,
+`src/runtime/cli/Arguments.rs`, `src/runtime/cli/mod.rs`, `src/options_types/context.rs`
+(`CustomReporter`, `collects_json_records`), `src/bunfig/bunfig.rs` (`reporters`),
+`packages/bun-types/test.d.ts`, `docs/test/reporters.mdx`, `docs/test/configuration.mdx`,
+`docs/runtime/bunfig.mdx`, `docs/snippets/cli/test.mdx`, `completions/bun.zsh`,
+`completions/bun-cli.json`, `test/cli/test/bun-test.test.ts`,
+`test/integration/bun-types/fixture/test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

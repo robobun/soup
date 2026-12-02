@@ -985,7 +985,7 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "-t, --test-name-pattern/--grep <STR>    Run only tests with a name that matches the given regex."
     ),
     parse_param!(
-        "--reporter <STR>                 Test output reporter format. Available: 'junit' (requires --reporter-outfile), 'json' (Jest-compatible, to --reporter-outfile or stdout), 'dots'. Default: console output."
+        "--reporter <STR>...              Test output reporter. Built in: 'junit' (requires --reporter-outfile), 'json' (Jest-compatible, to --reporter-outfile or stdout), 'dots'. Anything else is a module with Jest's reporter interface, e.g. ./my-reporter.ts. Default: console output."
     ),
     parse_param!(
         "--reporter-outfile <STR>         Output file path for the reporter format (required with --reporter=junit)."
@@ -2282,7 +2282,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
         ctx.test_options.reporters.junit_suites = Some(suites);
     }
 
-    if let Some(reporter) = args.option(b"--reporter") {
+    for &reporter in args.options(b"--reporter") {
         if reporter == b"junit" {
             // A `--parallel` worker only collects for the coordinator's file.
             if ctx.test_options.reporter_outfile.is_none() && !args.flag(b"--test-worker") {
@@ -2297,12 +2297,26 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
             ctx.test_options.reporters.json = true;
         } else if reporter == b"dots" || reporter == b"dot" {
             ctx.test_options.reporters.dots = true;
-        } else {
+        } else if reporter == b"default" {
+            // Jest's name for the console output, which is always on.
+        } else if reporter.is_empty() {
             Output::err_generic(
-                "unsupported reporter format '{}'. Available options: 'junit' (for XML test results), 'json' (for Jest-compatible JSON test results), 'dots'",
-                format_args!("{}", BStr::new(reporter)),
+                "--reporter expects 'junit' (for XML test results), 'json' (for Jest-compatible JSON test results), 'dots', or the module of a custom reporter, e.g. --reporter=./my-reporter.ts",
+                (),
             );
             Global::crash();
+        } else {
+            // The module is resolved when the run starts, from the project root.
+            if !ctx.test_options.custom_reporters_from_cli {
+                ctx.test_options.custom_reporters.clear();
+                ctx.test_options.custom_reporters_from_cli = true;
+            }
+            ctx.test_options
+                .custom_reporters
+                .push(bun_options_types::context::CustomReporter {
+                    specifier: reporter.into(),
+                    options_json: Box::from(&b"{}"[..]),
+                });
         }
     }
 

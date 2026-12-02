@@ -565,6 +565,21 @@ pub struct TestOptions {
 
     pub reporters: Reporters,
     pub reporter_outfile: Option<Box<[u8]>>,
+    /// `--reporter=<module>` or `reporters` in bunfig.toml, in the order
+    /// given: modules with Jest's reporter interface, which run in a process
+    /// of their own and get the results of the run as they come.
+    pub custom_reporters: Vec<CustomReporter>,
+    /// `--reporter=<module>` was passed, so bunfig's `reporters` does not replace `custom_reporters`.
+    pub custom_reporters_from_cli: bool,
+}
+
+/// One entry of [`TestOptions::custom_reporters`].
+#[derive(Clone)]
+pub struct CustomReporter {
+    /// Resolved from the project root, like a test file on the command line.
+    pub specifier: Box<[u8]>,
+    /// The second argument of the reporter's constructor, as JSON text: an object.
+    pub options_json: Box<[u8]>,
 }
 
 #[derive(Copy, Clone)]
@@ -653,6 +668,14 @@ impl JunitSuites {
     }
 }
 
+impl TestOptions {
+    /// The records of Jest's results document are collected: for
+    /// `--reporter=json`, for the custom reporters, or for both.
+    pub fn collects_json_records(&self) -> bool {
+        self.reporters.json || !self.custom_reporters.is_empty()
+    }
+}
+
 impl Default for TestOptions {
     // See `ContextData::default` — folded into the single startup call site.
     #[inline(always)]
@@ -710,6 +733,8 @@ impl Default for TestOptions {
             run_child: false,
             reporters: Reporters::default(),
             reporter_outfile: None,
+            custom_reporters: Vec::new(),
+            custom_reporters_from_cli: false,
         }
     }
 }

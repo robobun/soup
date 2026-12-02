@@ -153,7 +153,9 @@ pub(crate) fn run_as_coordinator(
         } else {
             DEFAULT_SCALE_UP_AFTER_MS
         },
-        test_records: if ctx.test_options.reporters.junit || ctx.test_options.reporters.json {
+        test_records: if ctx.test_options.reporters.junit
+            || ctx.test_options.collects_json_records()
+        {
             (0..n).map(|_| Default::default()).collect()
         } else {
             Vec::new()
@@ -192,6 +194,8 @@ pub(crate) fn run_as_coordinator(
         coord.reporter.write_timings_if_needed();
         coord.reporter.write_last_failed_if_needed();
         Output::flush();
+        crate::cli::test::reporter_host::mark_interrupted();
+        crate::cli::test::reporter_host::finish();
         Global::exit(code);
     }
     Ok(true)
@@ -327,7 +331,8 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     argv.flag("--dots", opts.reporters.dots);
     argv.flag("--only-failures", opts.reporters.only_failures);
     argv.flag("--reporter=junit", opts.reporters.junit);
-    argv.flag("--reporter=json", opts.reporters.json);
+    // The custom reporters are fed from the same records, by the coordinator.
+    argv.flag("--reporter=json", opts.collects_json_records());
     argv.flag("--update-snapshots", opts.update_snapshots);
     argv.flag("--concurrent", opts.concurrent);
     argv.flag("--randomize", opts.randomize);

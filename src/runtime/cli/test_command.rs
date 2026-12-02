@@ -11,6 +11,7 @@ use crate::cli::test::global_setup;
 use crate::cli::test::json_reporter::JsonReporter;
 use crate::cli::test::last_failed::LastFailed;
 use crate::cli::test::parallel::runner as ParallelRunner;
+use crate::cli::test::reporter_host;
 use crate::cli::test::scanner::{self, Scanner};
 use crate::cli::test::timings::Timings;
 use bun_collections::BoundedArray;
@@ -2304,6 +2305,7 @@ impl CommandLineReporter {
         self.write_reports_if_needed();
         self.write_timings_if_needed();
         self.write_last_failed_if_needed();
+        reporter_host::finish();
 
         vm.exit_handler.exit_code.set(1);
         vm.exit_handler
@@ -2923,7 +2925,7 @@ impl TestCommand {
                 environment: ctx.test_options.environment,
                 coverage_skips_test_files: ctx.test_options.coverage.skip_test_files,
                 reports_to_junit: ctx.test_options.reporters.junit,
-                reports_to_json: ctx.test_options.reporters.json,
+                reports_to_json: ctx.test_options.collects_json_records(),
                 dry_run,
                 filter_regex: ctx.test_options.test_filter_regex.take(),
                 snapshots: RefCell::new(Snapshots::init(ctx.test_options.update_snapshots)),
@@ -2958,8 +2960,8 @@ impl TestCommand {
                     ),
                 ),
                 json: Cell::new(
-                    (ctx.test_options.reporters.json && !ctx.test_options.test_worker)
-                        .then(JsonReporter::init),
+                    (ctx.test_options.collects_json_records() && !ctx.test_options.test_worker)
+                        .then(|| JsonReporter::init(ctx.test_options.reporters.json)),
                 ),
             },
             reporter_outfile: ctx.test_options.reporter_outfile.take(),
@@ -3468,6 +3470,15 @@ impl TestCommand {
             // The setup may have changed the time zone or a proxy.
             Self::apply_environment(vm);
         }
+        // The custom reporters are constructed before the first file is
+        // loaded, and after a setup, whose environment they get.
+        if !test_files.is_empty()
+            && reporter_host::owns_run(ctx)
+            && !reporter_host::spawn(ctx, vm, test_files.len())
+        {
+            // The reason is printed. Nothing that `--watch` watches can make it go away.
+            Global::exit(1);
+        }
 
         let mut coverage_options: CodeCoverageOptions = ctx.test_options.coverage.clone();
         let mut coverage_include = coverage_include::Run::capture(
@@ -3956,6 +3967,8 @@ impl TestCommand {
             reporter.write_timings_if_needed();
         }
         reporter.write_last_failed_if_needed();
+        // After what the run itself writes: the custom reporters take as long as they take.
+        reporter_host::finish();
 
         if vm.hot_reload.get() == jsc::virtual_machine::HotReload::Watch {
             // The process goes on, so nothing else ends the run. When it
@@ -3977,6 +3990,7 @@ impl TestCommand {
             || !write_snapshots_success
             || !write_coverage_success
             || reporter.jest.unhandled_errors_between_tests.get() > 0
+            || reporter_host::has_failed()
         {
             vm.exit_handler.exit_code.set(1);
         }

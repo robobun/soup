@@ -233,9 +233,79 @@ For an example GitHub Actions workflow, see [CI/CD integration](/pm/cli/install#
 
 ## Custom Reporters
 
-You can implement custom test reporters with Bun's testing-specific extensions to the WebKit Inspector Protocol, which report detailed information about test execution in real time.
+A custom reporter is a module that gets the results of a run as they come: to write a report in a format of your own, to post a summary somewhere, or to feed an editor. Name it with `--reporter`, as often as you have reporters:
+
+```bash terminal icon="terminal"
+bun test --reporter=./slow-tests.ts
+bun test --reporter=./slow-tests.ts --reporter=jest-html-reporter --reporter=junit --reporter-outfile=./junit.xml
+```
+
+`junit`, `json` and `dots` are the built-in reporters. Any other value is a module, resolved from the directory that `bun test` runs in: a path, or the name of a package. The console output stays as it is.
+
+A reporter has the interface of a [Jest reporter](https://jestjs.io/docs/configuration#custom-reporters): the default export of the module is a class, and each of its methods is optional.
+
+```ts title="slow-tests.ts" icon="/icons/typescript.svg"
+import type { Reporter, ReporterAggregatedResult, ReporterTestCaseResult, ReporterTestFile } from "bun:test";
+
+export default class SlowTests implements Reporter {
+  slow: string[] = [];
+
+  onTestCaseResult(test: ReporterTestFile, result: ReporterTestCaseResult) {
+    if (result.duration > 100) {
+      this.slow.push(`${result.duration.toFixed(0)}ms ${result.fullName} (${test.path})`);
+    }
+  }
+
+  async onRunComplete(contexts: unknown, results: ReporterAggregatedResult) {
+    await Bun.write("slow-tests.txt", this.slow.join("\n"));
+    console.log(`${this.slow.length} of ${results.numTotalTests} tests took more than 100ms`);
+  }
+}
+```
+
+| Method                                        | Called                                                        |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `constructor(globalConfig, options, context)` | once, before the run                                          |
+| `onRunStart(results, options)`                | before the first test file is loaded                          |
+| `onTestFileStart(test)`                       | before a test file is loaded                                  |
+| `onTestCaseResult(test, result)`              | when a test has passed, failed, or is skipped or todo         |
+| `onTestFileResult(test, result, results)`     | when a test file is done, with the results of the run so far  |
+| `onRunComplete(contexts, results)`            | when the run is over                                          |
+| `getLastError()`                              | after `onRunComplete`. An error that it returns fails the run |
+
+The arguments have the shapes that Jest gives its reporters: `result` of `onTestCaseResult` is an `AssertionResult` (`title`, `fullName`, `ancestorTitles`, `status`, `duration`, `failureMessages`, `location`), `result` of `onTestFileResult` is a `TestResult` (`testFilePath`, `testResults`, `numPassingTests`, `numFailingTests`, `perfStats`, `failureMessage`), and `results` is the `AggregatedResult`: the counts of the run, and in `testResults` the `TestResult` of every file that is done. Reporters that were written for Jest and read these run as they are, Jest's own `DefaultReporter`, `SummaryReporter` and `GitHubActionsReporter` among them. `onTestStart` and `onTestResult`, the older names of `onTestFileStart` and `onTestFileResult`, are called when the newer ones are not defined, and a module can also export an object with these methods in place of a class. The types are exported from `bun:test`.
+
+A method can return a promise. The next event waits for it: the first test file is loaded when `onRunStart` has settled, and `bun test` does not exit before `onRunComplete` has settled and what the reporter started has finished. A reporter that throws, or whose module does not load, fails the run with exit code 1, and a module that does not load fails it before a test file is run. As in Jest, a reporter can also fail a run that passed by setting `process.exitCode`.
+
+### Configuring reporters in bunfig.toml
+
+`reporters` in the `[test]` section lists the reporters of every run. An entry is a module, or a `[module, options]` pair whose options are the second argument of the reporter's constructor, as in Jest's configuration:
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+reporters = [
+  "./slow-tests.ts",
+  ["jest-html-reporter", { outputPath = "reports/tests.html", pageTitle = "Test report" }],
+]
+```
+
+`--reporter=<module>` on the command line replaces the list. Two things of a Jest configuration are read as they are: `"default"`, Jest's name for the console output, which `bun test` always prints, and a path that starts with `<rootDir>/`.
+
+### Where a reporter runs
+
+Reporters run in a process of their own, which `bun test` starts before the first test file and waits for at the end. That keeps a reporter apart from the tests:
+
+- A global, a module or a mock of a test file is not the reporter's. Fake timers, `setSystemTime()` and `mock.module("node:fs")` in a test do not reach it.
+- It is the same with `--isolate` and with `--parallel`. With `--parallel`, the reporters get the files in the order of the run once the workers are done, and not while they run.
+- The working directory of a reporter is the directory that `bun test` runs in, and it has the environment of the run. What it prints goes where `bun test` prints: with `--reporter=json` and no `--reporter-outfile`, a reporter that writes to stdout writes into the stream of the document.
+- A run goes at the pace of its reporters once they fall behind: `bun test` does not drop an event, and waits for a reporter that is slow.
+- When the test process ends before the run does, because a test called `process.exit()` or the process crashed, the reporters still get `onRunComplete`, with `results.wasInterrupted` set and the file that the process ended in reported as one that threw. Ctrl-C in a terminal ends the reporters together with the run, as it does in Jest.
+
+A reporter gets no `onTestCaseStart`, no console output of the tests (`result.console` is `undefined`) and no coverage data, and the snapshot counts of the results are zero.
 
 ### Inspector Protocol for Testing
+
+You can also follow a run from another program with Bun's testing-specific extensions to the WebKit Inspector Protocol, which report detailed information about test execution in real time.
 
 Bun extends the standard WebKit Inspector Protocol with two custom domains:
 

@@ -141,11 +141,11 @@
         },
         {
           "name": "reporter",
-          "description": "Test output reporter format. Available: 'junit' (requires --reporter-outfile), 'json' (Jest-compatible, to --reporter-outfile or stdout), 'dots'. Default: console output.",
+          "description": "Test output reporter. Built in: 'junit' (requires --reporter-outfile), 'json' (Jest-compatible, to --reporter-outfile or stdout), 'dots'. Anything else is a module with Jest's reporter interface, e.g. ./my-reporter.ts. Default: console output.",
           "hasValue": true,
           "valueType": "val",
           "required": false,
-          "multiple": false
+          "multiple": true
         },
         {
           "name": "reporter-outfile",

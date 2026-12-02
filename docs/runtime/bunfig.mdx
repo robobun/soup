@@ -525,6 +525,18 @@ Enable the JSON reporter, which writes the results in Jest's `--json` format, an
 json = "test-results.json"
 ```
 
+### `test.reporters`
+
+The modules of [custom reporters](/test/reporters#custom-reporters), which get the results of a run as they come. An entry is a module, or a `[module, options]` pair whose options are passed to the reporter's constructor. `--reporter=<module>` replaces the list.
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+reporters = [
+  "./my-reporter.ts",
+  ["jest-html-reporter", { outputPath = "reports/tests.html" }],
+]
+```
+
 ## Linter
 
 The `[lint]` section configures [`bun lint`](/lint). Run `bun lint --init` to add it.

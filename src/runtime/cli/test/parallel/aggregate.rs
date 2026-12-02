@@ -38,6 +38,11 @@ fn replay_into(
     for (idx, file) in files.iter().enumerate() {
         let path = coord.schedule.path(idx);
         let rel = junit_file_name(path);
+        // A file that no worker got to, after `--bail` or an abort, is not in
+        // the JSON document of a serial run either.
+        let mut json = json.as_deref_mut().filter(|_| {
+            file.started_unix_ms.is_some() || !file.tests.is_empty() || file.unfinished.is_some()
+        });
         if let Some(junit) = junit.as_deref_mut() {
             junit.file_start_unix_ms = file
                 .started_unix_ms
@@ -85,7 +90,7 @@ fn replay_into(
                 .end_file(Some(rel), Some(file.elapsed_ns))
                 .expect("oom");
         }
-        if let Some(json) = json.as_deref_mut() {
+        if let Some(json) = json {
             json.end_file(Some(file.elapsed_ns));
         }
     }

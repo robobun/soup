@@ -100,8 +100,10 @@ bun test <patterns>
 ### Reporting
 
 <ParamField path="--reporter" type="string">
-  Test output reporter format. Available: <code>junit</code> (requires --reporter-outfile), <code>json</code>
-  (Jest-compatible, written to --reporter-outfile or stdout), <code>dots</code>. Default: console output.
+  Test output reporter. Built in: <code>junit</code> (requires --reporter-outfile), <code>json</code>
+  (Jest-compatible, written to --reporter-outfile or stdout), <code>dots</code>. Anything else is the module of a custom
+  reporter with Jest's reporter interface, e.g. <code>./my-reporter.ts</code>. Can be given more than once. Default:
+  console output.
 </ParamField>
 
 <ParamField path="--reporter-outfile" type="string">

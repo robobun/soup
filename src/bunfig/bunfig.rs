@@ -22,8 +22,8 @@ use bun_install_types::NodeLinker::FromExprError;
 use bun_options_types::LoaderExt as _;
 use bun_options_types::code_coverage_options::Reporters as CoverageReporters;
 use bun_options_types::context::{
-    MacroImportReplacementMap, MacroMap, MacroOptions, RESETS_BEFORE_EACH_TEST, ReactCompilerScope,
-    TestEnvironment, TestGlobals,
+    CustomReporter, MacroImportReplacementMap, MacroMap, MacroOptions, RESETS_BEFORE_EACH_TEST,
+    ReactCompilerScope, TestEnvironment, TestGlobals,
 };
 use bun_options_types::global_cache::GlobalCache;
 use bun_options_types::offline_mode::PREFER as OFFLINE_PREFER;
@@ -50,6 +50,61 @@ fn estring_to_specifier(s: &E::EString, bump: &Bump) -> Box<[u8]> {
     let query = bun_core::strings::index_of_char_usize(text, b'?').unwrap_or(text.len());
     let (path, query) = text.split_at(query);
     [&from_portable_specifier(path), query].concat().into()
+}
+
+/// A value of bunfig.toml as JSON text. What JSON has no word for is `null`.
+fn write_json(expr: &Expr, bump: &Bump, out: &mut Vec<u8>) {
+    use std::io::Write as _;
+    match &expr.data {
+        ExprData::EString(s) => {
+            let text = estring_to_owned(s, bump);
+            let _ = write!(
+                out,
+                "{}",
+                bun_core::fmt::format_json_string_utf8(&text, Default::default())
+            );
+        }
+        ExprData::ENumber(n) if n.value().is_finite() => {
+            let _ = write!(out, "{}", n.value());
+        }
+        ExprData::EBoolean(boolean) => {
+            out.extend_from_slice(if boolean.value { b"true" } else { b"false" });
+        }
+        ExprData::EArray(array) => {
+            out.push(b'[');
+            for (i, item) in array.items.slice().iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_json(item, bump, out);
+            }
+            out.push(b']');
+        }
+        ExprData::EObject(object) => {
+            out.push(b'{');
+            let mut is_first = true;
+            for property in object.properties.slice() {
+                let (Some(key), Some(value)) = (&property.key, &property.value) else {
+                    continue;
+                };
+                let ExprData::EString(key) = &key.data else {
+                    continue;
+                };
+                if !core::mem::take(&mut is_first) {
+                    out.push(b',');
+                }
+                let key = estring_to_owned(key, bump);
+                let _ = write!(
+                    out,
+                    "{}:",
+                    bun_core::fmt::format_json_string_utf8(&key, Default::default())
+                );
+                write_json(value, bump, out);
+            }
+            out.push(b'}');
+        }
+        _ => out.extend_from_slice(b"null"),
+    }
 }
 
 /// Macro-remap parsing (the `PackageJSON.parseMacrosJSON` shape),
@@ -359,6 +414,66 @@ impl<'a> Parser<'a, '_> {
             }
         }
         Ok(paths)
+    }
+
+    /// `reporters` of `[test]`, in Jest's shape: a module, or an array whose
+    /// items are a module or a `[module, options]` pair.
+    fn custom_reporters(&mut self, expr: &Expr) -> crate::Result<Vec<CustomReporter>> {
+        const EXPECTED: &str =
+            "reporters must be a module, or an array of modules and [module, options] pairs";
+        let items = match &expr.data {
+            ExprData::EArray(array) => array.items.slice(),
+            ExprData::EString(_) => core::slice::from_ref(expr),
+            _ => {
+                self.add_error_format(expr.loc, format_args!("{EXPECTED}"))?;
+                return Ok(Vec::new());
+            }
+        };
+        let mut reporters: Vec<CustomReporter> = Vec::with_capacity(items.len());
+        for item in items {
+            let (specifier, options) = match &item.data {
+                ExprData::EString(_) => (item, None),
+                ExprData::EArray(pair) => match pair.items.slice() {
+                    [specifier] => (specifier, None),
+                    [specifier, options] if matches!(options.data, ExprData::EObject(_)) => {
+                        (specifier, Some(options))
+                    }
+                    _ => {
+                        self.add_error_format(item.loc, format_args!("{EXPECTED}"))?;
+                        continue;
+                    }
+                },
+                _ => {
+                    self.add_error_format(item.loc, format_args!("{EXPECTED}"))?;
+                    continue;
+                }
+            };
+            let ExprData::EString(specifier) = &specifier.data else {
+                self.add_error_format(item.loc, format_args!("{EXPECTED}"))?;
+                continue;
+            };
+            if specifier.len() == 0 {
+                self.add_error_format(
+                    item.loc,
+                    format_args!("reporters cannot have an empty string as a module"),
+                )?;
+                continue;
+            }
+            // Jest's name for the console output, which is always on.
+            if specifier.eql_comptime(b"default") {
+                continue;
+            }
+            let mut options_json: Vec<u8> = Vec::new();
+            match options {
+                Some(options) => write_json(options, self.bump, &mut options_json),
+                None => options_json.extend_from_slice(b"{}"),
+            }
+            reporters.push(CustomReporter {
+                specifier: estring_to_owned(specifier, self.bump),
+                options_json: options_json.into_boxed_slice(),
+            });
+        }
+        Ok(reporters)
     }
 
     fn load_env_config(&mut self, expr: &Expr) -> crate::Result<()> {
@@ -1041,6 +1156,11 @@ impl<'a> Parser<'a, '_> {
                 {
                     self.ctx.test_options.global_teardown =
                         self.module_paths(&expr, "globalTeardown")?;
+                }
+                if !self.ctx.test_options.custom_reporters_from_cli
+                    && let Some(expr) = test.get(b"reporters")
+                {
+                    self.ctx.test_options.custom_reporters = self.custom_reporters(&expr)?;
                 }
             }
         }
