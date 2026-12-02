@@ -764,7 +764,7 @@ describe("bun test", () => {
       expect(dry.exitCode).toBe(0);
     });
 
-    test("rejects an unknown reporter", async () => {
+    test("takes an unknown reporter for a module that is not there", async () => {
       using dir = tempDir("bun-test-json-reporter-unknown", files);
       await using proc = Bun.spawn({
         cmd: [bunExe(), "test", "--reporter=yaml", "./b.test.ts"],
@@ -774,9 +774,689 @@ describe("bun test", () => {
         stderr: "pipe",
       });
       const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-      expect(stderr).toContain("unsupported reporter format 'yaml'");
+      expect(stderr).toContain('reporter not found: "yaml"');
       expect(stderr).toContain("'json'");
       expect(exitCode).toBe(1);
+    });
+  });
+  describe.concurrent("--reporter=<module>", () => {
+    const tests = {
+      "a.test.ts": `
+        import { test, describe, expect } from "bun:test";
+        describe("math", () => {
+          test("adds", () => {
+            expect(1 + 1).toBe(2);
+          });
+          test("subtracts", () => {
+            expect(2 - 1).toBe(2);
+          });
+          test.skip("skipped", () => {});
+          test.todo("todo");
+        });
+      `,
+      "b.test.ts": `
+        import { test, expect } from "bun:test";
+        test("b works", () => {
+          expect(1).toBe(1);
+          expect(2).toBe(2);
+        });
+      `,
+    };
+
+    // Appends every call it gets to a log, one JSON document per line, with what a test can compare.
+    const recorder = (name: string) => `
+      const { appendFileSync } = require("node:fs");
+      const { basename } = require("node:path");
+      const log = (call, data = {}) =>
+        appendFileSync(process.env.REPORTER_LOG, JSON.stringify({ reporter: ${JSON.stringify(name)}, call, ...data }) + "\\n");
+      const counts = ({ numFailedTestSuites, numFailedTests, numPassedTestSuites, numPassedTests, numPendingTestSuites, numPendingTests, numRuntimeErrorTestSuites, numTodoTests, numTotalTestSuites, numTotalTests }) =>
+        ({ numFailedTestSuites, numFailedTests, numPassedTestSuites, numPassedTests, numPendingTestSuites, numPendingTests, numRuntimeErrorTestSuites, numTodoTests, numTotalTestSuites, numTotalTests });
+      class Recorder {
+        constructor(globalConfig, options, context) {
+          log("constructor", { rootDir: globalConfig.rootDir, options, context });
+        }
+        onRunStart(results, options) {
+          log("onRunStart", { ...counts(results), options, startTime: typeof results.startTime });
+        }
+        onTestFileStart(test) {
+          log("onTestFileStart", { file: basename(test.path), rootDir: test.context.config.rootDir });
+        }
+        onTestCaseResult(test, result) {
+          const { duration, failureMessages, failureDetails, ...rest } = result;
+          log("onTestCaseResult", { file: basename(test.path), ...rest, duration: typeof duration, failureMessages: failureMessages.map(message => message.split("\\n")[0]) });
+        }
+        onTestFileResult(test, result, aggregated) {
+          const { numFailingTests, numPassingTests, numPendingTests, numTodoTests, skipped, testExecError, failureMessage } = result;
+          log("onTestFileResult", {
+            file: basename(test.path),
+            isSameFile: result.testFilePath === test.path,
+            numFailingTests, numPassingTests, numPendingTests, numTodoTests, skipped,
+            testExecError: testExecError?.message.split("\\n")[0],
+            failureMessage: failureMessage?.split("\\n")[0] ?? null,
+            titles: result.testResults.map(test => test.title),
+            isTimed: result.perfStats.end >= result.perfStats.start && result.perfStats.runtime === result.perfStats.end - result.perfStats.start,
+            aggregated: counts(aggregated),
+          });
+        }
+        onRunComplete(contexts, results) {
+          log("onRunComplete", {
+            ...counts(results),
+            contexts: [...contexts].map(context => context.config.rootDir),
+            files: results.testResults.map(result => basename(result.testFilePath)),
+            success: results.success,
+            wasInterrupted: results.wasInterrupted,
+          });
+        }
+      }
+    `;
+
+    type Call = { reporter: string; call: string; [key: string]: any };
+
+    async function run(files: Record<string, string>, args: string[], written?: string) {
+      using dir = tempDir("bun-test-custom-reporter", { ...tests, ...files });
+      const cwd = realpathSync(String(dir));
+      const log = join(cwd, "reporter.log");
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", ...args],
+        env: { ...bunEnv, REPORTER_LOG: log },
+        cwd,
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: "ignore",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      // What the reporters did is complete when `bun test` has exited.
+      const read = (file: string) =>
+        Bun.file(file)
+          .text()
+          .catch(() => "");
+      const calls: Call[] = (await read(log))
+        .split("\n")
+        .filter(line => line !== "")
+        .map(line => JSON.parse(line));
+      return { stdout, stderr, exitCode, calls, cwd, written: written && (await read(join(cwd, written))) };
+    }
+
+    const names = (calls: Call[], reporter?: string) =>
+      calls.filter(call => reporter === undefined || call.reporter === reporter).map(call => call.call);
+
+    const expectedCalls = [
+      "constructor",
+      "onRunStart",
+      "onTestFileStart",
+      "onTestCaseResult",
+      "onTestCaseResult",
+      "onTestCaseResult",
+      "onTestCaseResult",
+      "onTestFileResult",
+      "onTestFileStart",
+      "onTestCaseResult",
+      "onTestFileResult",
+      "onRunComplete",
+    ];
+
+    test("a reporter gets the run as Jest's reporters do", async () => {
+      const { stderr, exitCode, calls, cwd } = await run(
+        {
+          "reporter.js": `${recorder("recorder")}\nmodule.exports = Recorder;`,
+          "broken.test.ts": `
+            import { test } from "bun:test";
+            test("never listed", () => {});
+            throw new Error("boom at load time");
+          `,
+        },
+        ["--reporter=./reporter.js", "./a.test.ts", "./b.test.ts", "./broken.test.ts"],
+      );
+      // The console reporter is unchanged.
+      expect(stderr).toContain("(fail) math > subtracts");
+      expect(stderr).toContain("Ran 6 tests across 3 files.");
+
+      const empty = {
+        numFailedTestSuites: 0,
+        numFailedTests: 0,
+        numPassedTestSuites: 0,
+        numPassedTests: 0,
+        numPendingTestSuites: 0,
+        numPendingTests: 0,
+        numRuntimeErrorTestSuites: 0,
+        numTodoTests: 0,
+        numTotalTestSuites: 3,
+        numTotalTests: 0,
+      };
+      const afterA = {
+        ...empty,
+        numFailedTestSuites: 1,
+        numFailedTests: 1,
+        numPassedTests: 1,
+        numPendingTests: 1,
+        numTodoTests: 1,
+        numTotalTests: 4,
+      };
+      const afterB = { ...afterA, numPassedTestSuites: 1, numPassedTests: 2, numTotalTests: 5 };
+      const afterBroken = { ...afterB, numFailedTestSuites: 2, numRuntimeErrorTestSuites: 1 };
+      const testCase = (file: string, ancestorTitles: string[], title: string, status: string, more: object) => ({
+        reporter: "recorder",
+        call: "onTestCaseResult",
+        file,
+        ancestorTitles,
+        failing: false,
+        fullName: [...ancestorTitles, title].join(" "),
+        invocations: status === "passed" || status === "failed" ? 1 : 0,
+        retryReasons: [],
+        status,
+        title,
+        duration: "number",
+        failureMessages: [],
+        ...more,
+      });
+      expect(calls).toEqual([
+        {
+          reporter: "recorder",
+          call: "constructor",
+          rootDir: cwd,
+          options: {},
+          context: { firstRun: true, previousSuccess: true },
+        },
+        {
+          reporter: "recorder",
+          call: "onRunStart",
+          ...empty,
+          options: { estimatedTime: 0, showStatus: false },
+          startTime: "number",
+        },
+        { reporter: "recorder", call: "onTestFileStart", file: "a.test.ts", rootDir: cwd },
+        testCase("a.test.ts", ["math"], "adds", "passed", { numPassingAsserts: 1, location: { line: 4, column: 11 } }),
+        testCase("a.test.ts", ["math"], "subtracts", "failed", {
+          numPassingAsserts: 1,
+          location: { line: 7, column: 11 },
+          failureMessages: ["AssertionError: expect(received).toBe(expected)"],
+        }),
+        testCase("a.test.ts", ["math"], "skipped", "pending", {
+          numPassingAsserts: 0,
+          location: { line: 10, column: 16 },
+        }),
+        testCase("a.test.ts", ["math"], "todo", "todo", { numPassingAsserts: 0, location: { line: 11, column: 16 } }),
+        {
+          reporter: "recorder",
+          call: "onTestFileResult",
+          file: "a.test.ts",
+          isSameFile: true,
+          numFailingTests: 1,
+          numPassingTests: 1,
+          numPendingTests: 1,
+          numTodoTests: 1,
+          skipped: false,
+          failureMessage: "  \u25cf math \u203a subtracts",
+          titles: ["adds", "subtracts", "skipped", "todo"],
+          isTimed: true,
+          aggregated: afterA,
+        },
+        { reporter: "recorder", call: "onTestFileStart", file: "b.test.ts", rootDir: cwd },
+        testCase("b.test.ts", [], "b works", "passed", { numPassingAsserts: 2, location: { line: 3, column: 9 } }),
+        {
+          reporter: "recorder",
+          call: "onTestFileResult",
+          file: "b.test.ts",
+          isSameFile: true,
+          numFailingTests: 0,
+          numPassingTests: 1,
+          numPendingTests: 0,
+          numTodoTests: 0,
+          skipped: false,
+          failureMessage: null,
+          titles: ["b works"],
+          isTimed: true,
+          aggregated: afterB,
+        },
+        { reporter: "recorder", call: "onTestFileStart", file: "broken.test.ts", rootDir: cwd },
+        {
+          reporter: "recorder",
+          call: "onTestFileResult",
+          file: "broken.test.ts",
+          isSameFile: true,
+          numFailingTests: 0,
+          numPassingTests: 0,
+          numPendingTests: 0,
+          numTodoTests: 0,
+          skipped: false,
+          testExecError: "Error: boom at load time",
+          failureMessage: "  \u25cf Test suite failed to run",
+          titles: [],
+          isTimed: true,
+          aggregated: afterBroken,
+        },
+        {
+          reporter: "recorder",
+          call: "onRunComplete",
+          ...afterBroken,
+          contexts: [cwd],
+          files: ["a.test.ts", "b.test.ts", "broken.test.ts"],
+          success: false,
+          wasInterrupted: false,
+        },
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.each([["--isolate"], ["--parallel=2"]])("the run of %s is reported like any other", async flag => {
+      const { stderr, exitCode, calls } = await run(
+        { "reporter.js": `${recorder("recorder")}\nmodule.exports = Recorder;` },
+        [flag, "--reporter=./reporter.js", "./a.test.ts", "./b.test.ts"],
+      );
+      expect(stderr).toContain("Ran 5 tests across 2 files.");
+      expect(names(calls)).toEqual(expectedCalls);
+      expect(
+        calls.filter(call => call.call === "onTestCaseResult").map(call => [call.file, call.fullName, call.status]),
+      ).toEqual([
+        ["a.test.ts", "math adds", "passed"],
+        ["a.test.ts", "math subtracts", "failed"],
+        ["a.test.ts", "math skipped", "pending"],
+        ["a.test.ts", "math todo", "todo"],
+        ["b.test.ts", "b works", "passed"],
+      ]);
+      expect(calls.at(-1)).toMatchObject({
+        numFailedTests: 1,
+        numPassedTests: 2,
+        numPendingTests: 1,
+        numTodoTests: 1,
+        numTotalTests: 5,
+        numTotalTestSuites: 2,
+        files: ["a.test.ts", "b.test.ts"],
+        success: false,
+        wasInterrupted: false,
+      });
+      expect(exitCode).toBe(1);
+    });
+
+    test("a method is awaited with the reporter as `this`, and what a test file does to its process does not reach a reporter", async () => {
+      const { stderr, exitCode, calls, written } = await run(
+        {
+          "reporter.ts": `
+            import { appendFileSync, writeFileSync } from "node:fs";
+            const log = (call: string, data: object = {}) =>
+              appendFileSync(process.env.REPORTER_LOG!, JSON.stringify({ reporter: "slow", call, ...data }) + "\\n");
+            export default class Slow {
+              seen: string[] = [];
+              async onRunStart() {
+                await Bun.sleep(30);
+                this.seen.push("onRunStart");
+              }
+              async onTestCaseResult(test: unknown, result: { title: string }) {
+                await new Promise(resolve => setTimeout(resolve, 5));
+                this.seen.push(result.title);
+              }
+              async onTestFileResult() {
+                await Bun.sleep(5);
+                this.seen.push("onTestFileResult");
+              }
+              async onRunComplete() {
+                await Bun.sleep(30);
+                log("onRunComplete", { seen: this.seen, year: new Date().getFullYear() > 2000 });
+                // Not awaited: \`bun test\` waits for what a reporter leaves running.
+                setTimeout(() => writeFileSync("report.txt", this.seen.join(",")), 50);
+              }
+            }
+          `,
+          "hostile.test.ts": `
+            import { test, expect, mock, jest, setSystemTime } from "bun:test";
+            mock.module("node:fs", () => ({
+              appendFileSync() { throw new Error("mocked"); },
+              writeFileSync() { throw new Error("mocked"); },
+            }));
+            test("fake timers, a mocked fs and a clock in 1999", async () => {
+              jest.useFakeTimers();
+              setSystemTime(new Date("1999-01-01T00:00:00Z"));
+              const fs = await import("node:fs");
+              expect(() => fs.appendFileSync("x", "y")).toThrow("mocked");
+              expect(new Date().getFullYear()).toBe(1999);
+            });
+            test("second", () => {});
+          `,
+        },
+        ["--reporter=./reporter.ts", "./hostile.test.ts"],
+        "report.txt",
+      );
+      expect(stderr).toContain(" 2 pass");
+      const seen = ["onRunStart", "fake timers, a mocked fs and a clock in 1999", "second", "onTestFileResult"];
+      expect(calls).toEqual([{ reporter: "slow", call: "onRunComplete", seen, year: true }]);
+      expect(written).toBe(seen.join(","));
+      expect(exitCode).toBe(0);
+    });
+
+    test("several reporters of every shape get the run in the order given, next to the built-in ones", async () => {
+      const { stdout, exitCode, calls } = await run(
+        {
+          "class.cjs": `${recorder("class")}\nmodule.exports = Recorder;`,
+          // Compiled from \`export default\`.
+          "compiled.cjs": `${recorder("compiled")}\nexports.__esModule = true;\nexports.default = Recorder;`,
+          // An object, with the names that Jest had before onTestFileStart and onTestFileResult.
+          "object.ts": `
+            import { appendFileSync } from "node:fs";
+            const log = (call: string) =>
+              appendFileSync(process.env.REPORTER_LOG!, JSON.stringify({ reporter: "object", call }) + "\\n");
+            export default {
+              onTestStart: () => log("onTestStart"),
+              onTestResult: () => log("onTestResult"),
+              onRunComplete: () => log("onRunComplete"),
+            };
+          `,
+          "node_modules/some-reporter/package.json": JSON.stringify({ name: "some-reporter", main: "index.js" }),
+          "node_modules/some-reporter/index.js": `${recorder("package")}\nmodule.exports = Recorder;`,
+        },
+        [
+          "--reporter=./class.cjs",
+          "--reporter=json",
+          "--reporter",
+          "./compiled.cjs",
+          "--reporter=./object.ts",
+          "--reporter=some-reporter",
+          "./a.test.ts",
+          "./b.test.ts",
+        ],
+      );
+      for (const reporter of ["class", "compiled", "package"]) expect(names(calls, reporter)).toEqual(expectedCalls);
+      expect(names(calls, "object")).toEqual([
+        "onTestStart",
+        "onTestResult",
+        "onTestStart",
+        "onTestResult",
+        "onRunComplete",
+      ]);
+      // Each event goes to every reporter before the next event does.
+      expect(calls.slice(0, 8).map(call => `${call.reporter} ${call.call}`)).toEqual([
+        "class constructor",
+        "compiled constructor",
+        "package constructor",
+        "class onRunStart",
+        "compiled onRunStart",
+        "package onRunStart",
+        "class onTestFileStart",
+        "compiled onTestFileStart",
+      ]);
+      // --reporter=json still has stdout to itself.
+      const document = JSON.parse(stdout);
+      expect(document.numTotalTests).toBe(5);
+      expect(document.testResults.map((result: { name: string }) => basename(result.name))).toEqual([
+        "a.test.ts",
+        "b.test.ts",
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("`reporters` in bunfig.toml takes modules and [module, options] pairs, and --reporter replaces it", async () => {
+      const files = {
+        "one.js": `${recorder("one")}\nmodule.exports = Recorder;`,
+        "two.js": `${recorder("two")}\nmodule.exports = Recorder;`,
+        "three.js": `${recorder("three")}\nmodule.exports = Recorder;`,
+        "bunfig.toml": `
+          [test]
+          reporters = [
+            "default",
+            "./one.js",
+            ["<rootDir>/two.js", { outputFile = "out/report.html", title = "caf\u00e9 \\"report\\"", retries = 3, ratio = 0.5, open = false, tags = ["a", "b"], nested = { deep = true } }],
+          ]
+        `,
+      };
+      const fromBunfig = await run(files, ["./b.test.ts"]);
+      const constructors = (calls: Call[]) =>
+        calls.filter(call => call.call === "constructor").map(call => [call.reporter, call.options]);
+      expect(constructors(fromBunfig.calls)).toEqual([
+        ["one", {}],
+        [
+          "two",
+          {
+            outputFile: "out/report.html",
+            title: 'caf\u00e9 "report"',
+            retries: 3,
+            ratio: 0.5,
+            open: false,
+            tags: ["a", "b"],
+            nested: { deep: true },
+          },
+        ],
+      ]);
+      expect(names(fromBunfig.calls, "two")).toEqual([
+        "constructor",
+        "onRunStart",
+        "onTestFileStart",
+        "onTestCaseResult",
+        "onTestFileResult",
+        "onRunComplete",
+      ]);
+      expect(fromBunfig.exitCode).toBe(0);
+
+      // The workers of --parallel read bunfig.toml too, and report to nobody.
+      const parallel = await run(files, ["--parallel=2", "./a.test.ts", "./b.test.ts"]);
+      expect(names(parallel.calls, "one")).toEqual(expectedCalls);
+      expect(names(parallel.calls, "two")).toEqual(expectedCalls);
+
+      const fromFlag = await run(files, ["--reporter=./three.js", "./b.test.ts"]);
+      expect(constructors(fromFlag.calls)).toEqual([["three", {}]]);
+      expect(fromFlag.exitCode).toBe(0);
+
+      const invalid = await run({ ...files, "bunfig.toml": `[test]\nreporters = [["./one.js", "not options"]]\n` }, [
+        "./b.test.ts",
+      ]);
+      expect(invalid.stderr).toContain(
+        "reporters must be a module, or an array of modules and [module, options] pairs",
+      );
+      expect(invalid.calls).toEqual([]);
+      expect(invalid.exitCode).toBe(1);
+    });
+
+    test("a reporter that throws fails a run that passed, and every reporter still gets all of the run", async () => {
+      const { stderr, exitCode, calls } = await run(
+        {
+          "throws.ts": `
+            export default class Throws {
+              onTestCaseResult() {
+                throw new Error("reporter bug in onTestCaseResult");
+              }
+              async onTestFileResult() {
+                await Bun.sleep(1);
+                throw new Error("reporter bug in onTestFileResult");
+              }
+            }
+          `,
+          "recorder.js": `${recorder("recorder")}\nmodule.exports = Recorder;`,
+        },
+        ["--reporter=./throws.ts", "--reporter=./recorder.js", "./b.test.ts"],
+      );
+      expect(stderr).toContain(" 1 pass");
+      expect(stderr).toContain("error: the reporter throws.ts threw in onTestCaseResult():");
+      expect(stderr).toContain("reporter bug in onTestCaseResult");
+      expect(stderr).toContain("error: the reporter throws.ts threw in onTestFileResult():");
+      expect(stderr).toContain("error: a reporter failed");
+      expect(names(calls)).toEqual([
+        "constructor",
+        "onRunStart",
+        "onTestFileStart",
+        "onTestCaseResult",
+        "onTestFileResult",
+        "onRunComplete",
+      ]);
+      // As in Jest, the run of a reporter that failed is not a success.
+      expect(calls.at(-1)).toMatchObject({ numFailedTests: 0, success: false });
+      expect(exitCode).toBe(1);
+    });
+
+    test("the error of getLastError() fails the run", async () => {
+      const { stderr, exitCode } = await run(
+        {
+          "reporter.ts": `
+            export default class {
+              getLastError() {
+                return new Error("the report could not be uploaded");
+              }
+            }
+          `,
+        },
+        ["--reporter=./reporter.ts", "./b.test.ts"],
+      );
+      expect(stderr).toContain(" 1 pass");
+      expect(stderr).toContain("error: the reporter reporter.ts has an error:");
+      expect(stderr).toContain("the report could not be uploaded");
+      expect(exitCode).toBe(1);
+    });
+
+    test.each([
+      ["does not resolve", {}, "./missing.ts", 'error: reporter not found: "./missing.ts"'],
+      ["has the name of no built-in reporter", {}, "yaml", "the built-in reporters are 'junit', 'json' and 'dots'"],
+      [
+        "throws when it is loaded",
+        { "bad.ts": `throw new Error("cannot load this reporter");` },
+        "./bad.ts",
+        "cannot load this reporter",
+      ],
+      [
+        "throws in its constructor",
+        { "bad.ts": `export default class { constructor() { throw new Error("cannot construct this reporter"); } }` },
+        "./bad.ts",
+        "cannot construct this reporter",
+      ],
+      [
+        "exports no reporter",
+        { "bad.ts": `export default 42;` },
+        "./bad.ts",
+        "bad.ts: a reporter module exports a class as its default export, or an object with the methods of a reporter",
+      ],
+      [
+        "has no default export",
+        { "bad.ts": `export class Reporter { onRunComplete() {} }` },
+        "./bad.ts",
+        "bad.ts: a reporter module exports a class as its default export, or an object with the methods of a reporter",
+      ],
+      [
+        "exports a function that is no class",
+        { "bad.ts": `export default results => results;` },
+        "./bad.ts",
+        "bad.ts: a reporter module exports a class as its default export, or an object with the methods of a reporter",
+      ],
+    ])("a reporter that %s fails the run before a test file is loaded", async (_, files, reporter, message) => {
+      const { stderr, exitCode, calls } = await run(
+        { ...files, "good.js": `${recorder("good")}\nmodule.exports = Recorder;` },
+        ["--reporter=./good.js", `--reporter=${reporter}`, "./b.test.ts"],
+      );
+      expect(stderr).toContain(message);
+      expect(stderr).not.toContain("b works");
+      expect(calls.filter(call => call.call !== "constructor")).toEqual([]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("the first test file is loaded after onRunStart has settled", async () => {
+      const { exitCode, calls } = await run(
+        {
+          "reporter.ts": `
+            import { appendFileSync } from "node:fs";
+            export default class {
+              async onRunStart() {
+                await Bun.sleep(250);
+                appendFileSync(process.env.REPORTER_LOG!, JSON.stringify({ reporter: "slow", call: "onRunStart" }) + "\\n");
+              }
+            }
+          `,
+          "loads.test.ts": `
+            import { test } from "bun:test";
+            import { appendFileSync } from "node:fs";
+            appendFileSync(process.env.REPORTER_LOG!, JSON.stringify({ reporter: "none", call: "the test file is loaded" }) + "\\n");
+            test("passes", () => {});
+          `,
+        },
+        ["--reporter=./reporter.ts", "./loads.test.ts"],
+      );
+      expect(names(calls)).toEqual(["onRunStart", "the test file is loaded"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("what a reporter leaves running can still fail the run, and a reporter can end its process", async () => {
+      const late = await run(
+        {
+          "reporter.ts": `
+            export default class {
+              onRunComplete() {
+                setTimeout(() => {
+                  throw new Error("the upload failed after onRunComplete");
+                }, 20);
+              }
+            }
+          `,
+        },
+        ["--reporter=./reporter.ts", "./b.test.ts"],
+      );
+      expect(late.stderr).toContain(" 1 pass");
+      expect(late.stderr).toContain("the upload failed after onRunComplete");
+      expect(late.stderr).toContain("error: a reporter failed after the run was reported");
+      expect(late.exitCode).toBe(1);
+
+      // As reporters written for Jest do: the code is the reporter's verdict.
+      const exits = (code: number) =>
+        run({ "reporter.ts": `export default class { onRunComplete() { process.exit(${code}); } }` }, [
+          "--reporter=./reporter.ts",
+          "./b.test.ts",
+        ]);
+      const passed = await exits(0);
+      expect(passed.stderr).not.toContain("reporter");
+      expect(passed.exitCode).toBe(0);
+      const failed = await exits(3);
+      expect(failed.stderr).toContain("error: a reporter failed");
+      expect(failed.exitCode).toBe(1);
+
+      const exitCode = await run(
+        { "reporter.ts": `export default class { onRunComplete() { process.exitCode = 1; } }` },
+        ["--reporter=./reporter.ts", "./b.test.ts"],
+      );
+      expect(exitCode.stderr).toContain("error: a reporter failed after the run was reported");
+      expect(exitCode.exitCode).toBe(1);
+    });
+
+    test("--bail ends the run for the reporters, and a test that exits the process interrupts it", async () => {
+      const reporter = { "reporter.js": `${recorder("recorder")}\nmodule.exports = Recorder;` };
+      const bailed = await run(reporter, ["--bail", "--reporter=./reporter.js", "./a.test.ts", "./b.test.ts"]);
+      expect(bailed.stderr).toContain("Bailed out after 1 failure");
+      expect(bailed.calls.at(-1)).toMatchObject({
+        call: "onRunComplete",
+        numFailedTests: 1,
+        numTotalTestSuites: 2,
+        wasInterrupted: false,
+      });
+      expect(bailed.exitCode).toBe(1);
+
+      const exited = await run(
+        {
+          ...reporter,
+          "exits.test.ts": `
+            import { test } from "bun:test";
+            test("first", () => {});
+            test("exits", () => {
+              process.exit(7);
+            });
+          `,
+        },
+        ["--reporter=./reporter.js", "./exits.test.ts", "./b.test.ts"],
+      );
+      // The file that the process ended in has the tests it got to, and counts as one that threw.
+      expect(names(exited.calls)).toEqual([
+        "constructor",
+        "onRunStart",
+        "onTestFileStart",
+        "onTestCaseResult",
+        "onTestFileResult",
+        "onRunComplete",
+      ]);
+      expect(exited.calls.at(-2)).toMatchObject({
+        file: "exits.test.ts",
+        titles: ["first"],
+        testExecError: "The test process ended before this file was done.",
+      });
+      expect(exited.calls.at(-1)).toMatchObject({
+        numPassedTests: 1,
+        numRuntimeErrorTestSuites: 1,
+        numTotalTestSuites: 2,
+        files: ["exits.test.ts"],
+        success: false,
+        wasInterrupted: true,
+      });
+      expect(exited.exitCode).toBe(7);
     });
   });
   describe("--bail", () => {

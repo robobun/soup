@@ -1152,7 +1152,7 @@ _bun_test_completion() {
         '--dry-run[Load the test files and list the tests that would run, without running any test or hook]' \
         '--global-setup[Modules to run once before the first test file]:file:_files' \
         '--global-teardown[Modules to run once after the last test file]:file:_files' \
-        '--reporter[Test output reporter format: junit (requires --reporter-outfile), json, dots]:reporter:(junit json dots)' \
+        '*--reporter[Test output reporter: junit (requires --reporter-outfile), json, dots, or the module of a custom reporter]:reporter:(junit json dots)' \
         '--reporter-outfile[Output file path for the reporter format]:outfile:_files' \
         '--test-match[Glob patterns for the files to run as tests, in place of the default .test, _test, .spec and _spec names]:pattern' \
         '--test-name-pattern[Run only tests with a name that matches the given regex]:pattern' \

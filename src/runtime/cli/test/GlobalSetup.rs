@@ -129,14 +129,21 @@ pub(crate) fn spawn(ctx: &Command::ContextData, vm: &VirtualMachine) -> bool {
 
     // What the host prints comes after what this process has printed so far.
     Output::flush();
-    let Some(host) = spawn_host(ctx, vm, &code) else {
+    let Some(spawned) = spawn_host(ctx, vm, &code, "the global setup process") else {
         return false;
     };
     #[cfg(unix)]
     if ctx.debug.hot_reload == bun_options_types::context::HotReload::Watch {
-        remember_host(host.pid);
+        remember_host(spawned.pid);
     }
-    *HOST.lock() = Some(host);
+    *HOST.lock() = Some(Host {
+        #[cfg(unix)]
+        pid: spawned.pid,
+        report: spawned.report,
+        control: spawned.control,
+        setup: b'-',
+        pending: Vec::new(),
+    });
 
     // The VM lets go of what the test files left open before the process
     // waits for the teardown, which may be waiting for just that: a server
@@ -220,7 +227,7 @@ pub(crate) fn finish() -> bool {
 }
 
 /// "exited with code 1", "was killed by SIGKILL": what a wait status says.
-fn how_it_ended(status: core::ffi::c_int) -> Option<String> {
+pub(super) fn how_it_ended(status: core::ffi::c_int) -> Option<String> {
     #[cfg(unix)]
     {
         if libc::WIFEXITED(status) {
@@ -302,13 +309,28 @@ impl Host {
     }
 }
 
-/// `None`: the host did not start, and the error is printed.
-fn spawn_host(ctx: &Command::ContextData, vm: &VirtualMachine, code: &[u8]) -> Option<Host> {
+/// A process that `bun test` runs beside the test files, and this process's
+/// ends of the two pipes to it.
+pub(super) struct SpawnedHost {
+    #[cfg(unix)]
+    pub(super) pid: libc::pid_t,
+    /// The read end of the pipe that is the host's fd 3.
+    pub(super) report: Fd,
+    /// The write end of the pipe that is the host's fd 4.
+    pub(super) control: Fd,
+}
+
+/// Starts `bun -e code` with the flags and the environment that a host gets.
+/// `name` is what an error calls it. `None`: it did not start, and the error
+/// is printed.
+pub(super) fn spawn_host(
+    ctx: &Command::ContextData,
+    vm: &VirtualMachine,
+    code: &[u8],
+    name: &str,
+) -> Option<SpawnedHost> {
     let failed = |what: &dyn core::fmt::Display| {
-        pretty_errorln!(
-            "<r><red>error<r><d>:<r> failed to start the global setup process: {}",
-            what
-        );
+        pretty_errorln!("<r><red>error<r><d>:<r> failed to start {}: {}", name, what);
         Output::flush();
     };
 
@@ -419,20 +441,22 @@ fn spawn_host(ctx: &Command::ContextData, vm: &VirtualMachine, code: &[u8]) -> O
     #[cfg(not(unix))]
     drop(spawned);
 
-    Some(Host {
+    Some(SpawnedHost {
         #[cfg(unix)]
         pid: spawned.pid,
         report: report[0],
         control: control[1],
-        setup: b'-',
-        pending: Vec::new(),
     })
 }
 
 /// The absolute path of every module in `specifiers`, resolved from the
 /// project root the way a test file is. `None`: one of them does not resolve,
 /// and the error is printed.
-fn resolve_all(vm: &VirtualMachine, specifiers: &[Box<[u8]>], key: &str) -> Option<Vec<Box<[u8]>>> {
+pub(super) fn resolve_all(
+    vm: &VirtualMachine,
+    specifiers: &[Box<[u8]>],
+    key: &str,
+) -> Option<Vec<Box<[u8]>>> {
     let mut paths: Vec<Box<[u8]>> = Vec::with_capacity(specifiers.len());
     for specifier in specifiers {
         let said = vm.log.msgs.len();
@@ -487,9 +511,8 @@ fn resolve_all(vm: &VirtualMachine, specifiers: &[Box<[u8]>], key: &str) -> Opti
     Some(paths)
 }
 
-fn replace_first(source: &[u8], placeholder: &[u8], with: &[u8]) -> Vec<u8> {
-    let index =
-        strings::index_of(source, placeholder).expect("placeholder in global-setup-entry.ts");
+pub(super) fn replace_first(source: &[u8], placeholder: &[u8], with: &[u8]) -> Vec<u8> {
+    let index = strings::index_of(source, placeholder).expect("placeholder in the entry script");
     [&source[..index], with, &source[index + placeholder.len()..]].concat()
 }
 
@@ -584,7 +607,7 @@ fn remember_host(pid: libc::pid_t) {
 /// `None` for a pid that is not a child of this process or that is reaped
 /// already: that one returns at once.
 #[cfg(unix)]
-fn wait_for(pid: libc::pid_t) -> Option<core::ffi::c_int> {
+pub(super) fn wait_for(pid: libc::pid_t) -> Option<core::ffi::c_int> {
     loop {
         let mut status: core::ffi::c_int = 0;
         // SAFETY: `status` is a valid out-pointer.
