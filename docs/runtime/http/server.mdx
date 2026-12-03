@@ -542,6 +542,45 @@ const server = Bun.serve({
 
 Returns `null` for closed requests or Unix domain sockets.
 
+### `server.writeEarlyHints(Request, headers)`
+
+Send an HTTP [`103 Early Hints`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/103) response before the final response. The browser can start to fetch the resources that the `Link` headers name while your handler still renders the page.
+
+```ts
+Bun.serve({
+  async fetch(req, server) {
+    server.writeEarlyHints(req, {
+      Link: "</app.css>; rel=preload; as=style, </app.js>; rel=modulepreload",
+    });
+
+    const html = await renderPage();
+    return new Response(html, {
+      headers: { "Content-Type": "text/html" },
+    });
+  },
+});
+```
+
+`headers` is a `Headers` object or anything that `new Headers()` accepts. Each call sends one `103` response, and a handler can call it more than once. It works in `fetch` and `routes` handlers, over HTTP/1.1, HTTP/2 and HTTP/3.
+
+- Over HTTP/1.1 the hints are sent before the call returns. Over HTTP/2 and HTTP/3 they are sent when the handler gives control back to the event loop: when it awaits something that is not ready yet, or when it returns.
+- `Content-Length`, `Transfer-Encoding` and the headers of one connection, such as `Connection`, `Keep-Alive` and `Upgrade`, are left out, because an interim response cannot have them.
+- Over HTTP/1.1 and HTTP/2, sending hints does not reset the idle timeout. Use [`server.timeout()`](#server-timeout-request-seconds) for a render that takes longer than `idleTimeout`.
+
+The method returns `true` when the hints were sent. It returns `false`, and sends nothing, when:
+
+- the response has started, or the request has ended or was aborted
+- the request is a WebSocket handshake that `server.upgrade()` can answer
+- the client uses HTTP/1.0, which has no interim responses
+- no header is left to send
+- the `Request` is not the object that a handler received for a request in progress: a clone, a `new Request()`, or the request that `server.fetch()` passes to the handler
+
+<Note>
+  Most browsers act on Early Hints only over HTTP/2 or later, and Chrome only on the first `103` response of a page
+  navigation (see the [Chromium documentation](https://github.com/chromium/chromium/blob/main/docs/early-hints.md)). Set
+  `http2: true` or `http3: true`, or run the server behind a proxy that forwards the hints.
+</Note>
+
 ---
 
 ## Server Metrics
@@ -755,6 +794,12 @@ interface Server extends Disposable {
    * @param seconds Timeout in seconds, 0 to disable
    */
   timeout(request: Request, seconds: number): void;
+
+  /**
+   * Send an HTTP 103 Early Hints response ahead of the final response.
+   * @returns false when nothing was sent: the response has started, the request has ended, or no header is left
+   */
+  writeEarlyHints(request: Request, headers: HeadersInit): boolean;
 
   /**
    * Keep process alive while server is running.
