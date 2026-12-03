@@ -2,10 +2,11 @@
 //! (including the AnyResponse dispatch arms) see the same surface regardless
 //! of transport.
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
 
 use crate::SocketAddress;
+use crate::quic::Header;
 use crate::response::{State, WriteResult};
 use crate::socket_context::BunSocketContextOptions;
 use crate::thunk;
@@ -144,6 +145,12 @@ impl Response {
     }
     pub(crate) fn write_informational(&mut self, _data: &[u8]) {
         // node:http (the only caller) never reaches HTTP/3; kept for AnyResponse dispatch parity.
+    }
+    pub(crate) fn write_interim(&mut self, status: u16, fields: &[Header]) -> bool {
+        // SAFETY: self is a live FFI handle; `fields` is valid for the call.
+        unsafe {
+            c::uws_h3_res_write_interim(self, c_uint::from(status), fields.as_ptr(), fields.len())
+        }
     }
     pub(crate) fn flush_headers(&mut self, immediate: bool) {
         c::uws_h3_res_flush_headers(self, immediate)
@@ -617,6 +624,12 @@ mod c {
             app: *mut App,
             hostname: *const c_char,
             opts: BunSocketContextOptions,
+        ) -> bool;
+        pub(super) fn uws_h3_res_write_interim(
+            res: *mut Response,
+            status: c_uint,
+            fields: *const Header,
+            count: usize,
         ) -> bool;
         pub(super) fn uws_h3_app_get(
             app: *mut App,

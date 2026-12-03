@@ -1150,6 +1150,59 @@ fn set_request_timeout<'a>(
     Ok(())
 }
 
+/// `server.writeEarlyHints(request, headers)`: a 103 response with `headers`, ahead of the final response.
+fn write_early_hints(
+    cx: &mut JsScope<'_>,
+    request: JsLocal<'_>,
+    headers: JsLocal<'_>,
+) -> JsResult<bool> {
+    let global = cx.global();
+    let Some(request) = request.as_class_ref::<Request>() else {
+        return Err(global
+            .throw_invalid_arguments(format_args!("writeEarlyHints() requires a Request object")));
+    };
+
+    let headers = headers.to_js();
+    // What `new Headers()` takes, with its checks: a name is a token, and a value has no CR, LF or NUL.
+    let (object, converted);
+    let headers: &FetchHeaders = if let Some(headers) = FetchHeaders::cast(&headers) {
+        object = headers;
+        &*object
+    } else if headers.is_object() {
+        converted = HeadersRef::create_from_js(global, headers)?;
+        let Some(converted) = &converted else {
+            return Ok(false);
+        };
+        converted
+    } else {
+        return Err(global.throw_invalid_arguments(format_args!(
+            "writeEarlyHints() requires a Headers object, an object or an array of pairs"
+        )));
+    };
+
+    let Some((count, bytes_len)) = headers.count() else {
+        return Err(global.throw_invalid_arguments(format_args!(
+            "writeEarlyHints(): the headers are too large"
+        )));
+    };
+    if count == 0 {
+        return Ok(false);
+    }
+    let mut names = vec![bun_core::StringPointer::default(); count as usize];
+    let mut values = names.clone();
+    let mut bytes = vec![0; bytes_len as usize];
+    headers.copy_to(&mut names, &mut values, &mut bytes);
+    let text = |at: &bun_core::StringPointer| &bytes[at.offset as usize..][..at.length as usize];
+    let fields: Vec<uws::quic::Header> = names
+        .iter()
+        .zip(&values)
+        .map(|(name, value)| uws::quic::Header::init(text(name), text(value), None))
+        .collect();
+
+    // Read here, because the conversion above ran JavaScript that can have answered the request.
+    Ok(request.request_context.get().write_early_hints(&fields))
+}
+
 impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     /// Returns:
     /// - .ready if no plugin has to be loaded
@@ -1256,6 +1309,15 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         seconds: JsLocal<'a>,
     ) -> bindgen::Result<'a, ()> {
         set_request_timeout(heap, request, seconds)
+    }
+
+    pub(crate) fn write_early_hints(
+        &self,
+        cx: &mut JsScope<'_>,
+        request: JsLocal<'_>,
+        headers: JsLocal<'_>,
+    ) -> JsResult<bool> {
+        write_early_hints(cx, request, headers)
     }
 
     pub(crate) fn upgrade(

@@ -8,7 +8,9 @@
 #include "Utilities.h"
 
 #include <charconv>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace uWS {
@@ -69,6 +71,29 @@ struct Http3Response {
     Http3Response *writeContinue() {
         us_quic_stream_send_informational((us_quic_stream_t *) this, "100");
         return this;
+    }
+
+    /* A 1xx response with fields. Returns false, and sends nothing, when the final response has begun, when
+     * `fields` has none that such a response can have, and when the stream does not take the block. */
+    bool writeInterim(unsigned status, std::span<const us_quic_header_t> fields) {
+        Http3ResponseData *d = getHttpResponseData();
+        const uint8_t begun = Http3ResponseData::HTTP_STATUS_CALLED | Http3ResponseData::HTTP_WRITE_CALLED | Http3ResponseData::HTTP_END_CALLED;
+        if ((d->state & begun) || !(d->state & Http3ResponseData::HTTP_RESPONSE_PENDING)) return false;
+
+        /* Nothing is buffered before the status of the final response. */
+        const char code[3] = {(char) ('0' + status / 100 % 10), (char) ('0' + status / 10 % 10), (char) ('0' + status % 10)};
+        appendHeader(d, ":status", {code, sizeof(code)});
+        for (const us_quic_header_t &field : fields) {
+            std::string_view name{field.name, field.name_len}, value{field.value, field.value_len};
+            if (isExcludedFromInterimResponse(name, value)) continue;
+            appendHeader(d, name, value);
+        }
+        if (d->hdrs.size() == 1 && !fields.empty()) {
+            d->hdrBuf.shrink(0);
+            d->hdrs.shrink(0);
+            return false;
+        }
+        return sendInterim(d);
     }
 
     void flushHeaders(bool /*immediately*/ = false) {
@@ -214,6 +239,7 @@ struct Http3Response {
     /* Called from Http3Context's on_stream_writable. */
     bool drain() {
         Http3ResponseData *d = getHttpResponseData();
+        if (d->heldInterim && !sendHeldInterim(d)) return false;
         if (d->headersDeferred) {
             d->headersDeferred = false;
             sendBufferedHeaders(d, false);
@@ -247,7 +273,78 @@ private:
         d->appendHeader(name.data(), (unsigned) name.size(), value.data(), (unsigned) value.size());
     }
 
+    /* Sends the 1xx block in hdrBuf/hdrs, or holds it behind the blocks that wait. False if the stream did not
+     * take it, and is reset. */
+    bool sendInterim(Http3ResponseData *d) {
+        bool taken = true;
+        if (d->heldInterim) {
+            d->heldInterim->append(Http3ResponseData::HeldInterim{d->hdrBuf.span(), d->hdrs.span()});
+        } else {
+            const char *base = d->hdrBuf.span().data();
+            for (auto &h : d->hdrs) {
+                h.name = base + (uintptr_t) h.name;
+                h.value = base + (uintptr_t) h.value;
+            }
+            int r = us_quic_stream_send_headers((us_quic_stream_t *) this,
+                d->hdrs.mutableSpan().data(), (unsigned) d->hdrs.size(), 0);
+            if (r == US_QUIC_SEND_HEADERS_RETRY) {
+                for (auto &h : d->hdrs) {
+                    h.name = (const char *) (uintptr_t) (h.name - base);
+                    h.value = (const char *) (uintptr_t) (h.value - base);
+                }
+                d->heldInterim = std::make_unique<WTF::Vector<Http3ResponseData::HeldInterim>>();
+                d->heldInterim->append(Http3ResponseData::HeldInterim{d->hdrBuf.span(), d->hdrs.span()});
+                wantWrite();
+            } else if (r != 0) {
+                taken = false;
+            }
+        }
+        d->hdrBuf.shrink(0);
+        d->hdrs.shrink(0);
+        if (!taken) failStream();
+        return taken;
+    }
+
+    /* False while lsquic still refuses a block, and some of the held ones are left. */
+    bool sendHeldInterim(Http3ResponseData *d) {
+        WTF::Vector<Http3ResponseData::HeldInterim> &held = *d->heldInterim;
+        size_t taken = 0;
+        for (; taken < held.size(); taken++) {
+            Http3ResponseData::HeldInterim &block = held[taken];
+            const char *base = block.bytes.span().data();
+            WTF::Vector<us_quic_header_t, 16> fields(block.fields.span());
+            for (auto &h : fields) {
+                h.name = base + (uintptr_t) h.name;
+                h.value = base + (uintptr_t) h.value;
+            }
+            int r = us_quic_stream_send_headers((us_quic_stream_t *) this,
+                fields.mutableSpan().data(), (unsigned) fields.size(), 0);
+            if (r == US_QUIC_SEND_HEADERS_RETRY) break;
+            if (r != 0) {
+                d->heldInterim = nullptr;
+                d->headersDeferred = false;
+                d->hdrBuf.shrink(0);
+                d->hdrs.shrink(0);
+                failStream();
+                return true;
+            }
+        }
+        if (taken == held.size()) {
+            d->heldInterim = nullptr;
+            return true;
+        }
+        if (taken != 0) held.removeAt(0, taken);
+        return false;
+    }
+
     void sendBufferedHeaders(Http3ResponseData *d, bool endStream) {
+        if (d->heldInterim) {
+            /* Behind the 1xx blocks that wait: drain() sends it after them. */
+            d->headersDeferred = true;
+            if (endStream) d->endAfterDrain = true;
+            wantWrite();
+            return;
+        }
         const char *base = d->hdrBuf.span().data();
         for (auto &h : d->hdrs) {
             h.name = base + (uintptr_t) h.name;

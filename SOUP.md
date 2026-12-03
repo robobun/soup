@@ -15982,6 +15982,203 @@ events), `src/runtime/cli/test/GlobalSetup.rs` (`spawn_host` and `SpawnedHost`, 
 `completions/bun-cli.json`, `test/cli/test/bun-test.test.ts`,
 `test/integration/bun-types/fixture/test.ts`.
 
+### 2026-12-03: `server.writeEarlyHints()`, a `103 Early Hints` response from `Bun.serve`, over HTTP/1.1, HTTP/2 and HTTP/3
+
+A page needs its stylesheet, its scripts and its fonts, and the server knows which ones before it
+has rendered the page. A `103 Early Hints` response (RFC 8297) tells the browser at once, with
+`Link` headers, so that it fetches them while the server still works on the `200`. `Bun.serve`
+could not send one. oven-sh/bun#8690 asks for it since February 2024 (14 thumbs up), and a
+maintainer answered there: "This is something we could implement, but we'd need to think of an API
+design for it." A comment of November 2026 says that every Nuxt app on Nitro's `bun` preset loses
+`experimental.writeEarlyHints` for this reason. Upstream's `node:http` sends a 103 by now
+(`res.writeEarlyHints()`), but only over HTTP/1.1, and browsers act on hints over HTTP/2 and
+HTTP/3 ([MDN](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/103): "Most
+browsers limit support to HTTP/2 or later"). `Bun.serve` has all three transports. Now:
+
+```ts
+Bun.serve({
+  tls,
+  http2: true,
+  http3: true,
+  async fetch(req, server) {
+    server.writeEarlyHints(req, {
+      Link: "</app.css>; rel=preload; as=style, </app.js>; rel=modulepreload",
+    });
+
+    const html = await renderPage(); // the browser fetches app.css and app.js meanwhile
+    return new Response(html, { headers: { "Content-Type": "text/html" } });
+  },
+});
+```
+
+What it is:
+
+- `server.writeEarlyHints(request, headers)` is a method of the server, next to
+  `server.timeout(request, seconds)` and `server.requestIP(request)`, and it works in `fetch` and
+  in `routes` handlers. `headers` is a `Headers` object or what `new Headers()` takes: a record or
+  an array of pairs. It is converted with the checks of `new Headers()`, so a name that is no token
+  and a value with a CR, an LF or a NUL throw a `TypeError` and nothing is sent. What is not a
+  `Request`, and what is no object for the headers, is a `TypeError` too.
+- Every call sends one 103 response with the given headers, and a handler can call it more than
+  once. The responses arrive in call order, ahead of the final response.
+- It returns `true` when the hints were handed to the connection. It returns `false`, and sends
+  nothing, when there is nothing to send them on: the response has started, the request has ended
+  or was aborted, the request is a WebSocket handshake that `server.upgrade()` can answer (which
+  it still does), the client speaks HTTP/1.0 (which has no 1xx responses, RFC 9110 section 15.2),
+  no header is left to send, or the `Request` is not the object that a handler got for a request
+  in progress (a clone, a `new Request()`, the request of `server.fetch()`). Like
+  `server.timeout()`, it does not ask which server the request came to.
+- Headers that a 1xx response cannot have are left out: `Content-Length`, `Transfer-Encoding`, and
+  the headers of one connection (`Connection`, `Keep-Alive`, `Upgrade`, `Proxy-Connection`, and
+  `TE` unless it is `trailers`). A call whose headers are all of that kind returns `false`.
+- When it leaves. Over HTTP/1.1 the 103 is on its way before the call returns, also in the
+  synchronous part of a handler, where Bun otherwise collects what a handler writes until the
+  handler returns. Over HTTP/2 and HTTP/3 it leaves when the handler gives control back to the
+  event loop (it awaits something that is not ready, or it returns), which is when those
+  transports write anything.
+- A request that sends no hints pays nothing for it. No field was added to the request or to its
+  context, and the request path of HTTP/1.1 and HTTP/2 has no new branch. The HTTP/3 response has
+  one more pointer, and tests it where it writes.
+
+The shape was the open question, so a design review weighed six of them before any code was
+written. It picked the method on the server, with the signature of oven-sh/bun#36934 (rayriffy,
+August 2026, closed by the stale sweep with no comment of a maintainer), and under it a transport
+layer that #36934 did not have. The other shapes:
+
+- The `async *fetch` handler that the issue sketches (`yield new Response(null, { status: 103 })`).
+  `new Response()` with a status of 103 is a `RangeError` in the Fetch standard and in Bun. A
+  generator also cannot be called from code that the handler calls, such as the adapter of a
+  framework, and every request behind such an adapter would pay for the generator.
+- #36934 as it was built. It writes the 103 as HTTP/1.1 text through the call that `node:http`
+  uses. That call does nothing on HTTP/2 and HTTP/3, so no 103 would leave on the two transports
+  where browsers use the hints.
+- A 103 that the server makes by itself from the `Link` headers of the response: by then the
+  render is over. A method on the request, and a general `writeInformation()`: nobody asked, and
+  the function below takes any status, so each is a small step later.
+
+How it is built:
+
+- One function per transport writes a 1xx response from a status and a list of fields:
+  `HttpResponse::writeInterim` (HTTP/1.1), `Http2Response::writeInterim` and
+  `Http3Response::writeInterim`. Each refuses when the final response has begun, and leaves out
+  the fields above through one shared predicate. On HTTP/2 the automatic `100 Continue` goes
+  through the same function, with the four bytes `08 82 08 01` it had in its HEADERS frame (a test
+  holds them), and `Http2Connection::writeInformational`, which could send a status and nothing
+  else, is gone. On HTTP/1.1 and HTTP/3 the automatic 100 is upstream's code.
+- HTTP/1.1 writes the block with one write and then sends what is corked for the socket
+  (`AsyncSocket::sendCorked`, which upstream has). HTTP/2 puts `:status` and the fields through
+  the frame loop of the final header block, which is a function of its own now
+  (`Http2Connection::writeFieldBlock`), so a long list goes on in CONTINUATION frames.
+- HTTP/3. lsquic takes one header block at a time, and it holds the first block of a new
+  connection back until it can write it. Until then it refuses the next block. Upstream tells that
+  case apart since oven-sh/bun#46528 (`US_QUIC_SEND_HEADERS_RETRY`, from lsquic's `EAGAIN`) and
+  defers the block of a final response that comes behind the automatic 100
+  (`Http3ResponseData::headersDeferred`). A 1xx block that is refused is kept in a queue in front
+  of that block (`Http3ResponseData::heldInterim`). While the queue holds a block, the block of
+  the final response is deferred behind it, the body waits where backpressure waits and the end of
+  the stream waits with it, and `drain()` sends the 1xx blocks first when the stream is writable.
+  Until the rebase of 2026-12-05 this commit carried the whole mechanism, for the final response
+  too: a response behind the automatic 100 on a new connection was lost upstream at the time.
+- In Rust, `uws::AnyResponse::write_interim(status, fields)` has a real arm for each transport.
+  `RequestContext::write_early_hints` is the gate of the server (ended, aborted, status written,
+  WebSocket handshake), and one `dispatch!` of `AnyRequestContext` reaches the eight kinds of
+  request context. The method itself is one function for the four server classes.
+
+Tests, 40 in the files of the three transports:
+
+- `serve.test.ts` (13): over TCP and over TLS, a `fetch` and a `routes` handler, two calls in
+  order with a turn of the event loop between them, `HEAD`, the order 100, 103, 200 for a request
+  with `Expect`, the fields that are left out, a list longer than the buffer on the stack, every
+  case that returns `false`, the `TypeError`s, and `fetch()` as the client. In one test the client
+  is a worker thread, and the handler blocks the thread of the server after the call
+  (`Atomics.wait`) until the client has read a complete response. It passes only if the hints
+  leave before the handler returns. With the flush taken out of the build it fails, over TCP and
+  over TLS.
+- `serve-http2.test.ts` (10, over TLS and in cleartext): the 103 as `node:http2` reports it, the
+  frames as a raw client sees them (HEADERS without END_STREAM, then the response), a list of 48
+  fields in HEADERS and CONTINUATION frames, and the bytes of the automatic 100 on two requests of
+  one connection. In one test the handler waits for the test, which waits for the 103.
+- `serve-http3.test.ts` (17, with `node:quic` as the client, on a connection after its handshake
+  and on the first request of a connection): the same waiting test, the order of several calls,
+  100 then 103 then the response in one turn, a response behind the automatic 100 alone, and a
+  response in the turn of the hints with a body of 700 KB, with no body, and with a body that a
+  direct stream writes in pieces.
+- On the released 1.4.3, 37 of the 40 fail. The three that pass do not call the method: the two
+  that hold the bytes of the automatic 100 on HTTP/2, and the response behind an automatic 100 on
+  an HTTP/3 connection after its handshake. The same test on the first request of a connection is
+  the repro of the upstream defect, and times out there.
+- On the debug build all 40 pass, and so do the files around them: `serve.test.ts` (351 of 353,
+  one skipped; "should use correct error when using a root range port" fails because this
+  container runs as root, with the released binary too), `serve-http2.test.ts` (103),
+  `serve-http2-protocol.test.ts` (220), `serve-http3.test.ts` (103), `serve-protocols.test.ts`
+  (20), `bun-server.test.ts` (86), `bun-serve-compress.test.ts` (22), `websocket-server.test.ts`
+  (237), `node-http.test.ts` (331), Node's eleven test files about 1xx responses
+  (`test-http-early-hints.js`, `test-http-write-information.js`, the `test-http2-compat-write-*`
+  files, `test-quic-h3-informational-headers.mjs` and the others),
+  `early-hints-crlf-injection.test.ts` (4), the type test (29 of 30: the one about bindgen schemas
+  needs `vendor/WebKit`, as on the days before) and the source lints (233, with the released
+  binary, as the fork's workflow runs them). `cargo clippy` has nothing to say about
+  `bun_uws_sys` and `bun_runtime`, and `cargo check` of the two passes for
+  `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`.
+
+Four readers went over the finished diff: one for HTTP/3, one for HTTP/1.1 and HTTP/2, one for the
+Rust half, one for the tests, the types and the docs. None of them could run anything, so each
+point was checked here before it was taken. They found nothing that loses or reorders bytes. Taken
+from their lists: when lsquic refused the first of the held blocks again, the queue was handed to
+a `removeAt` of zero elements, which WTF's vector answers by moving every element onto itself (not
+reachable as lsquic calls back today, and guarded now); the method returned `true` for an HTTP/1.1
+socket that had closed inside the handler before the abort handler was armed (it asks
+`is_closed()` now, as `on_response` does; no test reaches that state); the docs said that hints do
+not reset the idle timeout, which holds for HTTP/1.1 and HTTP/2 only, and that the request has to
+be one of this server, which nothing checks; and the HTTP/3 test of the bodies compared lengths
+where it now compares bytes.
+
+Not done, and known:
+
+- `node:http` is as it was. `res.writeEarlyHints()` in the synchronous part of a handler still
+  leaves with the final response, and a 103 still carries `Content-Length` or `Connection` if it
+  is given them, as in Node.
+- No hints by themselves for a static route or an HTML import, which could know their assets.
+- Chrome acts on the first 103 of a navigation only, and not over HTTP/1.1 (Chromium's
+  `docs/early-hints.md`). The method sends what it is given.
+- Frameworks have to call it. Nitro's `bun` preset, Hono and Elysia know nothing of the method.
+- Not measured: the size of the binary, the machine code of the request path, and the allocations
+  of a call (four vectors by reading, next to what `new Headers()` allocates for a plain object).
+  The review asked for the three, from release builds of both trees, and no release build was
+  made.
+- The C++ was compiled for Linux x64 only. It is in headers that every platform builds.
+- The AOT table of built-ins has a row for the method (`serverMembers` in `globals.builtins.ts`,
+  shaped like the row of `upgrade`). The tests of that table need `vendor/WebKit`, which this
+  container does not have, so the row is checked by the build alone.
+
+Rebase notes. Upstream had 24 new commits. One of them, oven-sh/bun#49603 ("Faster zlib, Brotli
+and zstd; remove the second inflater"), moved the one-shot DEFLATE compressor from `bun_deflate`
+to `bun_zlib::one_shot`, where a `Container` takes the place of `Format`. All 93 patches are on
+top of oven-sh/bun eb788fcfea, and nothing is dropped. Three patches had conflicts: a comment next
+to `us_loop_idle_time` in `libusockets.h` (`performance.eventLoopUtilization()`), the level of an
+archive in `Archive.rs` (zip in `Bun.Archive`, whose `deflate_raw` and `deflate_zip` use
+`bun_zlib::one_shot::Compressor` now), and the list of Highway files in
+`scripts/build/unified.ts` (BLAKE3). Two more merged cleanly and did not compile: response
+compression for `Bun.serve` called `bun_deflate::compress_to_vec`, and
+`Bun.write(destination, archive)` called `tar::gzip::starts_like_header`, which upstream made
+private to its crate when it removed the last caller outside of it. It is public again. One test
+of the zip patch leaned on the old compressor: it expected level 12 to make a smaller zip than
+level 1 out of one phrase repeated 5000 times, and the new compressor makes the same size at every
+level. It compresses its own source file now, as upstream's test of the gzip level does since the
+same commit. After the rebase: the debug build on Linux, and on it `archive.test.ts` (304, 5
+skipped), `bun-serve-compress.test.ts` (22), `bun-cryptohasher.test.ts` (154),
+`perf_hooks.test.ts` (29), `static-server.test.ts` (10), the image snapshot tests (9) and the
+BLAKE3 case of `simd-baseline.test.ts`. In `test/internal/source-lints/` two lints still run out
+of their 5 seconds in the debug build, as on the days before.
+
+Files: `packages/bun-uws/src/HttpResponse.h`, `Http2Context.h`, `Http3Response.h`,
+`Http3ResponseData.h`, `Utilities.h`, `src/uws_sys/Response.rs`, `h2.rs`, `h3.rs`,
+`libuwsockets.cpp`, `libuwsockets_h2.cpp`, `libuwsockets_h3.cpp`,
+`src/runtime/server/server.bind.ts`, `server_body.rs`, `AnyRequestContext.rs`,
+`RequestContext.rs`, `src/codegen/builtins/host/globals.builtins.ts`, `packages/bun-types/serve.d.ts`,
+`docs/runtime/http/server.mdx`, `test/js/bun/http/serve.test.ts`, `serve-http2.test.ts`,
+`serve-http2-fixture.ts`, `serve-http3.test.ts`, `test/integration/bun-types/fixture/serve.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

@@ -444,6 +444,130 @@ for (const secure of [true, false]) {
       raw.close();
     });
 
+    describe("server.writeEarlyHints", () => {
+      const link = "</app.css>; rel=preload; as=style";
+
+      /** The 1xx responses that node:http2 reports for a request, and the response. */
+      function withInterim(path: string) {
+        const { promise, resolve, reject } = Promise.withResolvers<{
+          interim: object[];
+          status: number;
+          body: string;
+        }>();
+        const interim: object[] = [];
+        const req = session.request({ ":path": path });
+        let status = 0;
+        let body = "";
+        req.on("headers", headers => interim.push(Object.fromEntries(Object.entries(headers))));
+        req.on("response", headers => (status = Number(headers[":status"])));
+        req.on("data", chunk => (body += chunk));
+        req.on("end", () => resolve({ interim, status, body }));
+        req.on("error", reject);
+        return promise;
+      }
+
+      test("every call is a 103 of its own ahead of the response, without the fields of a connection", async () => {
+        expect({
+          once: await withInterim("/early-hints"),
+          twice: await withInterim("/early-hints?again"),
+        }).toEqual({
+          once: { interim: [{ ":status": 103, link, "x-trace": "1" }], status: 200, body: "[true]" },
+          twice: {
+            interim: [
+              { ":status": 103, link, "x-trace": "1" },
+              { ":status": 103, link: "</app.js>; rel=modulepreload" },
+            ],
+            status: 200,
+            body: "[true,true]",
+          },
+        });
+      });
+
+      // The handler waits for the test, and the test waits for the 103.
+      test("the 103 arrives while the handler still waits for what it renders", async () => {
+        const rendered = Promise.withResolvers<void>();
+        await using server = Bun.serve({
+          port: 0,
+          http2: true,
+          tls: secure ? tlsCert : undefined,
+          async fetch(req, server) {
+            server.writeEarlyHints(req, { Link: link });
+            await rendered.promise;
+            return new Response("rendered");
+          },
+        });
+        const own = await connectH2(server.port!, secure);
+        const hinted = Promise.withResolvers<object>();
+        const response = Promise.withResolvers<string>();
+        const req = own.request({ ":path": "/" });
+        let body = "";
+        req.on("headers", headers => hinted.resolve(Object.fromEntries(Object.entries(headers))));
+        req.on("data", chunk => (body += chunk));
+        req.on("end", () => response.resolve(body));
+        req.on("error", error => (hinted.reject(error), response.reject(error)));
+        expect(await hinted.promise).toEqual({ ":status": 103, link });
+        rendered.resolve();
+        expect(await response.promise).toBe("rendered");
+        own.close();
+      });
+
+      test("the 103 is a HEADERS frame that does not end the stream", async () => {
+        const raw = await RawH2.connect(fx.port, secure);
+        await raw.waitFor(f => f.type === T.SETTINGS);
+        raw.headers(1, baseHeaders("/early-hints"));
+        expect((await raw.body(1)).toString()).toBe("[true]");
+        const blocks = raw.frames.filter(f => f.streamId === 1 && f.type === T.HEADERS);
+        expect(blocks.map(f => [decodeStatus(f.payload), f.flags])).toEqual([
+          [103, F.END_HEADERS],
+          [200, F.END_HEADERS],
+        ]);
+        raw.close();
+      });
+
+      test("hints that do not fit one frame go on in CONTINUATION frames", async () => {
+        const decoded = await withInterim("/early-hints-long");
+        const fields = Object.fromEntries(
+          Array.from({ length: 48 }, (_, i) => ["x-hint-" + i, Buffer.alloc(600, `${i}-0123456789abcdef-`).toString()]),
+        );
+        expect(decoded).toEqual({ interim: [{ ":status": 103, ...fields }], status: 200, body: "true" });
+
+        const raw = await RawH2.connect(fx.port, secure);
+        await raw.waitFor(f => f.type === T.SETTINGS);
+        raw.headers(1, baseHeaders("/early-hints-long"));
+        await raw.body(1);
+        const blocks = raw.frames.filter(f => f.streamId === 1 && f.type !== T.DATA);
+        // The last frame is the response. The frames before it are the one block of the 103.
+        const interim = blocks.slice(0, -1);
+        expect(interim.length).toBeGreaterThan(1);
+        expect({
+          types: interim.map(f => f.type),
+          flags: interim.map(f => f.flags),
+          full: interim.slice(0, -1).every(f => f.payload.length === 16384),
+          response: [blocks.at(-1)!.type, blocks.at(-1)!.flags, decodeStatus(blocks.at(-1)!.payload)],
+        }).toEqual({
+          types: [T.HEADERS, ...interim.slice(1).map(() => T.CONTINUATION)],
+          flags: [...interim.slice(1).map(() => 0), F.END_HEADERS],
+          full: true,
+          response: [T.HEADERS, F.END_HEADERS, 200],
+        });
+        raw.close();
+      });
+
+      test("the automatic 100 Continue is the same four bytes on every request of a connection", async () => {
+        const raw = await RawH2.connect(fx.port, secure);
+        await raw.waitFor(f => f.type === T.SETTINGS);
+        const interim: string[] = [];
+        for (const id of [1, 3]) {
+          raw.headers(id, [...baseHeaders("/echo", "POST"), ["expect", "100-continue"]], F.END_HEADERS);
+          interim.push((await raw.waitFor(f => f.type === T.HEADERS && f.streamId === id)).payload.toString("hex"));
+          raw.write(frame(T.DATA, F.END_STREAM, id, Buffer.from("x")));
+          await raw.body(id);
+        }
+        expect(interim).toEqual(["08820801", "08820801"]);
+        raw.close();
+      });
+    });
+
     test("server.requestIP works", async () => {
       const res = await request(session, { ":path": "/ip" });
       const ip = JSON.parse(res.body.toString());

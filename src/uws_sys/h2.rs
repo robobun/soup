@@ -3,10 +3,11 @@
 //! regardless of transport. Requests are [`crate::h3::Request`]: both
 //! transports hand C++ the same decoded header list.
 
-use core::ffi::c_void;
+use core::ffi::{c_uint, c_void};
 use core::ptr;
 
 use crate::SocketAddress;
+use crate::quic::Header;
 use crate::response::{State, WriteResult};
 use crate::thunk;
 use crate::{AnyRequest, AnyResponse};
@@ -77,6 +78,12 @@ impl Response {
     }
     pub(crate) fn write_informational(&mut self, _data: &[u8]) {
         // node:http (the only caller) never reaches HTTP/2; kept for AnyResponse dispatch parity.
+    }
+    pub(crate) fn write_interim(&mut self, status: u16, fields: &[Header]) -> bool {
+        // SAFETY: self is a live FFI handle; `fields` is valid for the call.
+        unsafe {
+            c::uws_h2_res_write_interim(self, c_uint::from(status), fields.as_ptr(), fields.len())
+        }
     }
     pub(crate) fn flush_headers(&mut self, immediate: bool) {
         c::uws_h2_res_flush_headers(self, immediate)
@@ -513,6 +520,12 @@ mod c {
         );
         pub(super) safe fn uws_h2_app_drain(app: &mut App) -> bool;
         pub(super) safe fn uws_h2_app_clear_routes(app: &mut App);
+        pub(super) fn uws_h2_res_write_interim(
+            res: *mut Response,
+            status: c_uint,
+            fields: *const Header,
+            count: usize,
+        ) -> bool;
         pub(super) fn uws_h2_app_get(
             app: *mut App,
             p: *const u8,

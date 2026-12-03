@@ -145,6 +145,24 @@ Bun.serve({
 });
 
 Bun.serve({
+  routes: {
+    "/page/:id": (req, server) => {
+      expectType(server.writeEarlyHints(req, { Link: "</app.css>; rel=preload; as=style" })).is<boolean>();
+      return new Response(req.params.id);
+    },
+  },
+  fetch(req, server) {
+    server.writeEarlyHints(req, new Headers({ Link: "</app.js>; rel=modulepreload" }));
+    server.writeEarlyHints(req, [["Link", "<https://cdn.example>; rel=preconnect"]]);
+    // @ts-expect-error
+    server.writeEarlyHints(req);
+    // @ts-expect-error
+    server.writeEarlyHints({ Link: "</app.css>; rel=preload; as=style" });
+    return new Response("hello");
+  },
+});
+
+Bun.serve({
   tls: [
     { key: "key", cert: "cert", ca: "ca", requestCert: true, crl: Bun.file("crl.pem") },
     { serverName: "a.example.com", key: "key", cert: "cert", crl: "crl" },

@@ -10,10 +10,11 @@
 //! - Offers safe casting between Rust and C representations
 //! - Maintains zero-cost abstractions over the underlying µWebSockets API
 
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_int, c_uint, c_void};
 
 use bun_http1::request::RequestParser;
 
+use crate::quic::Header;
 use crate::thunk;
 use crate::thunk::OpaqueHandle;
 use crate::{WebSocketUpgradeContext, us_socket_t};
@@ -215,6 +216,20 @@ impl<const SSL: bool> Response<SSL> {
                 self.downcast(),
                 data.as_ptr(),
                 data.len(),
+            )
+        }
+    }
+
+    pub(crate) fn write_interim(&mut self, status: u16, fields: &[Header]) -> bool {
+        // SAFETY: self is a live opaque uws_res handle owned by uWS; `fields` is valid for the call.
+        unsafe {
+            c::uws_res_write_interim(
+                Self::ssl_flag(),
+                self.downcast(),
+                c_uint::from(status),
+                fields.as_ptr(),
+                fields.len(),
+                true,
             )
         }
     }
@@ -749,6 +764,15 @@ impl AnyResponse {
         any_dispatch!(self, |r| r.write_informational(data))
     }
 
+    /// Sends a 1xx response: `status` and `fields`, without those that such a response cannot have. On HTTP/1.1 it
+    /// leaves before this returns. On HTTP/2 and HTTP/3 it leaves when the caller yields to the event loop.
+    ///
+    /// `false` if nothing was sent: the final response has begun, the client is HTTP/1.0, the stream is closed, or
+    /// no field of a list that is not empty was left.
+    pub fn write_interim(self, status: u16, fields: &[Header]) -> bool {
+        any_dispatch!(self, |r| r.write_interim(status, fields))
+    }
+
     pub fn state(self) -> State {
         any_dispatch!(self, |r| r.state())
     }
@@ -1208,6 +1232,14 @@ pub mod c {
         pub(crate) safe fn uws_res_pause(ssl: i32, res: &mut uws_res);
         pub(crate) safe fn uws_res_resume(ssl: i32, res: &mut uws_res);
         pub(crate) safe fn uws_res_is_paused(ssl: i32, res: &mut uws_res) -> bool;
+        pub(crate) fn uws_res_write_interim(
+            ssl: i32,
+            res: *mut uws_res,
+            status: c_uint,
+            fields: *const Header,
+            count: usize,
+            flush: bool,
+        ) -> bool;
         pub(crate) fn uws_res_write_informational(
             ssl: i32,
             res: *mut uws_res,

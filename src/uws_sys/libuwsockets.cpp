@@ -680,6 +680,23 @@ extern "C"
     });
   }
 
+  bool uws_res_write_interim(int ssl, uws_res_r res, unsigned status,
+                             const us_quic_header_t *fields, size_t count,
+                             bool flush)
+  {
+    const uWS::InterimFlush when = flush ? uWS::InterimFlush::Now : uWS::InterimFlush::No;
+    if (ssl)
+    {
+      uWS::HttpResponse<true> *uwsRes = (uWS::HttpResponse<true> *)res;
+      return uwsRes->writeInterim(status, {fields, count}, when);
+    }
+    else
+    {
+      uWS::HttpResponse<false> *uwsRes = (uWS::HttpResponse<false> *)res;
+      return uwsRes->writeInterim(status, {fields, count}, when);
+    }
+  }
+
   void uws_res_write_informational(int ssl, uws_res_r res, const char *data,
                                    size_t length)
   {

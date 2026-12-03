@@ -119,6 +119,10 @@ void uws_h2_res_end_without_body(uws_h2_res_t* res)
 void uws_h2_res_grow_request_window(uws_h2_res_t* res) { ((uWS::Http2Response*)res)->growReceiveWindow(); }
 void uws_h2_res_pause(uws_h2_res_t* res) { ((Http2Response*)res)->pause(); }
 void uws_h2_res_resume(uws_h2_res_t* res) { ((Http2Response*)res)->resume(); }
+bool uws_h2_res_write_interim(uws_h2_res_t* res, unsigned status, const us_quic_header_t* fields, size_t count)
+{
+    return ((Http2Response*)res)->writeInterim(status, { fields, count });
+}
 
 void uws_h2_res_write_status(uws_h2_res_t* res, const char* status, size_t length)
 {

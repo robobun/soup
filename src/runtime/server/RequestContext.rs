@@ -4195,6 +4195,20 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         })
     }
 
+    /// For `server.writeEarlyHints()`. `false` if no 103 response was sent: the request is finished or aborted, its
+    /// response has begun, it is a WebSocket handshake, or `AnyResponse::write_interim` sent none.
+    pub(crate) fn write_early_hints(&self, fields: &[uws::quic::Header]) -> bool {
+        if self.is_aborted_or_ended()
+            || self.flags.has_written_status()
+            || !matches!(self.upgrade_context.get(), UpgradeState::None)
+        {
+            return false;
+        }
+        // A socket that closed inside the handler, before the abort handler was armed, takes nothing.
+        self.live_resp()
+            .is_some_and(|resp| !resp.is_closed() && resp.write_interim(103, fields))
+    }
+
     pub(crate) fn set_timeout(&self, seconds: c_uint) -> bool {
         if let Some(resp) = self.live_resp() {
             // SAFETY: FFI handle
