@@ -3439,6 +3439,333 @@ describe("server.requestIP", () => {
   });
 });
 
+describe("server.writeEarlyHints", () => {
+  const link = "</app.css>; rel=preload; as=style";
+  const hints = ["HTTP/1.1 103 Early Hints", `Link: ${link}`];
+
+  /** Sends `request` and reads until the server closes the connection. */
+  function exchange(server: Server<any>, request: string, secure = false): Promise<string> {
+    const { promise, resolve, reject } = Promise.withResolvers<string>();
+    const socket = secure
+      ? nodeTls.connect({ port: server.port!, host: "127.0.0.1", rejectUnauthorized: false })
+      : net.connect({ port: server.port!, host: "127.0.0.1" });
+    let text = "";
+    socket.on("data", chunk => (text += chunk.toString("latin1")));
+    socket.on("close", () => resolve(text));
+    socket.on("error", reject);
+    socket.on(secure ? "secureConnect" : "connect", () => socket.write(request));
+    return promise;
+  }
+  const get = (path: string, method = "GET") =>
+    `${method} ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`;
+
+  /** The lines of every 1xx response, the status line of the final response, and its content. */
+  function parse(text: string) {
+    const interim: string[][] = [];
+    for (;;) {
+      const end = text.indexOf("\r\n\r\n");
+      if (end === -1) return { interim, status: text, body: "" };
+      const lines = text.slice(0, end).split("\r\n");
+      text = text.slice(end + 4);
+      if (!lines[0].startsWith("HTTP/1.1 1")) return { interim, status: lines[0], body: text };
+      interim.push(lines);
+    }
+  }
+
+  describe.each([
+    ["TCP", false],
+    ["TLS", true],
+  ] as const)("over %s", (_transport, secure) => {
+    const transport = secure ? { tls } : {};
+
+    it("a fetch handler and a routes handler send the hints ahead of the response", async () => {
+      using server = Bun.serve({
+        port: 0,
+        ...transport,
+        routes: {
+          "/route": (req, server) => new Response("route " + server.writeEarlyHints(req, { Link: link })),
+        },
+        fetch: (req, server) => new Response("fetch " + server.writeEarlyHints(req, new Headers({ Link: link }))),
+      });
+      expect({
+        fetch: parse(await exchange(server, get("/"), secure)),
+        route: parse(await exchange(server, get("/route"), secure)),
+      }).toEqual({
+        fetch: { interim: [hints], status: "HTTP/1.1 200 OK", body: "fetch true" },
+        route: { interim: [hints], status: "HTTP/1.1 200 OK", body: "route true" },
+      });
+    });
+
+    it("every call is a response of its own, in call order, also after the handler has yielded", async () => {
+      using server = Bun.serve({
+        port: 0,
+        ...transport,
+        async fetch(req, server) {
+          const sent = [
+            server.writeEarlyHints(req, [
+              ["link", "</a.css>; rel=preload"],
+              ["x-trace", "1"],
+            ]),
+          ];
+          await new Promise(resolve => setImmediate(resolve));
+          sent.push(
+            server.writeEarlyHints(req, {
+              Link: ["</b.js>; rel=modulepreload", "<https://cdn.example>; rel=preconnect"] as any,
+            }),
+          );
+          return Response.json(sent);
+        },
+      });
+      expect(parse(await exchange(server, get("/"), secure))).toEqual({
+        interim: [
+          ["HTTP/1.1 103 Early Hints", "Link: </a.css>; rel=preload", "x-trace: 1"],
+          ["HTTP/1.1 103 Early Hints", "Link: </b.js>; rel=modulepreload,<https://cdn.example>; rel=preconnect"],
+        ],
+        status: "HTTP/1.1 200 OK",
+        body: "[true,true]",
+      });
+    });
+
+    // The client is on a thread of its own, and the handler blocks this thread until the client has read the hints.
+    it("the hints reach the client before the handler returns", async () => {
+      using dir = tempDir("early-hints-client", {
+        "client.js": `
+          const { workerData, parentPort } = require("node:worker_threads");
+          const connect = workerData.secure ? require("node:tls").connect : require("node:net").connect;
+          const first = new Int32Array(workerData.first);
+          let text = "";
+          const socket = connect({ port: workerData.port, host: "127.0.0.1", rejectUnauthorized: false }, () =>
+            socket.write(workerData.request),
+          );
+          socket.on("data", chunk => {
+            text += chunk.toString("latin1");
+            // The first response is complete: 1 if it is the hints.
+            if (Atomics.load(first, 0) === 0 && text.includes("\\r\\n\\r\\n")) {
+              Atomics.store(first, 0, text.startsWith("HTTP/1.1 103 ") ? 1 : 2);
+              Atomics.notify(first, 0);
+            }
+          });
+          socket.on("close", () => parentPort.postMessage(text));
+        `,
+      });
+      const first = new Int32Array(new SharedArrayBuffer(4));
+      using server = Bun.serve({
+        port: 0,
+        ...transport,
+        fetch(req, server) {
+          const sent = server.writeEarlyHints(req, { Link: link });
+          // The slow render. It ends when the client has a response, which cannot be the one that this returns.
+          const waited = Atomics.wait(first, 0, 0, 4000);
+          return new Response(`sent ${sent}, in time ${waited !== "timed-out"}, first ${Atomics.load(first, 0)}`);
+        },
+      });
+      const worker = new Worker(join(String(dir), "client.js"), {
+        workerData: { port: server.port, secure, first: first.buffer, request: get("/") },
+      });
+      const [text] = await once(worker, "message");
+      await worker.terminate();
+      expect(parse(text)).toEqual({
+        interim: [hints],
+        status: "HTTP/1.1 200 OK",
+        body: "sent true, in time true, first 1",
+      });
+    });
+  });
+
+  it("HEAD has them too, and they come behind the 100 Continue of an Expect", async () => {
+    using server = Bun.serve({
+      port: 0,
+      async fetch(req, server) {
+        server.writeEarlyHints(req, { Link: link });
+        return new Response(await req.text());
+      },
+    });
+    const post =
+      "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi";
+    expect({
+      head: parse(await exchange(server, get("/", "HEAD"))),
+      expect: parse(await exchange(server, post)),
+    }).toEqual({
+      head: { interim: [hints], status: "HTTP/1.1 200 OK", body: "" },
+      expect: { interim: [["HTTP/1.1 100 Continue"], hints], status: "HTTP/1.1 200 OK", body: "hi" },
+    });
+  });
+
+  it("leaves out the fields that a 1xx response cannot have", async () => {
+    const long = Array.from({ length: 40 }, (_, i) => `</chunk-${i}-${Buffer.alloc(64, "x")}.js>; rel=modulepreload`);
+    using server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        const { pathname } = new URL(req.url);
+        const framing = { "Content-Length": "5", "Transfer-Encoding": "chunked" };
+        const connection = {
+          Connection: "close",
+          "Keep-Alive": "timeout=5",
+          Upgrade: "h2c",
+          "Proxy-Connection": "close",
+        };
+        if (pathname === "/none")
+          return new Response(String(server.writeEarlyHints(req, { ...framing, ...connection })));
+        if (pathname === "/long") return new Response(String(server.writeEarlyHints(req, { Link: long.join(", ") })));
+        return new Response(
+          String(server.writeEarlyHints(req, { ...framing, Link: link, ...connection, TE: "trailers" })),
+        );
+      },
+    });
+    expect({
+      some: parse(await exchange(server, get("/some"))),
+      none: parse(await exchange(server, get("/none"))),
+      long: parse(await exchange(server, get("/long"))),
+    }).toEqual({
+      some: { interim: [[...hints, "TE: trailers"]], status: "HTTP/1.1 200 OK", body: "true" },
+      none: { interim: [], status: "HTTP/1.1 200 OK", body: "false" },
+      long: {
+        interim: [["HTTP/1.1 103 Early Hints", `Link: ${long.join(", ")}`]],
+        status: "HTTP/1.1 200 OK",
+        body: "true",
+      },
+    });
+  });
+
+  it("returns false and sends nothing when there is nothing to send them on", async () => {
+    let inner: boolean | undefined;
+    using server: Server<any> = Bun.serve({
+      port: 0,
+      // server.fetch() calls the handler without the server.
+      async fetch(req) {
+        const { pathname } = new URL(req.url);
+        if (pathname === "/inner") return new Response(String((inner = server.writeEarlyHints(req, { Link: link }))));
+        if (pathname === "/started") {
+          return new Response(
+            (async function* () {
+              yield "started ";
+              // The status line is on its way by now.
+              yield String(server.writeEarlyHints(req, { Link: link }));
+            })(),
+          );
+        }
+        return Response.json({
+          empty: [
+            server.writeEarlyHints(req, {}),
+            server.writeEarlyHints(req, []),
+            server.writeEarlyHints(req, new Headers()),
+          ],
+          clone: server.writeEarlyHints(req.clone(), { Link: link }),
+          constructed: server.writeEarlyHints(new Request(req.url), { Link: link }),
+          fetched: await (await server.fetch(new Request(new URL("/inner", req.url)))).text(),
+        });
+      },
+    });
+    const http10 = "GET /inner HTTP/1.0\r\nHost: localhost\r\n\r\n";
+    const results = {
+      detached: parse(await exchange(server, get("/"))),
+      started: parse(await exchange(server, get("/started"))),
+      http10: parse(await exchange(server, http10)),
+      inner,
+    };
+    expect(results.started.body).toContain("started ");
+    expect({ ...results, started: { ...results.started, body: results.started.body.includes("false") } }).toEqual({
+      detached: {
+        interim: [],
+        status: "HTTP/1.1 200 OK",
+        body: JSON.stringify({ empty: [false, false, false], clone: false, constructed: false, fetched: "false" }),
+      },
+      started: { interim: [], status: "HTTP/1.1 200 OK", body: true },
+      http10: { interim: [], status: "HTTP/1.1 200 OK", body: "false" },
+      inner: false,
+    });
+  });
+
+  it("returns false for a request that the client has aborted", async () => {
+    const entered = Promise.withResolvers<void>();
+    const afterAbort = Promise.withResolvers<boolean>();
+    using server = Bun.serve({
+      port: 0,
+      async fetch(req, server) {
+        const aborted = once(req.signal, "abort");
+        entered.resolve();
+        await aborted;
+        afterAbort.resolve(server.writeEarlyHints(req, { Link: link }));
+        return new Response("too late");
+      },
+    });
+    const socket = net.connect({ port: server.port!, host: "127.0.0.1" }, () => socket.write(get("/")));
+    await entered.promise;
+    socket.destroy();
+    expect(await afterAbort.promise).toBe(false);
+  });
+
+  it("returns false for a WebSocket handshake, which server.upgrade() can still answer", async () => {
+    const result = Promise.withResolvers<object>();
+    using server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        const before = server.writeEarlyHints(req, { Link: link });
+        const upgraded = server.upgrade(req);
+        result.resolve({ before, upgraded, after: server.writeEarlyHints(req, { Link: link }) });
+      },
+      websocket: {
+        open: ws => ws.close(),
+        message() {},
+      },
+    });
+    const ws = new WebSocket(`ws://localhost:${server.port}`);
+    const closed = once(ws, "close");
+    expect(await result.promise).toEqual({ before: false, upgraded: true, after: false });
+    await closed;
+  });
+
+  it("throws a TypeError for what is not a Request, and for what new Headers() does not take", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        const attempt = (...args: unknown[]) => {
+          try {
+            return (server.writeEarlyHints as Function)(...args);
+          } catch (error) {
+            return error instanceof TypeError ? "TypeError: " + error.message : error;
+          }
+        };
+        return Response.json([
+          attempt(),
+          attempt({ url: req.url }, { Link: link }),
+          attempt(req),
+          attempt(req, "Link: " + link),
+          attempt(req, { Link: "</a.css>; rel=preload\r\nSet-Cookie: a=b" }),
+          attempt(req, { Link: "</a.css>\0; rel=preload" }),
+          attempt(req, { "Link\r\nSet-Cookie": "a=b" }),
+        ]);
+      },
+    });
+    const { interim, body } = parse(await exchange(server, get("/")));
+    expect({ interim, errors: JSON.parse(body) }).toEqual({
+      interim: [],
+      errors: [
+        "TypeError: writeEarlyHints() requires a Request object",
+        "TypeError: writeEarlyHints() requires a Request object",
+        "TypeError: writeEarlyHints() requires a Headers object, an object or an array of pairs",
+        "TypeError: writeEarlyHints() requires a Headers object, an object or an array of pairs",
+        "TypeError: Header 'Link' has invalid value",
+        "TypeError: Header 'Link' has invalid value",
+        "TypeError: Invalid header name: 'Link\r\nSet-Cookie'",
+      ],
+    });
+  });
+
+  it("fetch() reads the response that follows the hints", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: (req, server) => new Response("sent " + server.writeEarlyHints(req, { Link: link })),
+    });
+    const response = await fetch(server.url);
+    expect({ status: response.status, link: response.headers.get("link"), body: await response.text() }).toEqual({
+      status: 200,
+      link: null,
+      body: "sent true",
+    });
+  });
+});
+
 it("should response with HTTP 413 when request body is larger than maxRequestBodySize, issue#6031", async () => {
   using server = Bun.serve({
     port: 0,

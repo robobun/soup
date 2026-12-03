@@ -173,6 +173,10 @@ impl AnyRequestContext {
         dispatch!(self, false, |ctx| ctx.set_timeout(seconds))
     }
 
+    pub(crate) fn write_early_hints(self, fields: &[uws::quic::Header]) -> bool {
+        dispatch!(self, false, |ctx| ctx.write_early_hints(fields))
+    }
+
     pub(crate) fn set_cookies(self, cookie_map: CookieMapRef) {
         dispatch!(self, (), |ctx| ctx.set_cookies(cookie_map))
     }

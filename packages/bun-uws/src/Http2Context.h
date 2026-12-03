@@ -211,6 +211,10 @@ struct Http2Response {
 
     inline void writeMark();
     inline Http2Response *writeContinue();
+    /* Sends a 1xx response as a HEADERS frame of its own: `:status` and the fields that such a response can have.
+     * Returns false, and sends nothing, when the final response has begun or the stream is closed, and when `fields`
+     * has none that such a response can have. */
+    inline bool writeInterim(unsigned status, std::span<const us_quic_header_t> fields);
     inline void flushHeaders(bool immediately = false);
     inline bool write(std::string_view chunk, size_t *writtenPtr = nullptr);
     void end(std::string_view body = {}, bool closeConnection = false) {
@@ -425,7 +429,8 @@ public:
 
     inline uint32_t maxHeaderListSize();
     inline void writeHeaderBlock(Http2Response *stream, bool endStream);
-    inline void writeInformational(Http2Response *stream, std::string_view status);
+    /* The fields that the stream has buffered, as one HEADERS frame and the CONTINUATION frames it needs. */
+    inline void writeFieldBlock(Http2Response *stream, bool endStream, Hpack::Indexing indexing);
 
     /* How many body bytes `stream` may put on the wire right now: the
      * smaller of both windows, and no more than tops `out` up to the
@@ -994,8 +999,13 @@ inline void Http2Connection::scheduleFlush() {
 
 inline void Http2Connection::writeHeaderBlock(Http2Response *stream, bool endStream) {
     wroteStreamBytes = true;
+    writeFieldBlock(stream, endStream, Hpack::Indexing::Allowed);
+    if (endStream) stream->localClosed = true;
+}
+
+inline void Http2Connection::writeFieldBlock(Http2Response *stream, bool endStream, Hpack::Indexing indexing) {
     Http2ResponseData *d = &stream->data;
-    std::span<const char> block = hpack.encode(ctx->encodeBuffer, d->hdrBuf.span(), d->hdrs.span(), Hpack::Indexing::Allowed);
+    std::span<const char> block = hpack.encode(ctx->encodeBuffer, d->hdrBuf.span(), d->hdrs.span(), indexing);
     d->hdrBuf.shrink(0);
     d->hdrs.shrink(0);
 
@@ -1012,15 +1022,6 @@ inline void Http2Connection::writeHeaderBlock(Http2Response *stream, bool endStr
         off += chunk;
         first = false;
     } while (off < total);
-    if (endStream) stream->localClosed = true;
-}
-
-inline void Http2Connection::writeInformational(Http2Response *stream, std::string_view status) {
-    char field[10] = {':', 's', 't', 'a', 't', 'u', 's', '1', '0', '0'};
-    memcpy(field + 7, status.data(), std::min<size_t>(status.size(), 3));
-    const HeaderRef ref{0, 7, 7, 3};
-    std::span<const char> block = hpack.encode(ctx->encodeBuffer, field, {&ref, 1}, Hpack::Indexing::Without);
-    writeFrame(http2::HEADERS, http2::END_HEADERS, stream->id, block.data(), (uint32_t) block.size());
 }
 
 inline void Http2Connection::replenishStreamWindow(Http2Response *stream, uint32_t bytes) {
@@ -1524,10 +1525,30 @@ inline void Http2Response::writeMark() {
 }
 
 inline Http2Response *Http2Response::writeContinue() {
-    if (dead || localClosed) return this;
-    conn->writeInformational(this, "100");
-    conn->scheduleFlush();
+    writeInterim(100, {});
     return this;
+}
+
+inline bool Http2Response::writeInterim(unsigned status, std::span<const us_quic_header_t> fields) {
+    const uint8_t begun = Http2ResponseData::HTTP_STATUS_CALLED | Http2ResponseData::HTTP_WRITE_CALLED | Http2ResponseData::HTTP_END_CALLED;
+    if (dead || localClosed || (data.state & begun)) return false;
+
+    /* Nothing is buffered before the status of the final response. */
+    const char code[3] = {(char) ('0' + status / 100 % 10), (char) ('0' + status / 10 % 10), (char) ('0' + status % 10)};
+    data.appendHeader(":status", 7, code, 3);
+    for (const us_quic_header_t &field : fields) {
+        if (isExcludedFromInterimResponse({field.name, field.name_len}, {field.value, field.value_len})) continue;
+        data.appendHeader(field.name, field.name_len, field.value, field.value_len);
+    }
+    if (data.hdrs.size() == 1 && !fields.empty()) {
+        data.hdrBuf.shrink(0);
+        data.hdrs.shrink(0);
+        return false;
+    }
+    /* A block that is only a status is the same bytes every time, so there is nothing to index. */
+    conn->writeFieldBlock(this, false, fields.empty() ? Hpack::Indexing::Without : Hpack::Indexing::Allowed);
+    conn->scheduleFlush();
+    return true;
 }
 
 inline void Http2Response::flushHeaders(bool) {

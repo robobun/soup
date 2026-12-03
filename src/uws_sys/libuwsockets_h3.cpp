@@ -109,6 +109,10 @@ void uws_h3_res_end_without_body(uws_h3_res_t* res)
 
 void uws_h3_res_pause(uws_h3_res_t* res) { ((Http3Response*)res)->pause(); }
 void uws_h3_res_resume(uws_h3_res_t* res) { ((Http3Response*)res)->resume(); }
+bool uws_h3_res_write_interim(uws_h3_res_t* res, unsigned status, const us_quic_header_t* fields, size_t count)
+{
+    return ((Http3Response*)res)->writeInterim(status, { fields, count });
+}
 
 void uws_h3_res_write_status(uws_h3_res_t* res, const us_iovec_t* status)
 {

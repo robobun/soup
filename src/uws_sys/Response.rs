@@ -11,12 +11,13 @@
 
 use core::any::Any;
 use core::cell::Cell;
-use core::ffi::c_void;
+use core::ffi::{c_uint, c_void};
 use core::marker::PhantomData;
 use core::net::SocketAddr;
 
 use bun_http1::request::RequestParser;
 
+use crate::quic::Header;
 use crate::thunk;
 use crate::web_socket::AsyncSocket;
 use crate::{UsIoVec, us_socket_t};
@@ -171,6 +172,19 @@ impl<const SSL: bool> Response<SSL> {
 
     pub(crate) fn write_informational(&self, data: &[u8]) {
         c::uws_res_write_informational(&self.as_http1(), &UsIoVec::new(data))
+    }
+
+    pub(crate) fn write_interim(&self, status: u16, fields: &[Header]) -> bool {
+        // SAFETY: `fields` is valid for the call.
+        unsafe {
+            c::uws_res_write_interim(
+                &self.as_http1(),
+                c_uint::from(status),
+                fields.as_ptr(),
+                fields.len(),
+                true,
+            )
+        }
     }
 
     pub fn write_status(&self, status: &[u8]) {
@@ -633,6 +647,15 @@ impl<'a> AnyResponse<'a> {
         any_dispatch!(self, |r| r.write_informational(data))
     }
 
+    /// Sends a 1xx response: `status` and `fields`, without those that such a response cannot have. On HTTP/1.1 it
+    /// leaves before this returns. On HTTP/2 and HTTP/3 it leaves when the caller yields to the event loop.
+    ///
+    /// `false` if nothing was sent: the final response has begun, the client is HTTP/1.0, the stream is closed, or
+    /// no field of a list that is not empty was left.
+    pub fn write_interim(self, status: u16, fields: &[Header]) -> bool {
+        any_dispatch!(self, |r| r.write_interim(status, fields))
+    }
+
     pub fn state(self) -> State {
         any_dispatch!(self, |r| r.state())
     }
@@ -999,6 +1022,13 @@ mod c {
         pub(super) safe fn uws_res_pause(res: &Http1Response);
         pub(super) safe fn uws_res_resume(res: &Http1Response);
         pub(super) safe fn uws_res_is_paused(res: &Http1Response) -> bool;
+        pub(super) fn uws_res_write_interim(
+            res: &Http1Response,
+            status: c_uint,
+            fields: *const Header,
+            count: usize,
+            flush: bool,
+        ) -> bool;
         pub(super) safe fn uws_res_write_informational(res: &Http1Response, data: &UsIoVec);
         pub(super) safe fn uws_res_write_status(res: &Http1Response, status: &UsIoVec);
         pub(super) safe fn uws_res_write_header(

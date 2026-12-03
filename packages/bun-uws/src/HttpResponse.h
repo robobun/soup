@@ -26,9 +26,13 @@
 #include "HttpContextData.h"
 #include "Utilities.h"
 
+#include "quic.h"
 #include "MoveOnlyFunction.h"
 
 #include <climits>
+#include <cstring>
+#include <memory>
+#include <span>
 
 /* todo: tryWrite is missing currently, only send smaller segments with write */
 
@@ -632,6 +636,67 @@ public:
     HttpResponse *writeContinue() {
         Super::write("HTTP/1.1 100 Continue\r\n\r\n", 25);
         return this;
+    }
+
+    /* Writes a 1xx response: the status line, the fields that such a response can have, and the empty line, as one
+     * write. Returns false, and writes nothing, when the final response has begun, when the client is HTTP/1.0, which
+     * has no 1xx responses (RFC 9110 §15.2), and when `fields` has none that such a response can have. */
+    bool writeInterim(unsigned status, std::span<const us_quic_header_t> fields, InterimFlush flush) {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        const uint32_t begun = HttpResponseData<SSL>::HTTP_STATUS_CALLED | HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED;
+        if ((httpResponseData->state & begun) || !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING)) {
+            return false;
+        }
+        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_ANCIENT_REQUEST) {
+            return false;
+        }
+
+        const std::string_view reason = status == 100 ? "Continue" : status == 103 ? "Early Hints" : "";
+        /* "HTTP/1.1 ", the status, a space, the reason, and two line ends. */
+        size_t length = 9 + 3 + 1 + reason.size() + 4;
+        size_t count = 0;
+        for (const us_quic_header_t &field : fields) {
+            if (isExcludedFromInterimResponse({field.name, field.name_len}, {field.value, field.value_len})) continue;
+            length += (size_t) field.name_len + 2 + field.value_len + 2;
+            count++;
+        }
+        if (count == 0 && !fields.empty()) {
+            return false;
+        }
+
+        /* Outside of a handler nothing is corked, and every write is a send(). */
+        char onStack[512];
+        std::unique_ptr<char[]> onHeap;
+        char *block = onStack;
+        if (length > sizeof(onStack)) {
+            onHeap.reset(new char[length]);
+            block = onHeap.get();
+        }
+        char *at = block;
+        auto put = [&at](std::string_view bytes) {
+            memcpy(at, bytes.data(), bytes.size());
+            at += bytes.size();
+        };
+        put("HTTP/1.1 ");
+        *at++ = (char) ('0' + status / 100 % 10);
+        *at++ = (char) ('0' + status / 10 % 10);
+        *at++ = (char) ('0' + status % 10);
+        put(" ");
+        put(reason);
+        put("\r\n");
+        for (const us_quic_header_t &field : fields) {
+            if (isExcludedFromInterimResponse({field.name, field.name_len}, {field.value, field.value_len})) continue;
+            put({field.name, field.name_len});
+            put(": ");
+            put({field.value, field.value_len});
+            put("\r\n");
+        }
+        put("\r\n");
+        Super::write(block, length);
+        if (flush == InterimFlush::Now) {
+            Super::sendCorked();
+        }
+        return true;
     }
 
     /* Write a caller-built 1xx informational response line + headers. */

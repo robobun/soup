@@ -1325,6 +1325,42 @@ declare module "bun" {
     timeout(request: Request, seconds: number): void;
 
     /**
+     * Send an HTTP `103 Early Hints` response ahead of the final response to the given Request.
+     *
+     * The browser can start to fetch what the `Link` headers name while the handler still renders the page.
+     * Every call sends one `103` response, and a handler can call it more than once. The headers that an
+     * interim response cannot have are left out: `Content-Length`, `Transfer-Encoding`, and the headers of
+     * one connection, such as `Connection` and `Keep-Alive`.
+     *
+     * Over HTTP/1.1 the hints are sent before the call returns. Over HTTP/2 and HTTP/3 they are sent when the
+     * handler gives control back to the event loop: when it awaits something that is not ready yet, or when it
+     * returns.
+     *
+     * @param request The request that a handler received
+     * @param headers The headers of the `103` response. A `Headers` object, or what `new Headers()` takes
+     * @returns `true` if the hints were sent. `false` if nothing was sent: the response has started, the request
+     * has ended or was aborted, the request is a WebSocket handshake that `server.upgrade()` can answer, the
+     * client uses HTTP/1.0, no header is left to send, or the Request is not the object that a handler received
+     * for a request in progress (a clone, a `new Request()`, the request of `server.fetch()`).
+     *
+     * @example
+     * ```js
+     * Bun.serve({
+     *   async fetch(request, server) {
+     *     server.writeEarlyHints(request, {
+     *       Link: "</app.css>; rel=preload; as=style, </app.js>; rel=modulepreload",
+     *     });
+     *
+     *     return new Response(await renderPage(), {
+     *       headers: { "Content-Type": "text/html" },
+     *     });
+     *   },
+     * });
+     * ```
+     */
+    writeEarlyHints(request: Request, headers: HeadersInit): boolean;
+
+    /**
      * Undo a call to {@link Server.unref}
      *
      * If the Server has already been stopped, this does nothing.

@@ -301,6 +301,14 @@ extern "C"
     withRes(res, []<bool SSL>(uWS::HttpResponse<SSL> *uwsRes) { uwsRes->resumeReads(uWS::HttpResponseData<SSL>::READ_PAUSE_BODY); });
   }
 
+  bool uws_res_write_interim(uws_http1_res_r res, unsigned status,
+                             const us_quic_header_t *fields, size_t count,
+                             bool flush)
+  {
+    const uWS::InterimFlush when = flush ? uWS::InterimFlush::Now : uWS::InterimFlush::No;
+    return withRes(res, [&](auto *uwsRes) { return uwsRes->writeInterim(status, {fields, count}, when); });
+  }
+
   void uws_res_write_informational(uws_http1_res_r res, const us_iovec_t *data)
   {
     withRes(res, [&](auto *uwsRes) { uwsRes->writeRawInformational(stringViewFromC(data)); });

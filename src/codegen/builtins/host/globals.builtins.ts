@@ -1048,6 +1048,20 @@ const serverMembers = {
     returns: b.undefined,
     uses: { this: serverState, request: [b.readsContents(), b.writesContents()], seconds: b.inspected },
   },
+  // The headers are converted as `new Headers()` converts them, inside the call.
+  writeEarlyHints: {
+    ...startedByOptions,
+    args: { request: b.any.optional, headers: b.any.optional },
+    returns: b.bool,
+    uses: {
+      this: serverState,
+      request: [b.readsContents(), b.writesContents()],
+      headers: [
+        b.readsContents(),
+        b.runsTransitively("OwnKeys", "OwnValues", "PrototypeChain", "Iterate", "ToPrimitive"),
+      ],
+    },
+  },
   port: readsServerState(b.union(b.f64, b.undefined)),
   pendingRequests: readsServerState(b.f64),
   pendingWebSockets: readsServerState(b.f64),

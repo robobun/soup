@@ -8,6 +8,8 @@
 #include <wtf/Vector.h>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <span>
 
 namespace uWS {
 
@@ -63,6 +65,18 @@ struct Http3ResponseData {
      * still unsent. drain() sends it, and body bytes wait behind it. */
     bool headersDeferred = false;
 
+    /* A 1xx block that lsquic refused for the same reason. `fields` are offsets into `bytes`, as in hdrs. */
+    struct HeldInterim {
+        WTF::Vector<char> bytes;
+        WTF::Vector<us_quic_header_t> fields;
+
+        HeldInterim(std::span<const char> bytes, std::span<const us_quic_header_t> fields)
+            : bytes(bytes), fields(fields) {}
+    };
+    /* Null but for a response that wrote a 1xx block behind one that lsquic holds. drain() sends the blocks in
+     * order, ahead of the block of the final response, which is deferred behind them. */
+    std::unique_ptr<WTF::Vector<HeldInterim>> heldInterim;
+
     uint64_t offset = 0;
     /* See HttpResponseData::requestBodyBudget. */
     uint64_t requestBodyBudget = UINT64_MAX;
@@ -93,6 +107,7 @@ struct Http3ResponseData {
         hdrBuf.shrink(0);
         hdrs.shrink(0);
         backpressure.clear();
+        heldInterim = nullptr;
         endAfterDrain = false;
         headersDeferred = false;
         offset = 0;

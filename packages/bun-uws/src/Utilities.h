@@ -109,6 +109,19 @@ static inline bool fieldValueHasToken(std::string_view value, std::string_view l
     }
 }
 
+/* A 1xx response has no content (RFC 9110 §15.2), so it says nothing about the length of one (§8.6), and it does not
+ * manage the connection. */
+static inline bool isExcludedFromInterimResponse(std::string_view name, std::string_view value) {
+    switch (classifyResponseField(name, value)) {
+    case ResponseField::Other:
+    case ResponseField::Date: return false;
+    default: return true;
+    }
+}
+
+/* Whether an interim response that is written inside a handler leaves at once. Else it leaves with what is corked. */
+enum class InterimFlush : bool { No, Now };
+
 namespace utils {
 
 /* Decimal digits in the largest uint64_t (18446744073709551615). Sizes the

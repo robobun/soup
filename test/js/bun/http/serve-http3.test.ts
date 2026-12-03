@@ -2771,6 +2771,186 @@ process.exit(0);
   });
 });
 
+// server.writeEarlyHints() sends a header block of its own ahead of the response. lsquic takes one
+// header block at a time, and it holds the first block of a new connection back until it can
+// write it. A block that is written behind a held one, and the content and the end of the stream
+// behind that, wait in the response and leave in order.
+describe.concurrent("Bun.serve HTTP/3 server.writeEarlyHints", () => {
+  const link = "</app.css>; rel=preload; as=style";
+
+  async function exchange(
+    server: Bun.Server<undefined>,
+    {
+      handshakeFirst,
+      headers = requestHeaders("/"),
+      onInfo,
+    }: { handshakeFirst: boolean; headers?: Record<string, string>; onInfo?: () => void },
+  ) {
+    // A session or a stream that ends before the response fails the test with its reason.
+    const response = Promise.withResolvers<void>();
+    const endedEarly = (what: string) => () => response.reject(new Error(`${what} closed before the response`));
+    await using endpoint = new QuicEndpoint();
+    const client = await connect(`127.0.0.1:${server.port}`, {
+      endpoint,
+      servername: "localhost",
+      verifyPeer: "manual",
+      transportParams: { maxIdleTimeout: 5 },
+      onerror: response.reject,
+    } as SessionOptions);
+    client.closed.then(endedEarly("the session"), response.reject);
+    if (handshakeFirst) await client.opened;
+
+    const seen: string[] = [];
+    const stream = await client.createBidirectionalStream({
+      oninfo(received) {
+        const fields = Object.entries(received).filter(([name]) => name !== ":status");
+        seen.push(`info ${received[":status"]} ${JSON.stringify(Object.fromEntries(fields))}`);
+        onInfo?.();
+      },
+      onheaders(received) {
+        seen.push("headers " + received[":status"]);
+        response.resolve();
+      },
+    });
+    stream.closed.then(endedEarly("the stream"), response.reject);
+    stream.sendHeaders(headers);
+    stream.writer.endSync();
+    await response.promise;
+
+    const chunks: Buffer[] = [];
+    for await (const batch of stream as AsyncIterable<Uint8Array[]>) {
+      for (const chunk of batch) chunks.push(Buffer.from(chunk));
+    }
+    if (!client.destroyed) client.close().catch(() => {});
+    return { seen, body: Buffer.concat(chunks) };
+  }
+
+  const serve = (fetch: (req: Request, server: Bun.Server<undefined>) => Response | Promise<Response>) =>
+    Bun.serve({ port: 0, tls, http3: true, http1: false, fetch });
+  const hints = `info 103 ${JSON.stringify({ link, "x-trace": "1" })}`;
+
+  describe.each([
+    ["a connection that completed its handshake", true],
+    ["the first request of a connection, sent with the handshake", false],
+  ] as const)("on %s", (_name, handshakeFirst) => {
+    test("the 103 comes ahead of a response of the same turn, without the fields of a connection", async () => {
+      await using server = serve((req, server) => {
+        const sent = server.writeEarlyHints(req, {
+          Link: link,
+          "X-Trace": "1",
+          Connection: "close",
+          "Content-Length": "5",
+        });
+        return new Response("sent " + sent);
+      });
+      const { seen, body } = await exchange(server, { handshakeFirst });
+      expect([...seen, body.toString()]).toEqual([hints, "headers 200", "sent true"]);
+    });
+
+    // The handler waits for the test, and the test waits for the 103.
+    test("the 103 arrives while the handler still waits for what it renders", async () => {
+      const rendered = Promise.withResolvers<void>();
+      await using server = serve(async (req, server) => {
+        server.writeEarlyHints(req, { Link: link, "X-Trace": "1" });
+        await rendered.promise;
+        return new Response("rendered");
+      });
+      const { seen, body } = await exchange(server, { handshakeFirst, onInfo: rendered.resolve });
+      expect([...seen, body.toString()]).toEqual([hints, "headers 200", "rendered"]);
+    });
+
+    test("every call is a 103 of its own, in call order, also after the handler has yielded", async () => {
+      await using server = serve(async (req, server) => {
+        const sent = [server.writeEarlyHints(req, { Link: link, "X-Trace": "1" })];
+        sent.push(server.writeEarlyHints(req, [["link", "</app.js>; rel=modulepreload"]]));
+        await new Promise(resolve => setImmediate(resolve));
+        sent.push(server.writeEarlyHints(req, new Headers({ Link: "<https://cdn.example>; rel=preconnect" })));
+        return Response.json(sent);
+      });
+      const { seen, body } = await exchange(server, { handshakeFirst });
+      expect([...seen, body.toString()]).toEqual([
+        hints,
+        `info 103 ${JSON.stringify({ link: "</app.js>; rel=modulepreload" })}`,
+        `info 103 ${JSON.stringify({ link: "<https://cdn.example>; rel=preconnect" })}`,
+        "headers 200",
+        "[true,true,true]",
+      ]);
+    });
+
+    test("an automatic 100 Continue, the 103 and the response of the same turn arrive in that order", async () => {
+      await using server = serve((req, server) => {
+        server.writeEarlyHints(req, { Link: link, "X-Trace": "1" });
+        return new Response("answered at once");
+      });
+      const headers = requestHeaders("/", { ":method": "POST", expect: "100-continue" });
+      const { seen, body } = await exchange(server, { handshakeFirst, headers });
+      expect([...seen, body.toString()]).toEqual(["info 100 {}", hints, "headers 200", "answered at once"]);
+    });
+
+    // With no hints either: the response is the block behind the 100.
+    test("a response in the turn of a request with Expect: 100-continue arrives", async () => {
+      await using server = serve(() => new Response("answered at once"));
+      const headers = requestHeaders("/", { ":method": "POST", expect: "100-continue" });
+      const { seen, body } = await exchange(server, { handshakeFirst, headers });
+      expect([...seen, body.toString()]).toEqual(["info 100 {}", "headers 200", "answered at once"]);
+    });
+
+    const large = Buffer.alloc(700_000, "0123456789abcdef");
+    const pieces = Array.from({ length: 8 }, (_, i) => Buffer.alloc(4096, "piece " + i));
+    test.each([
+      ["a large body", () => new Response(large), 200, large],
+      ["no body", () => new Response(null, { status: 204 }), 204, Buffer.alloc(0)],
+      [
+        "a body that is written in pieces",
+        () =>
+          new Response(
+            new ReadableStream({
+              type: "direct",
+              async pull(controller) {
+                for (const piece of pieces) await controller.write(piece);
+                await controller.end();
+              },
+            } as any),
+          ),
+        200,
+        Buffer.concat(pieces),
+      ],
+    ] as const)(
+      "the 103 and a response of the same turn with %s arrive whole",
+      async (_kind, respond, status, expected) => {
+        await using server = serve((req, server) => {
+          server.writeEarlyHints(req, { Link: link, "X-Trace": "1" });
+          return respond();
+        });
+        const { seen, body } = await exchange(server, { handshakeFirst });
+        expect({ seen, length: body.length, same: body.equals(expected) }).toEqual({
+          seen: [hints, "headers " + status],
+          length: expected.length,
+          same: true,
+        });
+      },
+    );
+  });
+
+  test("returns false when the response has begun, for a Request that no handler got, and when no field is left", async () => {
+    await using server = serve((req, server) => {
+      const constructed = server.writeEarlyHints(new Request(req.url), { Link: link });
+      const none = server.writeEarlyHints(req, { Connection: "close", "Content-Length": "5" });
+      return new Response(
+        (async function* () {
+          yield JSON.stringify({ constructed, none }) + " ";
+          yield String(server.writeEarlyHints(req, { Link: link }));
+        })(),
+      );
+    });
+    const { seen, body } = await exchange(server, { handshakeFirst: true });
+    expect([...seen, body.toString()]).toEqual([
+      "headers 200",
+      JSON.stringify({ constructed: false, none: false }) + " false",
+    ]);
+  });
+});
+
 // The HTTP/3 twin of the HTTP/1 cases in websocket-server.test.ts: ws.close()
 // runs close() before it returns, and a request handler that calls it must still
 // run to completion before the nextTick and promise callbacks it queued. The

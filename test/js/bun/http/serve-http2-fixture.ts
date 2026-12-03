@@ -21,6 +21,10 @@ const { values: args } = parseArgs({
 const bigFile = args["big-file"]!;
 
 const big = Buffer.alloc(5 * 1024 * 1024, "abcdefghijklmnop");
+const earlyHintsLong = Array.from({ length: 48 }, (_, i): [string, string] => [
+  "x-hint-" + i,
+  Buffer.alloc(600, `${i}-0123456789abcdef-`).toString(),
+]);
 let lateRead: PromiseWithResolvers<void> | undefined;
 const stopCalled = Promise.withResolvers<void>();
 // A handler with ?until=<name> waits for /release?gate=<name>.
@@ -158,6 +162,25 @@ async function handler(req: Request, server: Bun.Server<undefined>): Promise<Res
       });
     case "/empty":
       return new Response("");
+    // server.writeEarlyHints(): one 103 in the turn of the request, and with ?again one more in a later turn.
+    case "/early-hints": {
+      const sent = [
+        server.writeEarlyHints(req, {
+          link: "</app.css>; rel=preload; as=style",
+          "x-trace": "1",
+          connection: "close",
+          "content-length": "5",
+        }),
+      ];
+      if (url.searchParams.has("again")) {
+        await new Promise(resolve => setImmediate(resolve));
+        sent.push(server.writeEarlyHints(req, [["link", "</app.js>; rel=modulepreload"]]));
+      }
+      return Response.json(sent);
+    }
+    // More than fits one frame of 16384 bytes.
+    case "/early-hints-long":
+      return Response.json(server.writeEarlyHints(req, earlyHintsLong));
     // One chunk on the wire, then the stream errors.
     case "/stream-error": {
       let sent = false;

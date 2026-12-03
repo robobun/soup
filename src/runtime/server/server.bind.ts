@@ -112,6 +112,12 @@ function server(name: string) {
         length: 1,
       },
       url: { getter: b.any.returning("URL"), cache: true, capability: "js", throws: true },
+      writeEarlyHints: {
+        args: { request: b.any, headers: b.any },
+        returns: b.bool,
+        capability: "js",
+        throws: true,
+      },
       "@@dispose": { capability: "js" },
     },
   });

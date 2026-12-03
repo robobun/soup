@@ -1096,6 +1096,47 @@ fn set_request_timeout<'a>(
     Ok(())
 }
 
+/// `server.writeEarlyHints(request, headers)`: a 103 response with `headers`, ahead of the final response.
+fn write_early_hints(
+    cx: &mut JsScope<'_>,
+    request: JsLocal<'_>,
+    headers: JsLocal<'_>,
+) -> JsResult<bool> {
+    let global = cx.global();
+    let Some(request) = request.as_class_ref::<Request>() else {
+        return Err(global
+            .throw_invalid_arguments(format_args!("writeEarlyHints() requires a Request object")));
+    };
+
+    let headers = headers.to_js();
+    // What `new Headers()` takes, with its checks: a name is a token, and a value has no CR, LF or NUL.
+    let headers = if let Some(headers) = HeadersRef::cast_as_init(global, headers) {
+        headers
+    } else if headers.is_object() {
+        let Some(converted) = HeadersRef::create_from_js(global, headers)? else {
+            return Ok(false);
+        };
+        converted
+    } else {
+        return Err(global.throw_invalid_arguments(format_args!(
+            "writeEarlyHints() requires a Headers object, an object or an array of pairs"
+        )));
+    };
+
+    let mut list = bun_http_types::ETag::Headers::default();
+    headers.append_to(&mut list);
+    let fields: Vec<uws::quic::Header> = list
+        .iter()
+        .map(|field| uws::quic::Header::init(field.name(), field.value(), None))
+        .collect();
+    if fields.is_empty() {
+        return Ok(false);
+    }
+
+    // Read here, because the conversion above ran JavaScript that can have answered the request.
+    Ok(request.request_context.get().write_early_hints(&fields))
+}
+
 impl<const SSL: bool> NewServer<SSL> {
     /// Returns:
     /// - .ready if no plugin has to be loaded
@@ -1200,6 +1241,15 @@ impl<const SSL: bool> NewServer<SSL> {
         seconds: JsLocal<'a>,
     ) -> bindgen::Result<'a, ()> {
         set_request_timeout(heap, request, seconds)
+    }
+
+    pub(crate) fn write_early_hints(
+        &self,
+        cx: &mut JsScope<'_>,
+        request: JsLocal<'_>,
+        headers: JsLocal<'_>,
+    ) -> JsResult<bool> {
+        write_early_hints(cx, request, headers)
     }
 
     pub(crate) fn upgrade(

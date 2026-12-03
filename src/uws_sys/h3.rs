@@ -3,7 +3,7 @@
 //! of transport.
 
 use core::cell::{Cell, OnceCell};
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_int, c_uint, c_void};
 use core::net::{IpAddr, SocketAddr};
 use core::ptr::{self, NonNull};
 
@@ -141,6 +141,12 @@ impl Response {
     }
     pub(crate) fn write_informational(&self, _data: &[u8]) {
         // node:http (the only caller) never reaches HTTP/3; kept for AnyResponse dispatch parity.
+    }
+    pub(crate) fn write_interim(&self, status: u16, fields: &[Header]) -> bool {
+        // SAFETY: `fields` is valid for the call.
+        unsafe {
+            c::uws_h3_res_write_interim(self, c_uint::from(status), fields.as_ptr(), fields.len())
+        }
     }
     pub(crate) fn flush_headers(&self, immediate: bool) {
         c::uws_h3_res_flush_headers(self, immediate)
@@ -458,6 +464,12 @@ mod c {
         pub(super) safe fn uws_h3_res_end_without_body(res: &Response);
         pub(super) safe fn uws_h3_res_pause(res: &Response);
         pub(super) safe fn uws_h3_res_resume(res: &Response);
+        pub(super) fn uws_h3_res_write_interim(
+            res: &Response,
+            status: c_uint,
+            fields: *const Header,
+            count: usize,
+        ) -> bool;
         pub(super) safe fn uws_h3_res_write_status(res: &Response, data: &UsIoVec);
         pub(super) safe fn uws_h3_res_write_header(res: &Response, key: &UsIoVec, value: &UsIoVec);
         pub(super) safe fn uws_h3_res_write_header_int(res: &Response, key: &UsIoVec, v: u64);
