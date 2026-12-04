@@ -2184,6 +2184,7 @@ impl FetchTasklet {
         );
         http.client.flags.is_streaming_request_body = is_stream;
         http.client.flags.forced_protocol = fetch_options.forced_protocol;
+        http.client.flags.send_once = fetch_options.send_once;
         http.client.flags.unfinished_stream = http::UnfinishedStream::Accept;
         if fetch_tasklet.upgraded_connection {
             http.client.expect_upgrade();
@@ -2784,6 +2785,8 @@ pub(crate) struct FetchOptions {
     /// Per-request idle-timeout override, from `fetch(url, { timeout: <ms> })`.
     pub(crate) idle_timeout_seconds: Option<core::ffi::c_uint>,
     pub(crate) disable_keepalive: bool,
+    /// As `http::Flags::send_once`.
+    pub(crate) send_once: bool,
     pub(crate) disable_decompression: bool,
     pub(crate) max_redirects: Option<u8>,
     pub(crate) reject_unauthorized: bool,

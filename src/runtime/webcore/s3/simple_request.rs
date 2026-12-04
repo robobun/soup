@@ -15,6 +15,7 @@ use bun_s3_signing::acl::ACL;
 use bun_s3_signing::credentials::{S3Credentials, SignOptions, SignResult};
 use bun_s3_signing::error::{ErrorCodeAndMessage, S3Error, get_sign_error_code_and_message};
 use bun_s3_signing::metadata::AmzHeaders;
+use bun_s3_signing::precondition::Precondition;
 use bun_s3_signing::storage_class::StorageClass;
 use bun_s3_signing::upload::{NO_UPLOAD_ID, Request};
 use bun_url::URL;
@@ -116,6 +117,8 @@ pub(crate) struct S3HttpSimpleTask {
     pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// The context of the script that asked (the handle forgets it when the context stops).
     pub(crate) context: bun_jsc::ContextId,
+    /// The request has a [`Precondition`]: a 412 answers it.
+    pub(crate) has_precondition: bool,
 }
 
 bun_jsc::impl_abort_handle_owner!(S3HttpSimpleTask, abort_handle, |this, _cause| {
@@ -244,6 +247,12 @@ impl Callback {
     }
 }
 
+/// A 412 that has no error document, for a request with a [`Precondition`]: it did not hold.
+const PRECONDITION_FAILED: S3Error<'static> = S3Error {
+    code: b"PreconditionFailed",
+    message: b"At least one of the pre-conditions you specified did not hold",
+};
+
 // `error_type` is a runtime parameter — the
 // branch is on an error path, no perf concern.
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -292,8 +301,23 @@ impl S3HttpSimpleTask {
             }
             callback.not_found(code, message)
         } else {
+            if !has_error_code && self.status().is_some_and(|it| self.is_refusal(it)) {
+                code = PRECONDITION_FAILED.code;
+                if self.response_buffer.list.is_empty() {
+                    message = PRECONDITION_FAILED.message;
+                }
+            }
             callback.fail(code, message)
         }
+    }
+
+    fn status(&self) -> Option<u32> {
+        (self.result.metadata.as_ref()).map(|response| response.status_code())
+    }
+
+    /// Whether `status` says that the condition of this request did not hold.
+    fn is_refusal(&self, status: u32) -> bool {
+        self.has_precondition && status == 412
     }
 
     /// A commit can answer 200 and still carry an `<Error>` document.
@@ -310,6 +334,12 @@ impl S3HttpSimpleTask {
         let bytes = self.response_buffer.list.as_slice();
         if !bytes.is_empty() {
             message = bytes;
+        }
+        if self.is_refusal(status) {
+            code = PRECONDITION_FAILED.code;
+            if bytes.is_empty() {
+                message = PRECONDITION_FAILED.message;
+            }
         }
         if let Some(error) = parsed {
             code = error.code.as_deref().unwrap_or(code);
@@ -509,6 +539,9 @@ pub(crate) struct Options<'a> {
     pub(crate) request_payer: bool,
     /// For the request that creates the object: PutObject, CreateMultipartUpload or CopyObject.
     pub(crate) metadata: Option<&'a AmzHeaders>,
+    /// For the request that the service is to refuse when they do not hold: PutObject,
+    /// CompleteMultipartUpload or DeleteObject.
+    pub(crate) precondition: Option<&'a Precondition>,
 }
 
 impl<'a> Default for Options<'a> {
@@ -527,6 +560,7 @@ impl<'a> Default for Options<'a> {
             storage_class: None,
             request_payer: false,
             metadata: None,
+            precondition: None,
         }
     }
 }
@@ -575,6 +609,16 @@ pub(crate) fn execute_simple_s3_request(
         drop(options.range);
         return callback.refuse(context, NOTHING_NEW_LEAVES);
     }
+    // The conditions are signed: a request that loses one on the way is refused, not applied.
+    let precondition = options.precondition.filter(|it| !it.is_empty());
+    let conditional: AmzHeaders;
+    let metadata = match precondition {
+        Some(precondition) => {
+            conditional = precondition.signed_with(options.metadata);
+            Some(&conditional)
+        }
+        None => options.metadata,
+    };
     let result = match this.sign_request::<false>(
         &SignOptions {
             path: options.path,
@@ -585,7 +629,7 @@ pub(crate) fn execute_simple_s3_request(
             acl: options.acl,
             storage_class: options.storage_class,
             request_payer: options.request_payer,
-            metadata: options.metadata,
+            metadata,
             content_hash: None,
             content_md5: None,
             content_type: None,
@@ -620,6 +664,7 @@ pub(crate) fn execute_simple_s3_request(
         signal_store: Default::default(),
         abort_handle: bun_jsc::AbortHandle::for_owner::<S3HttpSimpleTask>(),
         context: Default::default(),
+        has_precondition: precondition.is_some(),
     });
     // SAFETY: `task_ptr` is a freshly heap-allocated pointer, and `task` is not used once
     // `task_ptr` is dereferenced. `'static`: `url`, `headers_buf`, `body` and
@@ -641,7 +686,7 @@ pub(crate) fn execute_simple_s3_request(
     let vm = VirtualMachine::get();
     let verbose = vm.get_verbose_fetch();
     let reject_unauthorized = vm.get_tls_reject_unauthorized();
-    let async_http = AsyncHTTP::init(
+    let mut async_http = AsyncHTTP::init(
         options.method,
         url,
         task.headers.entries.clone().expect("OOM"),
@@ -662,6 +707,9 @@ pub(crate) fn execute_simple_s3_request(
             ..Default::default()
         },
     );
+    // The service may have applied a request whose answer is lost, and then it refuses a second
+    // copy because of the first.
+    async_http.client.flags.send_once = precondition.is_some();
     task.async_http_id = async_http.client.async_http_id;
     // queue http request
     bun_http::http_thread::init(&Default::default());

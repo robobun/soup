@@ -33,6 +33,8 @@ pub struct Upload {
     queue_size: usize,
     /// What each part starts with, and what `Put`, `Commit` and `Abort` have left together.
     retries: u8,
+    /// `Put` and `Commit` are not sent again. See [`Upload::send_the_object_once`].
+    sends_the_object_once: bool,
     accepted: u64,
 }
 
@@ -226,8 +228,16 @@ impl Upload {
             part_size: options.part_size as usize,
             queue_size: options.queue_size.min(max_queue_size).into(),
             retries: options.retry,
+            sends_the_object_once: false,
             accepted: 0,
         }
+    }
+
+    /// For an upload with a condition ([`crate::Precondition`]). The request that makes the object, `Put` or
+    /// `Commit`, carries it. When its answer is lost, the service may have applied it, and would refuse the
+    /// same request again because of what the first one wrote.
+    pub fn send_the_object_once(&mut self) {
+        self.sends_the_object_once = true;
     }
 
     fn fits_one_put(&self) -> bool {
@@ -370,6 +380,7 @@ impl Upload {
         let retries = match &mut request {
             Request::Abort(_) => Some(&mut self.retries),
             _ if self.is_finished() => return Step::Nothing,
+            Request::Put(_) | Request::Commit(..) if self.sends_the_object_once => None,
             Request::Put(_) => Some(&mut self.retries),
             Request::Create => None,
             Request::Part(_, part) => Some(&mut part.retries),

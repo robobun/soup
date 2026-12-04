@@ -6,6 +6,7 @@ use bun_core::MutableString;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{GlobalRef, JSValue, JsResult};
 use bun_ptr::{AliasableBox, RefPtr};
+use bun_s3_signing::Precondition;
 
 // Re-exports (thin aliases)
 pub(crate) use crate::webcore::s3::download_stream::S3HttpDownloadStreamingTask;
@@ -149,6 +150,7 @@ pub(crate) fn delete(
     this: &S3Credentials,
     context: &bun_jsc::ScriptExecutionContext,
     path: &[u8],
+    precondition: &Precondition,
     callback: s3_simple_request::OnDelete,
     request_payer: bool,
 ) -> JsResult<()> {
@@ -161,6 +163,7 @@ pub(crate) fn delete(
             method: bun_http::Method::DELETE,
             body: b"",
             request_payer,
+            precondition: Some(precondition),
             ..Default::default()
         },
         s3_simple_request::Callback::Delete(callback),
@@ -297,6 +300,7 @@ pub(crate) fn list_objects(
         signal_store: Default::default(),
         abort_handle: bun_jsc::AbortHandle::for_owner::<S3HttpSimpleTask>(),
         context: Default::default(),
+        has_precondition: false,
     }));
     // SAFETY: just allocated, non-null, and `task` is not used once `task_ptr` is dereferenced.
     // `'static`: `url`, `headers_buf` and `http_proxy` borrow heap buffers that `*task` owns and
@@ -364,6 +368,7 @@ pub(crate) fn upload(
     storage_class: Option<StorageClass>,
     request_payer: bool,
     metadata: Option<&Metadata>,
+    precondition: &Precondition,
     callback: s3_simple_request::OnUpload,
 ) -> JsResult<()> {
     bun_removable_features::removable_definition!(S3Client, upload);
@@ -381,6 +386,7 @@ pub(crate) fn upload(
             storage_class,
             request_payer,
             metadata: metadata.map(|metadata| &**metadata),
+            precondition: Some(precondition),
             ..Default::default()
         },
         s3_simple_request::Callback::Upload(callback),
@@ -434,6 +440,7 @@ pub(crate) fn writable_stream(
     storage_class: Option<StorageClass>,
     request_payer: bool,
     metadata: Option<Metadata>,
+    precondition: Precondition,
 ) -> JsResult<JSValue> {
     bun_removable_features::removable_definition!(S3Client, writable_stream);
     let target = Target {
@@ -447,6 +454,7 @@ pub(crate) fn writable_stream(
         storage_class,
         request_payer,
         metadata,
+        precondition,
     };
     let sink = NetworkSinkWrapperRef(NetworkSink::new(cx, target, options, Owed::Nothing));
     Ok(JSSink::<NetworkSink>::create_object(
@@ -492,6 +500,7 @@ pub(crate) fn upload_stream(
     proxy: Option<&[u8]>,
     request_payer: bool,
     metadata: Option<Metadata>,
+    precondition: Precondition,
     callback: Option<Box<dyn FnOnce(S3UploadResult<'_>)>>,
 ) -> JsResult<JSValue> {
     bun_removable_features::removable_definition!(S3Client, upload_stream);
@@ -521,8 +530,13 @@ pub(crate) fn upload_stream(
         storage_class,
         request_payer,
         metadata,
+        precondition,
     };
     let promise = bun_jsc::JSPromiseStrong::init(cx.global());
+    // The callback has the result, so a rejection of this promise is not the script's to handle.
+    if callback.is_some() {
+        promise.get().set_handled();
+    }
     let end_promise_value = promise.value();
     let owed = Owed::Result {
         promise,

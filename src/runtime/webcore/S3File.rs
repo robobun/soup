@@ -3,6 +3,7 @@ use crate::webcore::blob::store::{S3Ext as _, Store, StoreExt as _};
 use crate::webcore::blob::{self, Blob, BlobExt, RefCountedBlob};
 use crate::webcore::s3::client as s3;
 use crate::webcore::s3::client::error_jsc::s3_error_to_js_with_async_stack;
+use crate::webcore::s3::credentials_jsc::Conditions;
 use crate::webcore::s3_client::S3CredentialsExt as _;
 use bun_core::strings;
 use bun_http::Method;
@@ -136,6 +137,7 @@ pub(crate) fn resolve_s3_blob(
     options: Option<JSValue>,
     path_or_blob: PathOrBlob,
     error_message: &str,
+    conditions: Conditions,
 ) -> JsResult<Box<Blob>> {
     match path_or_blob {
         PathOrBlob::Path(path) => {
@@ -143,7 +145,8 @@ pub(crate) fn resolve_s3_blob(
                 return Err(global.throw_invalid_arguments(format_args!("{error_message}")));
             }
             // The clone owns a copy of a buffer's bytes; `path` unpins at scope exit.
-            let blob = construct_s3_file_internal_store(global, path.path().clone(), options)?;
+            let path = path.path().clone();
+            let blob = construct_s3_file_internal_store(global, path, options, conditions)?;
             Ok(Box::new(blob))
         }
         PathOrBlob::Blob(blob) => Ok(blob),
@@ -155,15 +158,17 @@ pub(crate) fn s3_blob_from_js(
     path: JSValue,
     options: Option<JSValue>,
     error_message: &str,
+    conditions: Conditions,
 ) -> JsResult<Box<Blob>> {
     let path_or_blob = parse_s3_path_or_blob(global, path, error_message)?;
-    resolve_s3_blob(global, options, path_or_blob, error_message)
+    resolve_s3_blob(global, options, path_or_blob, error_message, conditions)
 }
 
 fn construct_s3_file_internal_store(
     global: &JSGlobalObject,
     path: PathLike<'static>,
     options: Option<JSValue>,
+    conditions: Conditions,
 ) -> JsResult<Blob> {
     // get credentials from env — `Transpiler::env_mut` is the safe accessor
     // for the process-singleton dotenv loader (set during init).
@@ -175,7 +180,7 @@ fn construct_s3_file_internal_store(
             .env_mut()
             .get_s3_credentials(),
     );
-    construct_s3_file_with_s3_credentials(global, path, options, &existing_credentials)
+    construct_s3_file_with_s3_credentials(global, path, options, &existing_credentials, conditions)
 }
 
 /// if the credentials have changed, we need to clone it, if not we can just ref/deref it
@@ -189,6 +194,7 @@ pub(crate) fn construct_s3_file_with_s3_credentials_and_options(
     default_storage_class: Option<s3::StorageClass>,
     default_request_payer: bool,
     default_metadata: Option<&s3::Metadata>,
+    conditions: Conditions,
 ) -> JsResult<Blob> {
     let mut aws_options = <s3::S3Credentials>::get_credentials_with_options(
         default_credentials,
@@ -198,6 +204,7 @@ pub(crate) fn construct_s3_file_with_s3_credentials_and_options(
         default_storage_class,
         default_request_payer,
         default_metadata,
+        conditions,
         global,
     )?;
 
@@ -215,6 +222,7 @@ pub(crate) fn construct_s3_file_with_s3_credentials(
     path: PathLike<'static>,
     options: Option<JSValue>,
     existing_credentials: &s3::S3Credentials,
+    conditions: Conditions,
 ) -> JsResult<Blob> {
     let mut aws_options = <s3::S3Credentials>::get_credentials_with_options(
         existing_credentials,
@@ -224,6 +232,7 @@ pub(crate) fn construct_s3_file_with_s3_credentials(
         None,
         false,
         None,
+        conditions,
         global,
     )?;
     let credentials = std::mem::take(&mut aws_options.credentials);
@@ -433,7 +442,9 @@ pub(crate) fn get_presign_url_from(
                 expires = expires_ as usize;
             }
         }
-        credentials_with_options = s3.get_credentials_with_options(Some(options), global)?;
+        let conditions = Conditions::Refused("presign()");
+        credentials_with_options =
+            s3.get_credentials_with_options(Some(options), conditions, global)?;
     }
     let path = s3.path();
 
@@ -495,7 +506,8 @@ pub(crate) fn get_presign_post_from(
         }
         policy = PostPolicy::from_js(global, options)?;
     }
-    let options = s3.get_credentials_with_options(extra_options, global)?;
+    let conditions = Conditions::Refused("presignPost()");
+    let options = s3.get_credentials_with_options(extra_options, conditions, global)?;
     let credentials = &options.credentials;
     // The policy names the bucket. Only a host of Amazon S3 or of R2 says which of its labels are one.
     if credentials.virtual_hosted_style
@@ -604,7 +616,8 @@ pub(crate) fn construct_internal_js(
     path: PathLike<'static>,
     options: Option<JSValue>,
 ) -> JsResult<JSValue> {
-    Ok(construct_s3_file_internal_store(global, path, options)?.into_js(global))
+    let conditions = Conditions::Refused("file()");
+    Ok(construct_s3_file_internal_store(global, path, options, conditions)?.into_js(global))
 }
 
 pub(crate) fn to_js_unchecked(

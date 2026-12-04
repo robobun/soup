@@ -252,7 +252,7 @@ impl ClientSession {
             return client.h3_upgrade_failed(err);
         }
         // RFC 9110 §9.2.2: the origin may have acted on a request that was written.
-        let replay_safe = !st.headers_sent || st.peer_rejected || client.method.is_idempotent();
+        let replay_safe = !st.headers_sent || st.peer_rejected || client.is_safe_to_send_again();
         if client.flags.h3_retried || st.is_streaming_body || !replay_safe {
             self.detach_with(stream, true);
             return client.fail(err);

@@ -1,6 +1,6 @@
 //! `S3Client.copy()` and `S3File.copyTo()`: one CopyObject request, signed and sent as the destination.
 
-use bun_core::{StringView, strings};
+use bun_core::StringView;
 use bun_http_types::date::write_http_date;
 use bun_jsc::{ErrorCode, JSGlobalObject, JSValue, JsResult, bun_string_jsc};
 use bun_ptr::RefPtr;
@@ -17,7 +17,9 @@ use crate::webcore::blob::store::{S3, Store, StoreExt as _};
 use crate::webcore::blob::{Blob, BlobContentType, MAX_SIZE, is_valid_blob_type};
 use crate::webcore::s3::client as s3;
 use crate::webcore::s3::client::error_jsc::s3_error_to_js_with_async_stack;
-use crate::webcore::s3::credentials_jsc::{MAX_METADATA_ENTRIES, get_credentials_with_options};
+use crate::webcore::s3::credentials_jsc::{
+    self, Conditions, MAX_METADATA_ENTRIES, get_credentials_with_options,
+};
 
 /// The source or the destination of a copy.
 pub(crate) enum Object {
@@ -116,23 +118,9 @@ fn entity_tag_condition(
     options: JSValue,
     name: &'static str,
 ) -> JsResult<Option<Box<[u8]>>> {
-    let Some(value) = condition(global, options, name)? else {
-        return Ok(None);
-    };
-    if !value.is_string() {
-        return Err(global.throw_invalid_argument_type_value(name, "string", value));
-    }
-    let text = value.to_utf8(global)?;
-    let entity_tag = strings::trim(text.slice(), b" ");
-    // An empty condition would make the copy unconditional without a word.
-    if entity_tag.is_empty() {
-        return Err(global.throw_invalid_arguments(format_args!("{name} must not be empty")));
-    }
-    if !entity_tag.iter().all(|&c| matches!(c, 0x20..=0x7E)) {
-        return Err(global
-            .throw_invalid_arguments(format_args!("{name} must be printable ASCII characters")));
-    }
-    Ok(Some(Box::from(entity_tag)))
+    condition(global, options, name)?
+        .map(|value| credentials_jsc::entity_tag_condition(global, name, value))
+        .transpose()
 }
 
 /// `options.{name}` as the HTTP date of `x-amz-copy-source-if-modified-since` or `x-amz-copy-source-if-unmodified-since`.
@@ -303,6 +291,7 @@ pub(crate) fn copy(
         defaults.storage_class,
         request_payer,
         None,
+        Conditions::Refused("a copy"),
         global,
     )?;
 

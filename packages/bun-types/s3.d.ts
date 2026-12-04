@@ -784,6 +784,100 @@ declare module "bun" {
   }
 
   /**
+   * The options of an upload: {@link S3Client.write}, {@link S3File.write},
+   * {@link S3File.writer} and `Bun.write()` to an S3 file. They are those of
+   * a client or a file, and the conditions of this one request.
+   *
+   * A condition is an option of the call that writes or deletes, and of
+   * nothing else. `new S3Client()`, `file()`, `presign()`, `presignPost()`,
+   * `list()`, a copy, and `stat()`, `exists()` and `size()` of a client
+   * throw a `TypeError` for one, because they would go on without it.
+   *
+   * When a condition does not hold, the service writes nothing and the
+   * promise rejects with an `S3Error` that has the code of the service:
+   * `PreconditionFailed`. Amazon S3 also has `ConditionalRequestConflict`,
+   * for a request that another one to the same key got in the way of. Send
+   * that one again.
+   *
+   * Bun signs the conditions. It sends the request that has them once:
+   * `retry` does not apply to it, and it is not sent again when a connection
+   * closes before the answer. So when the answer is lost the promise rejects
+   * with a network error, and the object can be there: read the key to
+   * know. A multipart upload has the conditions in the request that
+   * completes it, and Bun aborts the upload that the service refuses.
+   *
+   * Only `undefined` is no condition. Bun throws for `null`, which
+   * `headers.get("etag")` returns for a response without an entity tag.
+   *
+   * @example
+   * ```ts
+   * // Claim a job: of all workers that try, one makes the object
+   * try {
+   *   await s3.write(`claims/${job.id}`, worker.id, { ifNoneMatch: "*" });
+   * } catch (error) {
+   *   if (error.code !== "PreconditionFailed") throw error;
+   *   // another worker has the job
+   * }
+   * ```
+   *
+   * @example
+   * ```ts
+   * // Replace the state that was read, and no state that came after it
+   * const { etag } = await s3.stat("state.json");
+   * const state = await s3.file("state.json").json();
+   * state.count++;
+   * await s3.write("state.json", JSON.stringify(state), { ifMatch: etag });
+   * ```
+   */
+  interface S3WriteOptions extends S3Options {
+    /**
+     * Write only if the key has no object. The value is `"*"`: Amazon S3
+     * takes no other. Bun sends the value as it is, without the spaces
+     * around it, and the service decides.
+     */
+    ifNoneMatch?: string | undefined;
+
+    /**
+     * Write only if the object that the key has now has this entity tag: the
+     * `etag` of {@link S3Stats}, in its quotes. The service refuses the write
+     * when the object has another entity tag now, and when the key has no
+     * object.
+     */
+    ifMatch?: string | undefined;
+  }
+
+  /**
+   * The options of {@link S3Client.delete} and {@link S3File.delete}: those
+   * of a client or a file, and the condition of this one request.
+   */
+  interface S3DeleteOptions extends S3Options {
+    /**
+     * Delete only if the object has this entity tag: the `etag` of
+     * {@link S3Stats}, in its quotes. Otherwise the service deletes nothing
+     * and the promise rejects with an `S3Error` that has the code of the
+     * service: `PreconditionFailed`, and `NoSuchKey` when the key has no
+     * object. As for a write, Bun signs the condition and sends the request
+     * once.
+     *
+     * Only `undefined` is no condition. A delete has no `ifNoneMatch`.
+     *
+     * An entity tag is made from the content, so two objects with the same
+     * bytes can have the same one. Give a lock content that only its holder
+     * has.
+     *
+     * @example
+     * ```ts
+     * // Take a lock, and release it only while it is still this holder's
+     * await s3.write("locks/deploy", crypto.randomUUID(), { ifNoneMatch: "*" });
+     * const lock = await s3.stat("locks/deploy");
+     * // ...
+     * await s3.delete("locks/deploy", { ifMatch: lock.etag });
+     * ```
+     */
+    ifMatch?: string | undefined;
+  }
+
+  /**
    * What a server-side copy resolves with: {@link S3Client.copy} and
    * {@link S3File.copyTo}.
    */
@@ -912,7 +1006,7 @@ declare module "bun" {
      * }
      * ```
      */
-    writer(options?: S3Options): NetworkSink;
+    writer(options?: S3WriteOptions): NetworkSink;
 
     /**
      * Gets a readable stream of the file's content.
@@ -1056,7 +1150,7 @@ declare module "bun" {
         | S3File
         | Blob
         | Archive,
-      options?: S3Options,
+      options?: S3WriteOptions,
     ): Promise<number>;
 
     /**
@@ -1162,8 +1256,15 @@ declare module "bun" {
      *   console.error("Failed to delete file:", err);
      * }
      * ```
+     *
+     * @example
+     * ```ts
+     * // Delete the object that was read, and none with other content that replaced it
+     * const { etag } = await file.stat();
+     * await file.delete({ ifMatch: etag });
+     * ```
      */
-    delete(): Promise<void>;
+    delete(options?: S3DeleteOptions): Promise<void>;
 
     /**
      * Alias for `delete()`, matching the Node.js `fs` API naming.
@@ -1487,7 +1588,7 @@ declare module "bun" {
         | Blob
         | File
         | Archive,
-      options?: S3Options,
+      options?: S3WriteOptions,
     ): Promise<number>;
 
     /**
@@ -1540,7 +1641,7 @@ declare module "bun" {
         | Blob
         | File
         | Archive,
-      options?: S3Options,
+      options?: S3WriteOptions,
     ): Promise<number>;
 
     /**
@@ -1672,7 +1773,7 @@ declare module "bun" {
      * }
      * ```
      */
-    unlink(path: string, options?: S3Options): Promise<void>;
+    unlink(path: string, options?: S3DeleteOptions): Promise<void>;
 
     /**
      * Delete a file from the bucket.
@@ -1695,7 +1796,7 @@ declare module "bun" {
      * }
      * ```
      */
-    static unlink(path: string, options?: S3Options): Promise<void>;
+    static unlink(path: string, options?: S3DeleteOptions): Promise<void>;
 
     /**
      * Delete a file from the bucket.
@@ -1719,7 +1820,7 @@ declare module "bun" {
      * }
      * ```
      */
-    delete(path: string, options?: S3Options): Promise<void>;
+    delete(path: string, options?: S3DeleteOptions): Promise<void>;
 
     /**
      * Delete a file from the bucket.
@@ -1743,7 +1844,7 @@ declare module "bun" {
      * }
      * ```
      */
-    static delete(path: string, options?: S3Options): Promise<void>;
+    static delete(path: string, options?: S3DeleteOptions): Promise<void>;
 
     /**
      * Get the size of a file in bytes, using a HEAD request.

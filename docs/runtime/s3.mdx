@@ -213,6 +213,69 @@ await invoice.write(pdfData, { metadata: {} }); // no metadata
 - An upload replaces the object and its metadata. The metadata of an earlier upload does not stay.
 - `stat()` returns a value as the service sent it. Amazon S3 sends a value that another client stored with other characters than ASCII as an [RFC 2047](https://datatracker.ietf.org/doc/html/rfc2047) encoded word, such as `=?UTF-8?B?Y2Fmw6k=?=`.
 
+### Conditional writes
+
+A write replaces whatever the key has. To write only when the key has no object, or only over the object that you read, pass a condition. The service compares and writes in one step, so when many writers try at once, one of them wins.
+
+```ts s3.ts icon="/icons/typescript.svg" highlight={3}
+// Claim a job: one worker makes the object, and the others get an error
+try {
+  await s3.write(`claims/${job.id}`, workerId, { ifNoneMatch: "*" });
+} catch (error) {
+  if (error.code !== "PreconditionFailed") throw error;
+  // another worker has the job
+}
+```
+
+`ifMatch` takes the entity tag of the object to replace, as `stat()` returns it. The service refuses the write if the object changed since.
+
+```ts s3.ts icon="/icons/typescript.svg" highlight={7}
+// Add one to a counter that other processes write too
+for (;;) {
+  // Read the tag before the content. A newer content with an older tag only fails the write.
+  const { etag } = await s3.stat("counter.json");
+  const counter = await s3.file("counter.json").json();
+  try {
+    await s3.write("counter.json", JSON.stringify({ n: counter.n + 1 }), { ifMatch: etag });
+    break;
+  } catch (error) {
+    if (error.code !== "PreconditionFailed" && error.code !== "ConditionalRequestConflict") throw error;
+    // someone else wrote first: read again
+  }
+}
+```
+
+A delete takes `ifMatch` too:
+
+```ts s3.ts icon="/icons/typescript.svg" highlight={6}
+// Take a lock. Its content is this holder's alone, and so is its entity tag
+await s3.write("locks/deploy", crypto.randomUUID(), { ifNoneMatch: "*" });
+const lock = await s3.stat("locks/deploy");
+// ...
+// Release the lock only while it is still this holder's
+await s3.delete("locks/deploy", { ifMatch: lock.etag });
+```
+
+| Option        | Calls                             | The service writes or deletes only if         |
+| ------------- | --------------------------------- | --------------------------------------------- |
+| `ifNoneMatch` | `write()`, `writer()`             | the key has no object. The value is `"*"`     |
+| `ifMatch`     | `write()`, `writer()`, `delete()` | the object has this entity tag, in its quotes |
+
+If a condition does not hold, nothing is written or deleted and the promise rejects with an `S3Error` that has the code of the service: `PreconditionFailed`, and `NoSuchKey` for `ifMatch` when the key has no object. Amazon S3 also has `ConditionalRequestConflict`, for a request that another one to the same key got in the way of. Send that one again.
+
+- A condition is for one request, so it is an option of the call that writes or deletes: `write()`, `delete()` and `unlink()` of a client and of an `S3File`, `writer()` of an `S3File`, `S3Client.write()`, `S3Client.delete()`, and `Bun.write()` to an `S3File`. `new S3Client()`, `file()`, `presign()`, `presignPost()`, `list()`, a copy, and `stat()`, `exists()` and `size()` of a client throw a `TypeError` for `ifMatch` and `ifNoneMatch`, because they would go on without the condition.
+- `fetch()` to an `s3://` URL takes the conditions as HTTP has them: the `If-None-Match` and `If-Match` headers of a `PUT` or a `POST`, and `If-Match` of a `DELETE`. Bun signs them as it does for `write()`. A refused condition does not reject the promise of `fetch()`: the response has the status 412. `fetch()` rejects for the two keys in its `s3` option.
+- Only `undefined` is no condition. Bun throws for `null` and for an empty string, so a tag that a response did not have cannot become a write without a condition. It also throws for a string in the place of the options: `delete(key, etag)` would delete whatever the key has.
+- Bun signs the condition with the request. If a proxy drops the header, the service refuses the request with `SignatureDoesNotMatch`, and nothing is written.
+- A multipart upload has the condition in the request that completes it. The parts are uploaded first, so the service decides at the end, and Bun aborts an upload that it refuses.
+- The request with the condition is sent once. Bun does not retry it as it retries other upload requests (`retry`), and does not send it again when the connection closes before the answer, as it does for other `PUT` and `DELETE` requests on a connection that it used before. The service can have made the write when its answer is lost, and would refuse a second request because of the first. So after a network error, read the key to know what it has.
+- A `writer()` with a condition rejects `end()` when the upload failed before `end()` was called.
+- Bun sends the value as it is, without the spaces around it, and the service decides. Amazon S3 takes only `"*"` for `ifNoneMatch`, and answers `NotImplemented` for an entity tag there.
+- An entity tag is made from the content, so two objects with the same bytes can have the same tag. A lock needs content that only its holder has.
+- Each condition takes the place of one [metadata](#metadata) key: an upload with one condition has room for 237.
+- `write()` resolves with the number of bytes, not with the entity tag of the new object. A `stat()` after the write returns the tag of the object that the key has then, which can be another writer's.
+- The conditions are for S3. A write to a local file does not read them.
+
 ### Copying files
 
 To copy an object inside S3, call `copy()` on a client or `copyTo()` on an `S3File`. The service makes the copy: Bun sends one request without a body, and no byte of the object comes to your process.
@@ -904,12 +967,13 @@ interface S3File extends Blob {
   stream(options: S3Options): ReadableStream;
   write(
     data: string | Uint8Array | ArrayBuffer | Blob | ReadableStream | Response | Request,
-    options?: BlobPropertyBag,
+    options?: S3WriteOptions,
   ): Promise<number>;
+  writer(options?: S3WriteOptions): NetworkSink;
 
   exists(options?: S3Options): Promise<boolean>;
-  unlink(options?: S3Options): Promise<void>;
-  delete(options?: S3Options): Promise<void>;
+  unlink(options?: S3DeleteOptions): Promise<void>;
+  delete(options?: S3DeleteOptions): Promise<void>;
   presign(options?: S3Options): string;
   presignPost(options?: S3PresignPostOptions): { url: string; fields: Record<string, string> };
 
@@ -963,7 +1027,7 @@ await s3file.delete();
 // await s3File.unlink();
 ```
 
-`delete` is the same as `unlink`.
+`delete` is the same as `unlink`. With `ifMatch`, the service deletes only the object that has that entity tag. See [conditional writes](#conditional-writes).
 
 ## Error codes
 
