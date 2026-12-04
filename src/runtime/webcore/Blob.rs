@@ -29,6 +29,7 @@ use bun_sys::{self, Fd};
 
 use crate::webcore::node_types::{PathLike, PathOrBlob, PathOrFileDescriptor};
 use crate::webcore::s3 as S3;
+use crate::webcore::s3::credentials_jsc::Conditions;
 use crate::webcore::{self, Lifetime, ReadableStream, Request, Response, streams};
 
 bun_core::define_scoped_log!(debug, Blob, visible);
@@ -1033,16 +1034,18 @@ impl BlobExt for Blob {
         };
 
         if let store::Data::S3(s3) = &store.data {
-            let aws_options = match s3.get_credentials_with_options(extra_options, cx.global()) {
-                Ok(o) => o,
-                Err(err) => {
-                    return Ok(JSPromise::rejected_promise_with_caught_exception(
-                        cx.global(),
-                        err,
-                    )?
-                    .to_js());
-                }
-            };
+            let conditions = Conditions::OfAWrite;
+            let aws_options =
+                match s3.get_credentials_with_options(extra_options, conditions, cx.global()) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        return Ok(JSPromise::rejected_promise_with_caught_exception(
+                            cx.global(),
+                            err,
+                        )?
+                        .to_js());
+                    }
+                };
 
             let path = s3.path();
 
@@ -1068,6 +1071,7 @@ impl BlobExt for Blob {
                 None,
                 aws_options.request_payer,
                 aws_options.metadata.clone(),
+                aws_options.precondition.clone(),
                 None,
             ));
         }
@@ -1165,8 +1169,11 @@ impl BlobExt for Blob {
                         None => None,
                     };
 
-                let credentials_with_options =
-                    s3.get_credentials_with_options(Some(options), global_this)?;
+                let credentials_with_options = s3.get_credentials_with_options(
+                    Some(options),
+                    Conditions::OfAWrite,
+                    global_this,
+                )?;
                 // `defer credentialsWithOptions.deinit()` → Drop handles slices.
                 return crate::webcore::s3::client::writable_stream(
                     credentials_with_options.credentials.dupe(),
@@ -1179,6 +1186,7 @@ impl BlobExt for Blob {
                     credentials_with_options.storage_class,
                     credentials_with_options.request_payer,
                     credentials_with_options.metadata,
+                    credentials_with_options.precondition,
                 );
             }
 
@@ -1193,6 +1201,7 @@ impl BlobExt for Blob {
                 None,
                 s3.request_payer,
                 s3.metadata.clone(),
+                Default::default(),
             );
         }
 
@@ -3075,17 +3084,20 @@ fn write_file_with_empty_source_to_destination(
         }
         store::Data::S3(s3) => {
             // create empty file
-            let aws_options =
-                match s3.get_credentials_with_options(options.extra_options, cx.global()) {
-                    Ok(o) => o,
-                    Err(err) => {
-                        return Ok(JSPromise::rejected_promise_with_caught_exception(
-                            cx.global(),
-                            err,
-                        )?
-                        .to_js());
-                    }
-                };
+            let aws_options = match s3.get_credentials_with_options(
+                options.extra_options,
+                Conditions::OfAWrite,
+                cx.global(),
+            ) {
+                Ok(o) => o,
+                Err(err) => {
+                    return Ok(JSPromise::rejected_promise_with_caught_exception(
+                        cx.global(),
+                        err,
+                    )?
+                    .to_js());
+                }
+            };
 
             let mut promise = jsc::JSPromiseStrong::init(cx.global());
             let promise_value = promise.value();
@@ -3103,6 +3115,7 @@ fn write_file_with_empty_source_to_destination(
                 aws_options.storage_class,
                 aws_options.request_payer,
                 aws_options.metadata.as_ref(),
+                &aws_options.precondition,
                 Box::new(move |result| match result {
                     S3UploadResult::Success => promise.resolve(&global, JSValue::js_number(0.0)),
                     S3UploadResult::Failure(err) => {
@@ -3219,8 +3232,11 @@ pub(crate) fn write_file_with_source_destination(
         return Ok(JSPromise::resolved_promise_value(cx.global(), blob_value));
     } else if destination_type == store::DataTag::S3 {
         let s3 = destination_store.data.as_s3();
-        let aws_options = match s3.get_credentials_with_options(options.extra_options, cx.global())
-        {
+        let aws_options = match s3.get_credentials_with_options(
+            options.extra_options,
+            Conditions::OfAWrite,
+            cx.global(),
+        ) {
             Ok(o) => o,
             Err(err) => {
                 return Ok(
@@ -3258,6 +3274,7 @@ pub(crate) fn write_file_with_source_destination(
                             None,
                             aws_options.request_payer,
                             aws_options.metadata.clone(),
+                            aws_options.precondition.clone(),
                             None,
                         ));
                     } else {
@@ -3272,7 +3289,7 @@ pub(crate) fn write_file_with_source_destination(
                 } else {
                     let mut promise = jsc::JSPromiseStrong::init(cx.global());
                     let promise_value = promise.value();
-                    let store = source_store.clone();
+                    let store = destination_store.clone();
                     let written = bytes.len();
                     let global = jsc::GlobalRef::from(cx.global());
                     s3_client::upload(
@@ -3287,6 +3304,7 @@ pub(crate) fn write_file_with_source_destination(
                         aws_options.storage_class,
                         aws_options.request_payer,
                         aws_options.metadata.as_ref(),
+                        &aws_options.precondition,
                         Box::new(move |result| match result {
                             S3UploadResult::Success => {
                                 promise.resolve(&global, JSValue::js_number(written as f64))
@@ -3337,6 +3355,7 @@ pub(crate) fn write_file_with_source_destination(
                         None,
                         aws_options.request_payer,
                         aws_options.metadata.clone(),
+                        aws_options.precondition.clone(),
                         None,
                     ));
                 } else {
@@ -3567,8 +3586,11 @@ pub(crate) fn write_file_internal(
                     {
                         let dest_store = dest_store.clone();
                         let s3 = dest_store.data.as_s3();
-                        let aws_options =
-                            s3.get_credentials_with_options(options.extra_options, cx.global())?;
+                        let aws_options = s3.get_credentials_with_options(
+                            options.extra_options,
+                            Conditions::OfAWrite,
+                            cx.global(),
+                        )?;
                         // SAFETY: exclusive borrow scoped to the call (may run JS).
                         let _ = unsafe { (*body_value).to_readable_stream(cx) }?;
                         let readable_opt = get_stream().or_else(|| {
@@ -3602,6 +3624,7 @@ pub(crate) fn write_file_internal(
                                 None,
                                 aws_options.request_payer,
                                 aws_options.metadata.clone(),
+                                aws_options.precondition.clone(),
                                 None,
                             )));
                         }

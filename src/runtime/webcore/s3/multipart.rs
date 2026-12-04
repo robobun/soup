@@ -13,7 +13,9 @@ use bun_jsc::{
 use bun_ptr::RefPtr;
 use bun_s3_signing::error::S3Error;
 use bun_s3_signing::upload::{Request, Step, Upload};
-use bun_s3_signing::{ACL, Metadata, MultiPartUploadOptions, S3Credentials, StorageClass};
+use bun_s3_signing::{
+    ACL, Metadata, MultiPartUploadOptions, Precondition, S3Credentials, StorageClass,
+};
 use bun_sys as sys;
 
 use crate::webcore::BlobSizeType;
@@ -65,6 +67,8 @@ pub(crate) struct Target {
     pub(crate) request_payer: bool,
     /// Sent with the request that creates the object, which is not a part's.
     pub(crate) metadata: Option<Metadata>,
+    /// Sent with the request that makes the object visible: PutObject, or CompleteMultipartUpload.
+    pub(crate) precondition: Precondition,
 }
 
 /// What is left to report besides the pending `flush()` and `end()`.
@@ -83,6 +87,14 @@ pub(crate) enum Owed {
     },
     /// A `writer()` failed with nothing pending: it takes writes until `end()`.
     Unreported,
+    /// A `writer()` with a condition failed before `end()`, which rejects with this error. Its
+    /// caller asked for an object that is there only if the condition held, and 0 would say that
+    /// it is. `unreported` is as [`Owed::Unreported`]: no `flush()` was pending either.
+    Rejection {
+        code: Box<[u8]>,
+        message: Box<[u8]>,
+        unreported: bool,
+    },
 }
 
 bun_jsc::impl_abort_handle_owner!(NetworkSink, abort_handle, |this, _cause| {
@@ -115,10 +127,14 @@ impl NetworkSink {
         options: MultiPartUploadOptions,
         owed: Owed,
     ) -> RefPtr<Self> {
+        let mut upload = Upload::new(options);
+        if !target.precondition.is_empty() {
+            upload.send_the_object_once();
+        }
         let this = RefPtr::new(Self {
             ref_count: Cell::new(1),
             self_ref: JsCell::new(None),
-            upload: JsCell::new(Upload::new(options)),
+            upload: JsCell::new(upload),
             target,
             poll_ref: JsKeepAlive::active(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
@@ -168,6 +184,9 @@ impl NetworkSink {
             options.acl = target.acl;
             options.storage_class = target.storage_class;
             options.metadata = target.metadata.as_deref();
+        }
+        if let Request::Put(_) | Request::Commit(..) = request {
+            options.precondition = Some(&target.precondition);
         }
         let context = match request {
             // The store bills the parts, so this goes out for a context that stopped too.
@@ -262,10 +281,21 @@ impl NetworkSink {
         let owed = self.owed.take();
         let mut _drain = None;
         if let Owed::Nothing = owed {
-            if !flush.has_value() && !end.has_value() {
-                if let S3UploadResult::Failure(_) = result {
+            let unreported = !flush.has_value() && !end.has_value();
+            if let S3UploadResult::Failure(error) = &result
+                && !end.has_value()
+            {
+                if !self.target.precondition.is_empty() {
+                    self.owed.set(Owed::Rejection {
+                        code: error.code.into(),
+                        message: error.message.into(),
+                        unreported,
+                    });
+                } else if unreported {
                     self.owed.set(Owed::Unreported);
                 }
+            }
+            if unreported {
                 return Ok(());
             }
             _drain = Some(VirtualMachine::get().enter_event_loop_scope());
@@ -375,7 +405,14 @@ impl NetworkSink {
     fn write_chunk(&self, chunk: EncodedChunk<'_>, len: usize) -> Writable<'_> {
         let len = len as BlobSizeType;
         if self.is_ended() {
-            let unreported = matches!(self.owed.get(), Owed::Unreported);
+            let unreported = matches!(
+                self.owed.get(),
+                Owed::Unreported
+                    | Owed::Rejection {
+                        unreported: true,
+                        ..
+                    }
+            );
             return Writable::Owned(if unreported { len } else { 0 });
         }
         // Nothing of a context that stopped is sent, so nothing is taken: the writer waits for the abort.
@@ -450,7 +487,14 @@ impl JsSinkType for NetworkSink {
     fn end_from_js(&self, _: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
         self.finish_input();
         if self.upload.get().is_finished() {
-            self.owed.set(Owed::Nothing);
+            if let Owed::Rejection { code, message, .. } = self.owed.take() {
+                let error = S3Error {
+                    code: &code,
+                    message: &message,
+                };
+                let error = s3_error_to_js(&error, &self.global, Some(&self.target.path));
+                return Ok(JSPromise::rejected_promise(&self.global, error).to_js());
+            }
             return Ok(JSValue::js_number(0.0));
         }
         Ok(self.end_promise.value_or_init(&self.global))

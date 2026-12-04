@@ -139,3 +139,50 @@ function doPresignPost(file: Bun.S3File) {
 }
 
 doPresignPost(s3.file("avatar.png"));
+
+async function doConditionalWrite(file: Bun.S3File) {
+  const credentials = { accessKeyId: "key", secretAccessKey: "secret", bucket: "uploads" };
+  expectType(await s3.write("claims/1", "worker", { ifNoneMatch: "*" })).is<number>();
+  expectType(await file.write("data", { ifMatch: '"9b2cf535f27731c974343645a3985328"' })).is<number>();
+  expectType(await Bun.S3Client.write("claims/1", "worker", { ...credentials, ifNoneMatch: "*" })).is<number>();
+  expectType(file.writer({ ifNoneMatch: "*", partSize: 5 * 1024 * 1024 })).is<Bun.NetworkSink>();
+  expectType(await Bun.write(file, "data", { ifNoneMatch: "*" })).is<number>();
+  expectType(
+    await Bun.write(file, new Response("data"), { ifMatch: '"9b2cf535f27731c974343645a3985328"' }),
+  ).is<number>();
+  // The conditions are for S3.
+  // @ts-expect-error
+  await Bun.write("local.txt", "data", { ifNoneMatch: "*" });
+  // @ts-expect-error
+  await Bun.write(Bun.file("local.txt"), "data", { ifNoneMatch: "*" });
+
+  const { etag } = await file.stat();
+  const write: Bun.S3WriteOptions = { ifMatch: etag, ifNoneMatch: undefined, type: "application/json" };
+  await s3.write("state.json", "{}", write);
+
+  const remove: Bun.S3DeleteOptions = { ifMatch: etag };
+  await s3.delete("state.json", remove);
+  await s3.unlink("state.json", { ifMatch: etag });
+  await file.delete({ ifMatch: etag });
+  await file.unlink({ ifMatch: etag });
+  await file.delete();
+  await Bun.S3Client.delete("state.json", { ...credentials, ifMatch: etag });
+
+  // A condition is for one write or delete.
+  // @ts-expect-error
+  s3.file("state.json", { ifNoneMatch: "*" });
+  // @ts-expect-error
+  new Bun.S3Client({ ifMatch: etag });
+  // @ts-expect-error
+  s3.presign("state.json", { method: "PUT", ifNoneMatch: "*" });
+  // @ts-expect-error
+  await s3.stat("state.json", { ifMatch: etag });
+  // @ts-expect-error
+  await s3.delete("state.json", { ifNoneMatch: "*" });
+  // @ts-expect-error
+  await s3.write("state.json", "{}", { ifNoneMatch: true });
+  // @ts-expect-error
+  await s3.write("state.json", "{}", { ifMatch: null });
+}
+
+doConditionalWrite(s3.file("state.json"));
