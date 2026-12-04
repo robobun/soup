@@ -227,6 +227,8 @@ enum class CommonStringsForRust : uint8_t {
     fetchOptionUnix = 31,
     fetchOptionVerbose = 32,
     fetchBasic = 33,
+    s3OptionIfMatch = 34,
+    s3OptionIfNoneMatch = 35,
 };
 
 static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust commonString)
@@ -301,6 +303,10 @@ static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust c
         return commonStrings.fetchOptionVerboseString();
     case CommonStringsForRust::fetchBasic:
         return commonStrings.fetchBasicString();
+    case CommonStringsForRust::s3OptionIfMatch:
+        return commonStrings.s3OptionIfMatchString();
+    case CommonStringsForRust::s3OptionIfNoneMatch:
+        return commonStrings.s3OptionIfNoneMatchString();
     default: {
         ASSERT_NOT_REACHED();
         return jsUndefined();

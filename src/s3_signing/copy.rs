@@ -3,7 +3,7 @@
 use bun_core::strings;
 
 use crate::credentials::{S3Credentials, bucket_and_key, encode_uri_component, normalize_name};
-use crate::metadata::{AmzHeaders, Metadata, MetadataError};
+use crate::metadata::{AmzHeaders, Metadata, MetadataError, sorts_before};
 
 const COPY_SOURCE: &[u8] = b"x-amz-copy-source";
 const IF_MATCH: &[u8] = b"x-amz-copy-source-if-match";
@@ -20,17 +20,6 @@ const NAMES: [&[u8]; CopyHeaders::COUNT] = [
     IF_UNMODIFIED_SINCE,
     METADATA_DIRECTIVE,
 ];
-
-const fn sorts_before(a: &[u8], b: &[u8]) -> bool {
-    let mut i = 0;
-    while i < a.len() && i < b.len() {
-        if a[i] != b[i] {
-            return a[i] < b[i];
-        }
-        i += 1;
-    }
-    a.len() < b.len()
-}
 
 // `sign_request` writes the entries of an `AmzHeaders` between these two headers only.
 const _: () = {

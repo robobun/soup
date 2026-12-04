@@ -335,6 +335,32 @@ fn commit_and_abort_share_their_retries() {
 }
 
 #[test]
+fn an_upload_with_a_condition_sends_its_put_once() {
+    let mut upload = with_retries(3);
+    upload.send_the_object_once();
+    upload.write(b"abc");
+    upload.end();
+    let put = ready(&mut upload).remove(0);
+    let step = upload.on_failure(put, ERROR, CAN_COMMIT);
+    assert_eq!(step, Step::Failed(ERROR, None));
+}
+
+#[test]
+fn an_upload_with_a_condition_sends_its_commit_once_and_retries_its_parts_and_its_abort() {
+    let mut upload = with_retries(1);
+    upload.send_the_object_once();
+    let part = sending(&mut upload, b"aaaa").remove(0);
+    let part = resent(upload.on_failure(part, ERROR, CAN_COMMIT));
+    let _ = upload.on_success(part, b"e");
+    upload.end();
+    let commit = ready(&mut upload).remove(0);
+    let step = upload.on_failure(commit, ERROR, CAN_COMMIT);
+    assert_eq!(step, failed_and_aborts());
+    let abort = resent(upload.on_failure(Request::Abort(id()), ERROR, CAN_COMMIT));
+    assert_eq!(upload.on_failure(abort, ERROR, CAN_COMMIT), Step::Nothing);
+}
+
+#[test]
 fn commit_is_not_retried_without_a_chance() {
     let mut upload = with_retries(1);
     let commit = committing(&mut upload);
