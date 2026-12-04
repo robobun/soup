@@ -2847,6 +2847,30 @@ declare module "bun" {
   ): Promise<number>;
 
   /**
+   * Upload `input` to an object of S3, with the options of an S3 write.
+   *
+   * @category File System
+   *
+   * @param destination The S3 file to write to
+   * @param input The data to upload
+   * @param options The S3 options of this write. `ifNoneMatch` and `ifMatch` make it conditional.
+   *
+   * @returns A promise that resolves with the number of bytes written.
+   *
+   * @example
+   * ```ts
+   * // Write only if the key has no object
+   * await Bun.write(s3.file("claims/job-1"), workerId, { ifNoneMatch: "*" });
+   * ```
+   */
+  function write(
+    destination: S3File,
+    input:
+      Blob | NodeJS.TypedArray | ArrayBufferLike | string | BlobPart[] | Archive | ReadableStream | Response | Request,
+    options?: S3WriteOptions,
+  ): Promise<number>;
+
+  /**
    * Persist a {@link Response} or {@link Request} body to disk. The body is
    * streamed into the file as it arrives.
    *

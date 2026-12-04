@@ -16179,6 +16179,314 @@ Files: `packages/bun-uws/src/HttpResponse.h`, `Http2Context.h`, `Http3Response.h
 `docs/runtime/http/server.mdx`, `test/js/bun/http/serve.test.ts`, `serve-http2.test.ts`,
 `serve-http2-fixture.ts`, `serve-http3.test.ts`, `test/integration/bun-types/fixture/serve.ts`.
 
+### 2026-12-04: conditional writes for S3, `ifNoneMatch` and `ifMatch` on `write()`, `writer()` and `delete()`
+
+Two processes that write one key replace each other's object, and the S3 client had no way to
+prevent it. A lock, a claim on a job, and a state file that several workers update each need one
+write that the service refuses when the key changed: `If-None-Match: *` (write only if the key has
+no object) and `If-Match: <etag>` (write only over the object that was read). No request of the
+client could carry either header. oven-sh/bun#17339 (21 upvotes) asks for conditional writes and
+for user metadata. The metadata came on 2026-09-27, and this is the other half. A comment there
+of October 2026 has the measurements of a job queue on S3: with `fetch` and their own signing
+code, 32 `PUT`s at once with `If-None-Match: *` gave one 200 and 31 times 412. It asks for
+`ifMatch` and `ifNoneMatch` on `write()`, a 412 that is an error of its own, and optionally a
+conditional `delete()`. No pull request upstream has it. Now:
+
+```ts
+import { s3 } from "bun";
+
+// Claim a job: of all workers that try, one makes the object
+try {
+  await s3.write(`claims/${job.id}`, workerId, { ifNoneMatch: "*" });
+} catch (error) {
+  if (error.code !== "PreconditionFailed") throw error;
+  // another worker has the job
+}
+
+// Replace the state that was read, and no state that came after it
+const { etag } = await s3.stat("state.json");
+const state = await s3.file("state.json").json();
+await s3.write("state.json", JSON.stringify({ ...state, n: state.n + 1 }), {
+  ifMatch: etag,
+});
+
+// A large upload: the service decides when the upload is completed
+const writer = s3.file("exports/2026.csv").writer({ ifNoneMatch: "*" });
+for await (const chunk of rows) writer.write(chunk);
+await writer.end();
+
+// Take a lock, and release it only while it is still this holder's
+await s3.write("locks/deploy", crypto.randomUUID(), { ifNoneMatch: "*" });
+const lock = await s3.stat("locks/deploy");
+await s3.delete("locks/deploy", { ifMatch: lock.etag });
+
+// With fetch(), the conditions are the headers that HTTP has for them
+await fetch("s3://bucket/claims/1", {
+  method: "PUT",
+  body: workerId,
+  headers: { "If-None-Match": "*" },
+});
+```
+
+What it is:
+
+- `ifNoneMatch` and `ifMatch` are options of the call that writes: `write()` of a client and of
+  an `S3File`, `S3Client.write()`, `Bun.write()` to an S3 file or an `s3://` URL, and `writer()`.
+  `delete()` and `unlink()` take `ifMatch`, in each of their seven forms. The value is a string
+  that Bun sends as it is, without the spaces around it: `"*"`, or the `etag` of `stat()` in its
+  quotes.
+- When the condition does not hold, the service writes or deletes nothing and the promise rejects
+  with its `S3Error`: `PreconditionFailed` (412), and `NoSuchKey` for `ifMatch` when the key has
+  no object. The error has the key in `path`.
+- A condition is for one request, so nothing stores one. `new S3Client()`, `file()`, `presign()`,
+  `presignPost()`, `list()`, a copy, and `stat()`, `exists()` and `size()` of a client throw a
+  `TypeError` for either key, before any request, and so does `delete()` for `ifNoneMatch`. Each
+  of them would have gone on without the condition, and a write that was meant to be refused
+  would have replaced the object. Until today every call did exactly that: the keys were not
+  read.
+- Only `undefined` is no condition. `null` (what `headers.get("etag")` gives for no header), an
+  empty string and a value that is not printable ASCII throw. So does a string in the place of
+  the options, for the calls that take a condition: `delete(key, etag)` deleted whatever the key
+  had.
+- The conditions are signed. Signature Version 4 asks only for `host` and the `x-amz-*` headers,
+  so the header could have gone out next to `Range`, outside the signature. A proxy that drops an
+  unsigned `If-None-Match` turns the claim into an overwrite, with a 200. Signed, the same request
+  is a 403 (`SignatureDoesNotMatch`), and one test puts such a proxy in front of the server.
+- A multipart upload has the condition in `CompleteMultipartUpload`, which is where Amazon S3
+  reads it, and not in the requests that create the upload and send its parts. When the service
+  refuses, Bun aborts the upload, so no parts stay behind.
+- The request with the condition is sent once, in two layers. The uploads of a stream and of a
+  `writer()` send a request that failed again, up to `retry` times (3 by default), and the HTTP
+  client sends a `PUT` or a `DELETE` again when a connection that it used before closes before
+  the answer. Both are wrong with a condition: when the answer is lost, the service may have
+  written the object, and refuses the second request because of the first. The caller would read
+  `PreconditionFailed` as "another worker has the job", and nobody would run it. So `retry` does
+  not apply to `PutObject` and `CompleteMultipartUpload` with a condition, and the HTTP client
+  has a flag for a request that it must not send a second time, which a request with a condition
+  sets. A lost answer is a network error, and the object may be there. Before these rules a
+  refused claim of a stream was four requests. The parts of an upload and its abort keep their
+  retries.
+- `end()` of a `writer()` with a condition rejects when the upload failed before `end()` was
+  called, also when a `flush()` that waited has the error already. Without a condition it resolves
+  with 0 there, which is upstream's behaviour (oven-sh/bun#43133 reports it, and is closed), and
+  for a claim 0 would say that the object is there.
+- A 412 without an error document gets the code `PreconditionFailed` too, for services and
+  proxies that answer with the status alone. Only a request that has a condition reads a 412 that
+  way. For any other request it stays `UnknownError`.
+- `fetch()` to an `s3://` URL signs and sends the `If-None-Match` and `If-Match` headers of a
+  `PUT` or a `POST`, and `If-Match` of a `DELETE`. Until today it dropped them, as it drops each
+  header of the caller but `Content-Type` and `Range`, and the write was made without the
+  condition. A refused condition is a response with the status 412. That holds for a stream body
+  too, which has the condition in the request that completes its upload, and whose other
+  failures are a 500 with the code as the status text. `If-None-Match` on a `DELETE` is a
+  `TypeError`, as `ifNoneMatch` is for `delete()`: DeleteObject does not read it, and the object
+  would be deleted. `fetch()` rejects for the two keys in its `s3` option, and a `GET` sends no
+  condition, as before.
+
+The shape comes from a design review that weighed six candidates before any code was written.
+It picked one that this commit does not build, and the reason belongs here. Its first choice
+parses the options of a call once and carries them to the signer as one value, in place of the
+ten to fourteen positional arguments that each upload route forwards today, and it counts eight
+places where that forwarding drops an option now. That is about 3,400 lines in 31 to 34 files,
+most of them a refactor of code that upstream changes every week, and `REVIEW.md` asks for a
+maintainer's agreement before a feature brings a new cross-cutting abstraction. The review names
+that as its open question, and gives the answer for "no refactor in this work": the feature on the
+forwarding that is there, with the same rules (a signed condition, a stance at every parse, one
+request, no stored default). This commit is that answer, and the refactor is a question for the
+maintainers.
+
+How it is built:
+
+- `bun_s3_signing::Precondition` holds the two values, and `precondition.rs` is the only file
+  that names the headers of a request. Its constructor returns an error for a value that is not a
+  header value, in release builds too. A compile-time check holds that the two names sort between
+  `host` and `x-amz-acl`, and one more that `x-amz-acl` sorts before the entries of the list
+  below.
+- The signer got no new parameter. `sign_request` already signs a sorted list of extra headers
+  (`AmzHeaders`: the metadata, and the headers of a copy). The conditions are the first entries of
+  that list, and `SignedHeaders::write` and `CanonicalRequest::format` write them after `host` in
+  the arm that has a list. A request without a list takes the arm it took before.
+- `execute_simple_s3_request`, the one function that every write and delete of the client
+  passes, does the three things that a condition needs: it builds the list, it tells the HTTP
+  client to send the request once, and it marks the task, so that only this request reads a bare
+  412 as its condition. `fetch()` signs its own request of bytes, and does the first two there.
+- The HTTP client has `Flags::send_once`, and `is_safe_to_send_again()` reads it next to the
+  method. The two places that send a request a second time ask that function: `retries_on_close()`
+  for HTTP/1.1 and `retry_or_fail()` for HTTP/3. The first version of this fix asked for a
+  connection of its own instead (`disable_keepalive`). That was a handshake and a socket in
+  TIME-WAIT for each conditional request, and it did not cover HTTP/3: a reviewer's probe made a
+  conditional `PUT` arrive at two servers there. With the flag it arrives once.
+- `get_credentials_with_options`, the one parser of S3 options, takes a `Conditions` stance that
+  each of its callers has to state: `OfAWrite`, `OfADelete`, `Refused(name)`, or `ReadLater` for
+  the first of the two parses of a client-level call. A new entry point cannot forget the keys,
+  because it does not compile without a stance. Each key is read once by a call: a test counts
+  the reads with getters for five calls, and a `Proxy` shows the same at 18 entry points.
+- The two keys are read through the cached names of `BunCommonStrings.h`, as the options of
+  `fetch()` are.
+- `Upload::send_the_object_once()` is the switch of the state machine in `bun_s3_signing::upload`
+  for the retry rule, and `NetworkSink` turns it on when its target has a condition.
+- A writer that failed keeps the code and the message of the failure as bytes
+  (`Owed::Rejection`), and `end()` makes the JavaScript error. The first draft made the error
+  where the upload failed, which is not a host call: it crashed for a writer of a `ShadowRealm`
+  that was collected, and it let a worker run on after `terminate()`.
+- `upload_stream` marks its promise as handled when its caller takes the result through a
+  callback. `fetch()` is that caller, and it dropped the promise: each failed upload of a stream
+  through `fetch()` was an unhandled rejection next to the response.
+
+Tests. `test/js/bun/s3/s3-conditional-write.test.ts`, 29 tests against the S3 server of the tests,
+which verifies signatures and applies the conditions:
+
+- a write with each condition is one `PutObject` with `if-none-match` or `if-match` in the list of
+  signed headers. One of 16 writes at once makes the object, and a compare-and-swap loop of eight
+  writers loses no update;
+- six ways to write times twelve kinds of data (a string, an empty string, bytes, an
+  `ArrayBuffer`, a `Blob`, a `Response`, a `Request`, a `Response` of a stream, a stream, a local
+  file, an S3 file, an archive): each makes the object once and is refused the second time;
+- a multipart upload: the condition is in `CompleteMultipartUpload` alone, with `ifNoneMatch` and
+  with `ifMatch`, and a refused upload is one `CompleteMultipartUpload` and one
+  `AbortMultipartUpload` with `retry: 3`;
+- a writer whose parts fail before `end()`, with and without a `flush()` that waits;
+- the seven forms of `delete()`, a delete of a key without an object, 23 calls that refuse a
+  condition (46 cases), an entity tag in the place of the options, the values that throw, getters
+  that count their reads, and `undefined` as no condition. After each group the test sends one
+  more request and expects the server to have seen that one alone: the first draft compared a
+  count that could not have changed yet;
+- a proxy that strips the headers (403, the object is kept), a server that answers 412 without a
+  body, with text, and to a request without a condition;
+- a raw socket that reads a request with a condition and closes. For `write()`, `delete()`, a
+  `writer()` with `retry: 3` and a `PUT` and a `DELETE` of `fetch()`, the request comes once, on a
+  connection that had a request before it, which is where the HTTP client sends a `PUT` without a
+  condition a second time;
+- the headers that the HTTP client has room for: 236 metadata keys, two conditions and every
+  other header that the options of a write can add arrive at a raw socket, and each signed
+  header is among them. One key more throws, also when the keys are those of the client;
+- `fetch()`: the headers on a `PUT`, a `POST` and a `DELETE`, a stream of one request and one of
+  two parts (412 for both), a stream that fails as the upload starts (no unhandled rejection), an
+  empty value, `If-None-Match` on a `DELETE`, and a `GET` that sends no condition.
+
+On the released 1.4.3 all 29 fail. `bun_s3_signing` has seven new unit tests (31 in all): the
+signed list and the canonical request with conditions, with the headers of a copy next to them, a
+value that is refused, and the retry rule. On the final debug build: the 26 test files of
+`test/js/bun/s3/`, `fetch.test.ts`, `fetch-args.test.ts`, `fetch-keepalive.test.ts`,
+`fetch-http3-client.test.ts`, `proxy.test.ts`, `serve.test.ts` and `archive.test.ts`. Red in
+them: three tests of `fetch.test.ts` that need the public internet and three that run out of
+time, one test of `serve.test.ts` that expects a low port to be refused (the container runs as
+root), and the tests of `s3-list-objects.test.ts` that the notes below name.
+
+Five readers went over the first draft, each with one question and with probes against the test
+server: a way to name a condition and still get a write without it, the signer, the failures,
+the tests with the types and the docs, and what a call without a condition pays. What they found
+is in the points above: the replay of the HTTP client, the error made outside a host call, the
+`end()` after a `flush()`, the headers of `fetch()`, the metadata of a client that the limit did
+not count, an entity tag in the place of the options, a bare 412 that every request read as a
+condition, six calls that read the keys twice, and the tests that could not fail. They also found
+claims in the docs that nothing in the repository shows. Those are gone: what other services do
+with an entity tag in `ifNoneMatch`, and when exactly Amazon S3 answers
+`ConditionalRequestConflict`. Three readers then went over the fixes. They found the replay over
+HTTP/3, `If-None-Match` on a `DELETE` of `fetch()`, the 500 that a stream through `fetch()` got
+for a refused condition, the uploads that fail as they start, which still left an unhandled
+rejection, and that the first form of the check on the options broke
+`keys.map(client.delete, client)`, where `map` passes an index. The check is for a string now.
+
+What a call pays that names no condition:
+
+- With an options object, two more property reads for each call, by a cached name:
+  `client.write()` reads 40 properties where it read 38, `file.write()` 23 for 21,
+  `new S3Client()` 20 for 18. Without an options object, none.
+- No allocation. `S3CredentialsWithOptions` is 552 bytes for 520 (on the stack), a `writer()` and
+  a stream upload hold 32 bytes more, and a request of the S3 client and one of the HTTP client
+  one `bool` each.
+- `fetch()` to `s3://` looks for the two headers among those of a `PUT`, a `POST` or a `DELETE`.
+- The HTTP client reads the new flag only where it decides to send a request again.
+- A call with a condition pays for it: a single `PutObject` copies the metadata entries into
+  the signed list.
+
+What changes for code that exists:
+
+- An options object with `ifMatch` or `ifNoneMatch` was read as if the keys were not there. Now
+  the write or the delete has the condition, and every other call throws.
+- `delete()`, `unlink()` and the `write()` of a client throw for a string in the place of the
+  options. Any other value that is not an object is not read, as before.
+- `fetch()` to `s3://` with one of the two headers on a `PUT`, a `POST` or a `DELETE` can now get
+  a 412, and throws for an empty value and for `If-None-Match` on a `DELETE`.
+- The error of a failed write of bytes in one request has `path`. It had none, because the path
+  came from the source.
+- A `fetch()` of a stream to `s3://` whose upload fails resolves with its 500 response, as
+  before, and no longer leaves an unhandled rejection next to it. That one is upstream's
+  (1.4.3 has it for every failure on that route), it got in the way of a refused condition, and
+  it is reported to upstream on its own. An upload that does not start, for a stream that was
+  read before, is as it was: the rejection is all that reports it.
+
+Not done, and known:
+
+- `write()` resolves with the number of bytes, and not with the entity tag of the new object,
+  which the issue also asks for. A compare-and-swap reads the tag with `stat()`, in a second
+  request.
+- No condition for a presigned `PUT`, for the destination of a copy (a copy has the conditions of
+  its source since 2026-10-25), or for a read: `presign()` and a copy throw, and a `GET` sends no
+  `If-None-Match`.
+- `exists()` and `stat()` of an `S3File`, and the static `S3Client.exists()`, `size()` and
+  `stat()` with an `S3File` in the place of the path, read no options at all, as before, so they
+  do not throw for the keys. The types give them no options.
+- A write to a local file does not read the keys. TypeScript rejects them there.
+- The types of `Bun.write()` have the two options for an `S3File`. For an `s3://` URL, which
+  takes them too, they have none.
+- A copy with a condition on its source still reads a 412 without an error document as
+  `UnknownError`.
+- Over HTTP/2, which the client speaks behind a flag, a request with a condition can share a
+  connection. The client sends a request again there only when the server refused the stream,
+  which says that it did not act on it. The rule for HTTP/3 has no test in the suite, only the
+  probe.
+- `Bun.write(destination, archive)` gives its S3 options to the upload directly. For a source
+  without bytes that route would parse the options of the call again and find none. No archive
+  is empty, so nothing reaches it.
+- No test receives `ConditionalRequestConflict`: the server of the tests knows the code and
+  never answers with it.
+- Not measured: the size of the binary. No release build of the two trees was made.
+- Rust, and two cached property names in C++, in files that every platform builds. Compiled and
+  tested on Linux x64.
+- The refactor that the design review put first, which is a question for the maintainers.
+
+Rebase notes. Upstream had 27 new commits, and 16 of the 94 patches had conflicts. All 94 are on
+top of oven-sh/bun 39b49458ab, and nothing is dropped. Three upstream changes are behind most of
+it:
+
+- oven-sh/bun#49973 removed the nested event loop from plugins, preloads and the inspector, and
+  `Bun.build` sets up its plugins asynchronously now. Watch mode of `Bun.build` carries its
+  inputs through the new steps (`build_impl`, `continue_build`, `on_resolve_setup`,
+  `start_build`). The tests of `db.backup()` in `bun:sqlite` spun the loop inside a `require()`,
+  which is gone: they spin it in an async macro now. That found a bug of the patch itself. A
+  backup that a macro starts waited for a task of the program's loop, which the loop of a macro
+  does not run, so it never finished. It steps on a timer there now.
+- oven-sh/bun#49940 carries known paths through the package manager. `path:` for git
+  dependencies and `#semver:` ranges took the new parameters.
+- oven-sh/bun#49985 and #49988 rewrote error messages. Nine patches had tests or docs that
+  quoted the old text, among them `bun pm`, the `bytes` loader, bundler plugins, import
+  attributes, the shell parser and JWT.
+
+Two patches merged cleanly and did not compile: MessagePack called a WTF function that the new
+WebKit renamed (`convertReplacingUnpairedSurrogates`), and in-source tests read a variable of
+`load_test_file`, which upstream split in two. The rest were docs pages that upstream rewrote
+(`install.mdx`, `pm.mdx`, `compatibility.mdx`, `debugging.mdx`), the hash of an AOT module
+(Web Locks), and lines next to each other in `cli/mod.rs`, `VirtualMachine.rs`, `bundle_v2.rs`
+and `lockfile.rs`. After the rebase: the debug build on Linux, and on it the 159 test files that
+the patches touch. What stays red there was traced to the container or to upstream in each case:
+MySQL and Postgres of this container, the version of the host's Node, test dependencies that are
+not installed, a stack frame in one AOT test, one ANSI snapshot, two lints and a few tests that
+run out of time in a debug build, and the tests that need `vendor/WebKit`. In
+`s3-list-objects.test.ts` one test of a big response takes 6.5 seconds in the debug build, and
+the tests that run next to it time out: with a longer timeout all 42 pass.
+
+Files: `src/s3_signing/precondition.rs` (new), `metadata.rs`, `credentials.rs`,
+`credentials/tests.rs` (new), `copy.rs`, `upload.rs`, `upload/tests.rs`, `lib.rs`,
+`src/runtime/webcore/s3/credentials_jsc.rs`, `simple_request.rs`, `multipart.rs`, `client.rs`,
+`copy.rs`, `src/runtime/webcore/S3Client.rs`, `S3File.rs`, `Blob.rs`, `blob/Store.rs`,
+`fetch.rs`, `fetch/FetchTasklet.rs`, `src/http/lib.rs`, `h2_client/dispatch.rs`,
+`h3_client/ClientSession.rs`, `src/runtime/api/BunObject.rs`, `src/jsc/CommonStrings.rs`,
+`src/jsc/bindings/BunCommonStrings.h`, `BunCommonStrings.cpp`, `packages/bun-types/s3.d.ts`,
+`bun.d.ts`, `docs/runtime/s3.mdx`, `test/js/bun/s3/s3-conditional-write.test.ts` (new),
+`test/integration/bun-types/fixture/s3.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

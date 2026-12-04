@@ -11,8 +11,8 @@ use bun_jsc::{
 };
 
 use bun_s3_signing::{
-    ACL, Metadata, MetadataError, MultiPartUploadOptions, S3Credentials, S3CredentialsWithOptions,
-    StorageClass,
+    ACL, AmzHeaders, Metadata, MetadataError, MultiPartUploadOptions, Precondition, S3Credentials,
+    S3CredentialsWithOptions, StorageClass,
 };
 use bun_url::URL;
 
@@ -58,6 +58,20 @@ const ACL_ONE_OF: &str = "\"private\", \"public-read\", \"public-read-write\", \
 const STORAGE_CLASS_ONE_OF: &str = "\"STANDARD\", \"STANDARD_IA\", \"INTELLIGENT_TIERING\", \"EXPRESS_ONEZONE\", \
 \"ONEZONE_IA\", \"GLACIER\", \"GLACIER_IR\", \"REDUCED_REDUNDANCY\", \"OUTPOSTS\", \"DEEP_ARCHIVE\", \"SNOW\"";
 
+/// What a call does with `ifMatch` and `ifNoneMatch`. A condition is for one request, and a call whose options
+/// name one does not go on without it: the request would write or delete what the condition was there to keep.
+#[derive(Clone, Copy)]
+pub(crate) enum Conditions {
+    /// PutObject and CompleteMultipartUpload take both.
+    OfAWrite,
+    /// DeleteObject takes `ifMatch`.
+    OfADelete,
+    /// The call reads these options again for the request that it sends, and that parse decides.
+    ReadLater,
+    /// The call sends no request that takes a condition. The error has its name, as in `file()`.
+    Refused(&'static str),
+}
+
 pub(crate) fn get_credentials_with_options(
     this: &S3Credentials,
     default_options: MultiPartUploadOptions,
@@ -66,6 +80,7 @@ pub(crate) fn get_credentials_with_options(
     default_storage_class: Option<StorageClass>,
     default_request_payer: bool,
     default_metadata: Option<&Metadata>,
+    conditions: Conditions,
     global_object: &JSGlobalObject,
 ) -> JsResult<S3CredentialsWithOptions> {
     bun_analytics::features::s3.fetch_add(1, Ordering::Relaxed);
@@ -265,17 +280,28 @@ pub(crate) fn get_credentials_with_options(
             }
 
             new_credentials.metadata = get_metadata(opts, global_object)?;
+            new_credentials.precondition = get_precondition(opts, global_object, conditions)?;
+        } else if let Conditions::OfAWrite | Conditions::OfADelete = conditions
+            && opts.is_string()
+        {
+            // `delete(key, etag)` would delete whatever the key has now.
+            return Err(global_object
+                .throw_invalid_arguments(format_args!("options must be an object or undefined")));
         }
     }
     if new_credentials.metadata.is_none() {
         new_credentials.metadata = default_metadata.cloned();
+    }
+    if let Conditions::OfAWrite = conditions {
+        let metadata = new_credentials.metadata.as_deref();
+        check_metadata_room(global_object, metadata, &new_credentials.precondition)?;
     }
     Ok(new_credentials)
 }
 
 /// What [`get_credentials_with_options`] would read now, for a write that begins later.
 pub(crate) fn copy_options(options: JSValue, global: &JSGlobalObject) -> JsResult<JSValue> {
-    const NAMES: [&str; 18] = [
+    const NAMES: [&str; 20] = [
         "accessKeyId",
         "secretAccessKey",
         "region",
@@ -294,6 +320,8 @@ pub(crate) fn copy_options(options: JSValue, global: &JSGlobalObject) -> JsResul
         "contentEncoding",
         "requestPayer",
         "metadata",
+        "ifMatch",
+        "ifNoneMatch",
     ];
     if !options.is_object() {
         return Ok(options);
@@ -309,6 +337,139 @@ pub(crate) fn copy_options(options: JSValue, global: &JSGlobalObject) -> JsResul
         }
     }
     Ok(copy)
+}
+
+/// A condition of a write is one more signed header of the request that has the metadata.
+pub(crate) fn check_metadata_room(
+    global: &JSGlobalObject,
+    metadata: Option<&AmzHeaders>,
+    precondition: &Precondition,
+) -> JsResult<()> {
+    let room = MAX_METADATA_ENTRIES - precondition.len();
+    if !precondition.is_empty() && metadata.is_some_and(|it| it.entries().len() > room) {
+        return Err(global.throw_invalid_arguments(format_args!(
+            "metadata must not have more than {room} keys in a request with a condition"
+        )));
+    }
+    Ok(())
+}
+
+/// `opts.ifMatch` and `opts.ifNoneMatch`, read or refused as `conditions` says.
+fn get_precondition(
+    opts: JSValue,
+    global: &JSGlobalObject,
+    conditions: Conditions,
+) -> JsResult<Precondition> {
+    use bun_jsc::CommonString;
+
+    const IF_MATCH: &str = "ifMatch";
+    const IF_NONE_MATCH: &str = "ifNoneMatch";
+
+    if let Conditions::ReadLater = conditions {
+        return Ok(Precondition::default());
+    }
+    // Only `undefined` is no condition: `Headers.get("etag")` is `null` for no header.
+    let if_match = opts.get_common_string(global, CommonString::S3OptionIfMatch)?;
+    let if_none_match = opts.get_common_string(global, CommonString::S3OptionIfNoneMatch)?;
+    match conditions {
+        Conditions::OfADelete if if_none_match.is_some() => {
+            return Err(not_of_a_delete(global, IF_NONE_MATCH, IF_MATCH));
+        }
+        Conditions::Refused(call) => {
+            let named = (if_match.map(|_| (IF_MATCH, "write(), writer() and delete()")))
+                .or(if_none_match.map(|_| (IF_NONE_MATCH, "write() and writer()")));
+            if let Some((name, takers)) = named {
+                return Err(global.throw_invalid_arguments(format_args!(
+                    "{name} is an option of {takers}, not of {call}"
+                )));
+            }
+        }
+        Conditions::OfAWrite | Conditions::OfADelete | Conditions::ReadLater => {}
+    }
+    precondition(
+        global,
+        if_match
+            .map(|value| entity_tag_condition(global, IF_MATCH, value))
+            .transpose()?,
+        if_none_match
+            .map(|value| entity_tag_condition(global, IF_NONE_MATCH, value))
+            .transpose()?,
+    )
+}
+
+/// The conditions that `fetch()` has for a write or a delete: its `If-Match` and `If-None-Match` headers.
+pub(crate) fn precondition_of_headers(
+    headers: &bun_http::Headers,
+    of_a_delete: bool,
+    global: &JSGlobalObject,
+) -> JsResult<Precondition> {
+    const IF_MATCH: &str = "If-Match";
+    const IF_NONE_MATCH: &str = "If-None-Match";
+
+    let condition = |name: &'static str| {
+        (headers.get(name.as_bytes()))
+            .map(|value| entity_tags(global, name, value))
+            .transpose()
+    };
+    let if_none_match = condition(IF_NONE_MATCH)?;
+    if of_a_delete && if_none_match.is_some() {
+        return Err(not_of_a_delete(global, IF_NONE_MATCH, IF_MATCH));
+    }
+    precondition(global, condition(IF_MATCH)?, if_none_match)
+}
+
+/// DeleteObject does not read `If-None-Match`: it would delete the object that the caller meant to keep.
+fn not_of_a_delete(
+    global: &JSGlobalObject,
+    if_none_match: &str,
+    if_match: &str,
+) -> bun_jsc::JsError {
+    global.throw_invalid_arguments(format_args!(
+        "{if_none_match} is not a condition of a delete: DeleteObject takes {if_match} only"
+    ))
+}
+
+fn precondition(
+    global: &JSGlobalObject,
+    if_match: Option<Box<[u8]>>,
+    if_none_match: Option<Box<[u8]>>,
+) -> JsResult<Precondition> {
+    Precondition::new(if_match, if_none_match).map_err(|_| {
+        global.throw_invalid_arguments(format_args!(
+            "a condition must be printable ASCII characters"
+        ))
+    })
+}
+
+/// `value` as the value of an `If-Match` or `If-None-Match` header, or of the `x-amz-copy-source-` one of a copy:
+/// `*` or entity tags, as the service gave them. `name` is the option, for the errors.
+pub(crate) fn entity_tag_condition(
+    global: &JSGlobalObject,
+    name: &'static str,
+    value: JSValue,
+) -> JsResult<Box<[u8]>> {
+    if !value.is_string() {
+        return Err(global.throw_invalid_argument_type_value(name, "string", value));
+    }
+    entity_tags(global, name, value.to_utf8(global)?.slice())
+}
+
+/// [`entity_tag_condition`], for a value that is text already.
+pub(crate) fn entity_tags(
+    global: &JSGlobalObject,
+    name: &'static str,
+    text: &[u8],
+) -> JsResult<Box<[u8]>> {
+    let entity_tag = strings::trim(text, b" ");
+    // An empty condition would make the request unconditional without a word.
+    if entity_tag.is_empty() {
+        return Err(global.throw_invalid_arguments(format_args!("{name} must not be empty")));
+    }
+    if !entity_tag.iter().all(|&c| matches!(c, 0x20..=0x7E)) {
+        return Err(global
+            .throw_invalid_arguments(format_args!("{name} must be printable ASCII characters")));
+    }
+    Ok(Box::from(entity_tag))
 }
 
 /// An upload sends one `x-amz-meta-*` header for each key, next to the headers

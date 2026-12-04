@@ -9,6 +9,10 @@ pub struct AmzHeader {
 }
 
 impl AmzHeader {
+    pub(crate) fn new(name: Box<[u8]>, value: Box<[u8]>) -> Self {
+        Self { name, value }
+    }
+
     /// The header name, in lowercase.
     #[inline]
     pub fn name(&self) -> &[u8] {
@@ -89,7 +93,27 @@ impl core::ops::Deref for Metadata {
     }
 }
 
+/// Whether `a` is before `b` in the sorted headers of a signature, for a check at compile time.
+pub(crate) const fn sorts_before(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+// `AmzHeaders::split` tells the conditions from the entries by their names.
+const _: () = assert!(sorts_before(
+    AmzHeaders::AFTER_CONDITIONS,
+    AmzHeaders::BEFORE_ENTRIES
+));
+
 /// The headers that `sign_request` signs between `x-amz-content-sha256` and `x-amz-request-payer`, sorted by name.
+/// The conditions of a request ([`crate::Precondition`]) come before them, and are signed between `host` and
+/// `x-amz-acl`.
 #[derive(Clone, Default)]
 pub struct AmzHeaders {
     entries: Vec<AmzHeader>,
@@ -116,6 +140,25 @@ impl AmzHeaders {
     /// The fixed signed headers on each side of the entries.
     pub(crate) const BEFORE_ENTRIES: &'static [u8] = b"x-amz-content-sha256";
     pub(crate) const AFTER_ENTRIES: &'static [u8] = b"x-amz-request-payer";
+    /// The fixed signed headers on each side of the conditions.
+    pub(crate) const BEFORE_CONDITIONS: &'static [u8] = b"host";
+    pub(crate) const AFTER_CONDITIONS: &'static [u8] = b"x-amz-acl";
+
+    /// `conditions`, which are sorted and sort between `host` and `x-amz-acl`, and then the entries of `headers`.
+    pub(crate) fn with_conditions(
+        conditions: impl Iterator<Item = AmzHeader>,
+        headers: Option<&AmzHeaders>,
+    ) -> Self {
+        let headers = headers.map_or(&[][..], |headers| &headers.entries[..]);
+        let mut entries = Vec::with_capacity(crate::Precondition::MAX_HEADERS + headers.len());
+        entries.extend(conditions);
+        debug_assert!(entries.is_sorted_by(|a, b| a.name < b.name));
+        debug_assert!(entries.iter().all(|entry| {
+            Self::BEFORE_CONDITIONS < &*entry.name && &*entry.name < Self::AFTER_CONDITIONS
+        }));
+        entries.extend_from_slice(headers);
+        Self { entries }
+    }
 
     /// Adds one of [`crate::copy::CopyHeaders`].
     pub(crate) fn insert(
@@ -135,14 +178,19 @@ impl AmzHeaders {
         &self.entries
     }
 
-    /// The entries that sort before `x-amz-date`, and the rest, which has all user-defined metadata.
-    pub(crate) fn split_at_date(&self) -> (&[AmzHeader], &[AmzHeader]) {
+    /// The conditions, the entries that sort before `x-amz-date`, and the rest, which has all user-defined metadata.
+    pub(crate) fn split(&self) -> (&[AmzHeader], &[AmzHeader], &[AmzHeader]) {
         const DATE: &[u8] = b"x-amz-date";
         match self.entries.first() {
-            Some(first) if &*first.name < DATE => self
-                .entries
-                .split_at(self.entries.partition_point(|entry| &*entry.name < DATE)),
-            _ => (&[], &self.entries),
+            Some(first) if &*first.name < DATE => {
+                let is_condition = |entry: &AmzHeader| &*entry.name < Self::AFTER_CONDITIONS;
+                let (conditions, entries) =
+                    (self.entries).split_at(self.entries.partition_point(is_condition));
+                let (before_date, after_date) =
+                    entries.split_at(entries.partition_point(|entry| &*entry.name < DATE));
+                (conditions, before_date, after_date)
+            }
+            _ => (&[], &[], &self.entries),
         }
     }
 

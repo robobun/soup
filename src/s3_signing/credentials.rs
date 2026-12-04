@@ -10,6 +10,7 @@ use bun_ptr::{RefCount, RefPtr};
 
 use super::acl::ACL;
 use super::metadata::{AmzHeader, AmzHeaders, Metadata};
+use super::precondition::Precondition;
 use super::storage_class::StorageClass;
 
 bun_core::declare_scope!(AWS, visible);
@@ -1202,6 +1203,8 @@ pub struct S3CredentialsWithOptions {
     /// The `metadata` of the options, or else the one of the file or the
     /// client. An empty one is there to replace that with nothing.
     pub metadata: Option<Metadata>,
+    /// `ifMatch` and `ifNoneMatch` of the options of a write or a delete. A file or a client has none.
+    pub precondition: Precondition,
     /// indicates if the credentials have changed
     pub changed_credentials: bool,
 }
@@ -1259,14 +1262,24 @@ impl SignedHeaders {
             push(b"content-md5;");
         }
         push(b"host;");
-        if key.acl {
-            push(b"x-amz-acl;");
-        }
+        const ACL: &[u8] = b"x-amz-acl;";
         const SHA256_AND_DATE: &[u8] = b"x-amz-content-sha256;x-amz-date";
         match metadata {
-            None => push(SHA256_AND_DATE),
+            None => {
+                if key.acl {
+                    push(ACL);
+                }
+                push(SHA256_AND_DATE)
+            }
             Some(metadata) => {
-                let (before_date, after_date) = metadata.split_at_date();
+                let (conditions, before_date, after_date) = metadata.split();
+                for condition in conditions {
+                    push(condition.name());
+                    push(b";");
+                }
+                if key.acl {
+                    push(ACL);
+                }
                 if before_date.is_empty() {
                     push(SHA256_AND_DATE);
                 } else {
@@ -1353,8 +1366,12 @@ impl CanonicalRequest {
             w!("content-md5:{}\n", BStr::new(content_md5.unwrap()));
         }
         w!("host:{}\n", BStr::new(host));
-        if key.acl {
-            w!("x-amz-acl:{}\n", BStr::new(acl.unwrap()));
+        macro_rules! acl {
+            () => {
+                if key.acl {
+                    w!("x-amz-acl:{}\n", BStr::new(acl.unwrap()));
+                }
+            };
         }
         macro_rules! sha256_and_date {
             () => {
@@ -1366,9 +1383,14 @@ impl CanonicalRequest {
             };
         }
         match metadata {
-            None => sha256_and_date!(),
+            None => {
+                acl!();
+                sha256_and_date!()
+            }
             Some(metadata) => {
-                let (before_date, after_date) = metadata.split_at_date();
+                let (conditions, before_date, after_date) = metadata.split();
+                Self::write_entries(&mut c, conditions)?;
+                acl!();
                 if before_date.is_empty() {
                     sha256_and_date!();
                 } else {
@@ -1432,3 +1454,6 @@ fn is_valid_host_component(value: &[u8]) -> bool {
             .iter()
             .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.' || c == b'_')
 }
+
+#[cfg(test)]
+mod tests;

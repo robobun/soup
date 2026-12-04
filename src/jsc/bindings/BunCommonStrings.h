@@ -121,6 +121,8 @@
     macro(quicDatagramAcknowledged, "acknowledged") \
     macro(quicDatagramLost, "lost") \
     macro(s3Error, "S3Error") \
+    macro(s3OptionIfMatch, "ifMatch") \
+    macro(s3OptionIfNoneMatch, "ifNoneMatch") \
     macro(mySQLError, "MySQLError") \
     macro(postgresError, "PostgresError") \
     macro(strict, "strict") \

@@ -14,6 +14,7 @@ use crate::webcore::s3::client::S3ErrorJsc as _;
 use crate::webcore::s3::client::{
     S3Credentials, S3CredentialsWithOptions, S3DeleteResult, S3ListObjectsResult,
 };
+use crate::webcore::s3::credentials_jsc::Conditions;
 use bun_core::strings;
 use bun_http_types::MimeType::MimeType;
 use bun_ptr::RefPtr;
@@ -54,6 +55,7 @@ pub(crate) trait S3Ext {
     fn get_credentials_with_options(
         &self,
         options: Option<JSValue>,
+        conditions: Conditions,
         global_object: &JSGlobalObject,
     ) -> JsResult<S3CredentialsWithOptions>;
     /// `store` is the heap `Store` that owns `self` (`self == &store.data.S3`).
@@ -209,6 +211,7 @@ impl S3Ext for S3 {
     fn get_credentials_with_options(
         &self,
         options: Option<JSValue>,
+        conditions: Conditions,
         global_object: &JSGlobalObject,
     ) -> JsResult<S3CredentialsWithOptions> {
         // The associated fn (surfaced via `S3CredentialsExt` in `webcore/S3Client.rs`)
@@ -224,6 +227,7 @@ impl S3Ext for S3 {
             self.storage_class,
             self.request_payer,
             self.metadata.as_ref(),
+            conditions,
             global_object,
         )
     }
@@ -237,13 +241,15 @@ impl S3Ext for S3 {
         let mut promise = bun_jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
         let global = bun_jsc::GlobalRef::from(cx.global());
-        let aws_options = self.get_credentials_with_options(extra_options, cx.global())?;
+        let aws_options =
+            self.get_credentials_with_options(extra_options, Conditions::OfADelete, cx.global())?;
         // `defer aws_options.deinit()` → Drop handles it.
 
         s3_client::delete(
             &aws_options.credentials,
             cx.context(),
             self.path(),
+            &aws_options.precondition,
             Box::new(move |result| match result {
                 S3DeleteResult::Success => promise.resolve(&global, JSValue::TRUE),
                 S3DeleteResult::NotFound(err) | S3DeleteResult::Failure(err) => {
@@ -278,7 +284,9 @@ impl S3Ext for S3 {
         let mut promise = bun_jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
         let global = bun_jsc::GlobalRef::from(cx.global());
-        let aws_options = self.get_credentials_with_options(extra_options, cx.global())?;
+        let conditions = Conditions::Refused("list()");
+        let aws_options =
+            self.get_credentials_with_options(extra_options, conditions, cx.global())?;
         // `defer aws_options.deinit()` → Drop handles it.
 
         let options = s3_client::get_list_objects_options_from_js(cx.global(), list_options)?;

@@ -228,6 +228,9 @@ pub struct Flags {
     pub redirect_credentials: RedirectCredentialsPolicy,
     /// While all connections are taken, this request lets the ones without the flag go first.
     pub yields_to_other_requests: bool,
+    /// A second copy of the request can get another answer than the first, whatever its method
+    /// says: a `PUT` with `If-None-Match`. See `is_safe_to_send_again`.
+    pub send_once: bool,
 }
 
 impl Default for Flags {
@@ -253,6 +256,7 @@ impl Default for Flags {
             h3_alt_svc_failed: false,
             redirect_credentials: RedirectCredentialsPolicy::SameOrigin,
             yields_to_other_requests: false,
+            send_once: false,
         }
     }
 }
@@ -2069,11 +2073,17 @@ impl<'a> HTTPClient<'a> {
         matches!(self.carrier, Carrier::None) && self.state.is_done()
     }
 
+    /// Whether the request can go out again after a connection ended with the first copy
+    /// written and not answered: the origin may have acted on that one (RFC 9110 §9.2.2).
+    pub(crate) fn is_safe_to_send_again(&self) -> bool {
+        self.method.is_idempotent() && !self.flags.send_once
+    }
+
     /// Whether `on_close` sends the request again: it went out on a reused
     /// keep-alive connection, and that one ended before the response body.
     pub(crate) fn retries_on_close(&self) -> bool {
         self.allow_retry
-            && self.method.is_idempotent()
+            && self.is_safe_to_send_again()
             && !self.state.original_request_body.is_stream()
             && self.state.response_stage != ResponseStage::Body
             && self.state.response_stage != ResponseStage::BodyChunk
@@ -4190,7 +4200,7 @@ impl<'a> HTTPClient<'a> {
             Some(t) => t.can_pool(),
         };
         // The hop reuses this socket before a FIN behind the 3xx is read, and `on_close` only retries an idempotent method.
-        let hop_can_retry = !redirecting || self.method.is_idempotent();
+        let hop_can_retry = !redirecting || self.is_safe_to_send_again();
 
         // The pool never gets a paused socket.
         if core::mem::take(&mut self.state.flags.receive_paused) && !socket.is_closed_or_has_error()

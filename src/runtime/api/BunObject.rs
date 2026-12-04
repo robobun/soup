@@ -1343,6 +1343,7 @@ fn get_s3_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JsResult
         None,
         false,
         None,
+        crate::webcore::s3::credentials_jsc::Conditions::Refused("Bun.s3"),
         global_this,
     ) {
         Ok(v) => v,

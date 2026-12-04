@@ -6,6 +6,7 @@ use crate::webcore::blob::BlobExt as _;
 use crate::webcore::blob::store::S3Ext as _;
 use crate::webcore::s3::MultiPartUploadOptions;
 use crate::webcore::s3::client::{ACL, Metadata, S3Credentials, StorageClass};
+use crate::webcore::s3::credentials_jsc::Conditions;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{ConsoleFormatter, ErrorCode, JSGlobalObject, JSValue, JsResult};
 
@@ -48,6 +49,7 @@ pub(crate) trait S3CredentialsExt {
         default_storage_class: Option<StorageClass>,
         default_request_payer: bool,
         default_metadata: Option<&Metadata>,
+        conditions: Conditions,
         global: &JSGlobalObject,
     ) -> JsResult<bun_s3_signing::S3CredentialsWithOptions>;
 }
@@ -69,6 +71,7 @@ impl S3CredentialsExt for S3Credentials {
         default_storage_class: Option<StorageClass>,
         default_request_payer: bool,
         default_metadata: Option<&Metadata>,
+        conditions: Conditions,
         global: &JSGlobalObject,
     ) -> JsResult<bun_s3_signing::S3CredentialsWithOptions> {
         crate::webcore::s3::credentials_jsc::get_credentials_with_options(
@@ -79,6 +82,7 @@ impl S3CredentialsExt for S3Credentials {
             default_storage_class,
             default_request_payer,
             default_metadata,
+            conditions,
             global,
         )
     }
@@ -313,6 +317,7 @@ impl S3Client {
             None,
             false,
             None,
+            Conditions::Refused("new S3Client()"),
             global,
         )?;
         Ok(S3Client {
@@ -376,6 +381,7 @@ impl S3Client {
         global: &JSGlobalObject,
         path: PathLike<'static>,
         options: Option<JSValue>,
+        conditions: Conditions,
     ) -> JsResult<crate::webcore::blob::Blob> {
         S3File::construct_s3_file_with_s3_credentials_and_options(
             global,
@@ -387,6 +393,7 @@ impl S3Client {
             self.storage_class,
             self.request_payer,
             self.metadata.as_ref(),
+            conditions,
         )
     }
 
@@ -398,6 +405,7 @@ impl S3Client {
         options: Option<JSValue>,
         verb: &str,
         missing_path: MissingPathError,
+        conditions: Conditions,
     ) -> JsResult<crate::webcore::blob::Blob> {
         let Some(path) = path_from_js(global, path)? else {
             return Err(match missing_path {
@@ -412,7 +420,7 @@ impl S3Client {
                     .throw(),
             });
         };
-        self.construct_blob(global, path, options)
+        self.construct_blob(global, path, options, conditions)
     }
 
     pub(crate) fn file(
@@ -434,7 +442,10 @@ impl S3Client {
             }
         };
         let options = opt_js(options.to_js());
-        Ok(self.construct_blob(global, path, options)?.into_js(global))
+        let conditions = Conditions::Refused("file()");
+        Ok(self
+            .construct_blob(global, path, options, conditions)?
+            .into_js(global))
     }
 
     pub(crate) fn presign(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
@@ -446,6 +457,7 @@ impl S3Client {
             options,
             "presign",
             MissingPathError::MissingOrInvalid,
+            Conditions::ReadLater,
         )?;
         S3File::get_presign_url_from(&blob, global, options)
     }
@@ -464,6 +476,7 @@ impl S3Client {
             options,
             "presign a POST to",
             MissingPathError::MissingOrInvalid,
+            Conditions::ReadLater,
         )?;
         S3File::get_presign_post_from(&blob, global, options)
     }
@@ -481,6 +494,7 @@ impl S3Client {
             opt_js(options.to_js()),
             "check if it exists",
             MissingPathError::MissingOrInvalid,
+            Conditions::Refused("exists()"),
         )?;
         S3File::S3BlobStatTask::exists(&cx, &blob)
     }
@@ -498,6 +512,7 @@ impl S3Client {
             opt_js(options.to_js()),
             "check the size of",
             MissingPathError::MissingOrInvalid,
+            Conditions::Refused("size()"),
         )?;
         S3File::S3BlobStatTask::size(&cx, &mut blob)
     }
@@ -515,6 +530,7 @@ impl S3Client {
             opt_js(options.to_js()),
             "check the stat of",
             MissingPathError::MissingOrInvalid,
+            Conditions::Refused("stat()"),
         )?;
         S3File::S3BlobStatTask::stat(&cx, &blob)
     }
@@ -550,7 +566,7 @@ impl S3Client {
         }
 
         let options = opt_js(options.to_js());
-        let blob = self.construct_blob(global, path, options)?;
+        let blob = self.construct_blob(global, path, options, Conditions::ReadLater)?;
         // Move into `PathOrBlob` directly; cleanup of the moved-out value is
         // handled by `Drop`.
         let mut blob_internal = crate::webcore::node_types::PathOrBlob::Blob(Box::new(blob));
@@ -588,6 +604,7 @@ impl S3Client {
             None,
             self.request_payer,
             None,
+            Conditions::ReadLater,
         )?;
 
         let store = blob.store.get().as_ref().unwrap().clone();
@@ -611,6 +628,7 @@ impl S3Client {
             options,
             "unlink",
             MissingPathError::AlwaysMissingArgs,
+            Conditions::ReadLater,
         )?;
         let store = blob.store.get().as_ref().unwrap().clone();
         store.data.as_s3().unlink(store.clone(), &cx, options)
@@ -706,7 +724,13 @@ impl S3Client {
         }
 
         let options = opt_js(options.to_js());
-        let blob = S3File::resolve_s3_blob(global, options, path_or_blob, error_message)?;
+        let blob = S3File::resolve_s3_blob(
+            global,
+            options,
+            path_or_blob,
+            error_message,
+            Conditions::ReadLater,
+        )?;
         let mut blob_internal = crate::webcore::node_types::PathOrBlob::Blob(blob);
         crate::webcore::blob::write_file_internal(
             &cx,
@@ -730,6 +754,7 @@ impl S3Client {
             path,
             options,
             "Expected an S3 file or a path to presign",
+            Conditions::ReadLater,
         )?;
         S3File::get_presign_url_from(&blob, global, options)
     }
@@ -746,6 +771,7 @@ impl S3Client {
             path.to_js(),
             options,
             "Expected an S3 file or a path to presign a POST to",
+            Conditions::ReadLater,
         )?;
         S3File::get_presign_post_from(&blob, global, options)
     }
@@ -761,6 +787,7 @@ impl S3Client {
             path.to_js(),
             opt_js(options.to_js()),
             "Expected an S3 file or a path to check if it exists",
+            Conditions::Refused("exists()"),
         )?;
         S3File::S3BlobStatTask::exists(&cx, &blob)
     }
@@ -777,7 +804,13 @@ impl S3Client {
             crate::webcore::node_types::PathOrBlob::Blob(blob) => {
                 return Ok(JSValue::js_number(blob.get_size()));
             }
-            path => S3File::resolve_s3_blob(global, opt_js(options.to_js()), path, error_message)?,
+            path => S3File::resolve_s3_blob(
+                global,
+                opt_js(options.to_js()),
+                path,
+                error_message,
+                Conditions::Refused("size()"),
+            )?,
         };
         S3File::S3BlobStatTask::size(&cx, &mut blob)
     }
@@ -794,6 +827,7 @@ impl S3Client {
             path.to_js(),
             options,
             "Expected an S3 file or a path to delete",
+            Conditions::ReadLater,
         )?;
         let store = blob.store.get().as_ref().unwrap().clone();
         store.data.as_s3().unlink(store.clone(), &cx, options)
@@ -823,6 +857,7 @@ impl S3Client {
             path.to_js(),
             opt_js(options.to_js()),
             "Expected an S3 file or a path to get the size of",
+            Conditions::Refused("stat()"),
         )?;
         S3File::S3BlobStatTask::stat(&cx, &blob)
     }
@@ -852,6 +887,7 @@ impl S3Client {
             PathLike::default(),
             options,
             &existing_credentials,
+            Conditions::ReadLater,
         )?;
 
         let store = blob.store.get().as_ref().unwrap().clone();

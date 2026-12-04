@@ -70,6 +70,7 @@ use crate::webcore::body::{BodyMixin, InternalBlob, Value as BodyValue};
 use crate::webcore::headers_ref::any_blob_content_type_opt;
 use crate::webcore::response::HeadersRef;
 use crate::webcore::s3::client as s3;
+use crate::webcore::s3::credentials_jsc as s3_credentials_jsc;
 use crate::webcore::{Blob, Body, ObjectURLRegistry, ReadableStream, Request, Response};
 use crate::webcore::{blob, readable_stream, response};
 use bun_http_jsc as _;
@@ -1276,6 +1277,7 @@ fn fetch_impl(
 
     // Read before the S3 branch replaces `url_proxy_buffer`, which `proxy` borrows.
     let has_proxy = proxy.is_some();
+    let mut send_once = false;
     if url.is_s3() {
         // get ENV config — `Transpiler::env_mut` is the safe accessor for the
         // process-singleton dotenv loader (set during init).
@@ -1316,11 +1318,26 @@ fn fetch_impl(
                         None,
                         false,
                         None,
+                        s3_credentials_jsc::Conditions::Refused("fetch()"),
                         global_this,
                     )?;
                 }
             }
         }
+
+        // A write or a delete names its conditions as it does for `https:`. The signature has
+        // them: the request replaces the caller's headers, and without these two the service
+        // writes or deletes what it was to refuse.
+        let is_upload = matches!(method.known(), Some(Method::PUT | Method::POST));
+        let precondition = match &headers {
+            Some(headers) if is_upload || method.known() == Some(Method::DELETE) => {
+                s3_credentials_jsc::precondition_of_headers(headers, !is_upload, global_this)?
+            }
+            _ => Default::default(),
+        };
+        // Only an upload has metadata to send.
+        let metadata = (credentials_with_options.metadata.as_deref()).filter(|_| is_upload);
+        s3_credentials_jsc::check_metadata_room(global_this, metadata, &precondition)?;
 
         if let HTTPRequestBody::ReadableStream(ref readable_stream) = body {
             // we cannot direct stream to s3 we need to use multi part upload
@@ -1365,6 +1382,7 @@ fn fetch_impl(
                 proxy_url,
                 credentials_with_options.request_payer,
                 credentials_with_options.metadata.take(),
+                precondition,
                 Some(Box::new(move |result| {
                     let _ = s3_stream.resolve(result);
                 })),
@@ -1384,11 +1402,14 @@ fn fetch_impl(
         };
         method = sign_method.into();
 
-        // Only an upload has metadata to send.
-        let metadata = credentials_with_options
-            .metadata
-            .as_deref()
-            .filter(|_| sign_method == Method::PUT);
+        let conditional;
+        let metadata = if precondition.is_empty() {
+            metadata
+        } else {
+            send_once = true;
+            conditional = precondition.signed_with(metadata);
+            Some(&conditional)
+        };
         let mut result = match credentials_with_options.credentials.sign_request::<false>(
             &SignOptions {
                 path: url.s3_path(),
@@ -1494,6 +1515,7 @@ fn fetch_impl(
         body,
         stream_framing,
         disable_keepalive,
+        send_once,
         disable_timeout,
         idle_timeout_seconds,
         disable_decompression,
@@ -1576,7 +1598,12 @@ impl S3StreamWrapper {
                 let response = RefPtr::new(Response::init(
                     response::Init {
                         method: Method::PUT,
-                        status_code: 500,
+                        // A condition that the service refused has its status, as it has for an upload of bytes.
+                        status_code: if err.code == b"PreconditionFailed" {
+                            412
+                        } else {
+                            500
+                        },
                         status_text: BunString::create_atom_if_possible(err.code),
                         ..Default::default()
                     },
