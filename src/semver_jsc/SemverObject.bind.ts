@@ -2,6 +2,14 @@ import * as b from "../codegen/bindgen-lib.ts";
 
 export default b.module({ rustPath: "crate::SemverObject" });
 
+export const CoerceOptions = b.dictionary(
+  {
+    rtl: b.bool.loose.default(false),
+    includePrerelease: b.bool.loose.default(false),
+  },
+  { reportedAs: "options" },
+);
+
 export const semver = b.namespace({
   satisfies: {
     args: { version: b.string.loose.utf8, range: b.string.loose.utf8 },
@@ -44,5 +52,23 @@ export const semver = b.namespace({
     returns: b.any,
     capability: "js",
     throws: true,
+  },
+  valid: {
+    args: { version: b.string.loose.utf8.nullable },
+    returns: b.string.local.nullable,
+    capability: "heap",
+    length: 1,
+  },
+  clean: {
+    args: { version: b.string.loose.utf8.nullable },
+    returns: b.string.local.nullable,
+    capability: "heap",
+    length: 1,
+  },
+  coerce: {
+    args: { version: b.string.loose.utf8.nullable, options: CoerceOptions.nullable.default({}) },
+    returns: b.string.local.nullable,
+    capability: "heap",
+    length: 1,
   },
 });
