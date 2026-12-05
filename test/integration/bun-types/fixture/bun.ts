@@ -116,6 +116,14 @@ tsd.expectType(Bun.semver.inc("1.2.3", "prerelease", "beta", false)).is<string |
 Bun.semver.inc("1.2.3", "bump");
 tsd.expectType(Bun.semver.maxSatisfying(["1.2.3", "1.3.0"], "^1.0.0")).is<string | null>();
 tsd.expectType(Bun.semver.minSatisfying(["1.2.3", "1.3.0"], "^1.0.0")).is<string | null>();
+tsd.expectType(Bun.semver.valid("v1.2.3")).is<string | null>();
+tsd.expectType(Bun.semver.clean("=v1.2.3")).is<string | null>();
+tsd.expectType(Bun.semver.clean(undefined)).is<string | null>();
+tsd.expectType(Bun.semver.coerce("v2")).is<string | null>();
+tsd.expectType(Bun.semver.coerce(2)).is<string | null>();
+tsd.expectType(Bun.semver.coerce("1.2.3.4-rc", { rtl: true, includePrerelease: true })).is<string | null>();
+// @ts-expect-error there is no `loose` option
+Bun.semver.coerce("v2", { loose: true });
 
 new Bun.Glob("**/*.ts").scan({ ignore: "node_modules/**" }) satisfies AsyncIterableIterator<string>;
 new Bun.Glob("**/*.ts").scanSync({ ignore: ["node_modules/**", "dist/**"] }) satisfies IterableIterator<string>;

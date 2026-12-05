@@ -7758,6 +7758,87 @@ declare module "bun" {
      * ```
      */
     function minSatisfying(versions: readonly string[], range: StringLike): string | null;
+
+    /**
+     * Returns `version` as `node-semver` prints it, or `null` if it is not a valid version:
+     * `semver.valid()` of `node-semver`, without its `loose` mode.
+     *
+     * A version is `major.minor.patch` with an optional prerelease and optional build
+     * metadata. Whitespace around it and one `v` in front of it are allowed, and they are left
+     * out of the result, as is the build metadata. {@link parse}, {@link order} and
+     * {@link satisfies} read a version the way `bun install` does, which also takes `=1.2.3`,
+     * `01.2.3` and `1.0.0rc1`.
+     *
+     * A value that is not a string is converted to one, where `node-semver` returns `null`.
+     *
+     * @example
+     * ```ts
+     * Bun.semver.valid("1.2.3"); // "1.2.3"
+     * Bun.semver.valid("v1.2.3-rc.1+build.5"); // "1.2.3-rc.1"
+     * Bun.semver.valid("1.2"); // null
+     * Bun.semver.valid("01.2.3"); // null
+     * Bun.semver.valid("^1.2.3"); // null
+     * ```
+     */
+    function valid(version: StringLike | null | undefined): string | null;
+
+    /**
+     * Returns the version in `version` without the `=` and `v` characters in front of it, or
+     * `null` if what follows them is not a valid version: `semver.clean()` of `node-semver`,
+     * without its `loose` mode.
+     *
+     * @example
+     * ```ts
+     * Bun.semver.clean("  =v1.2.3  "); // "1.2.3"
+     * Bun.semver.clean("v1.2.3-rc.1+build.5"); // "1.2.3-rc.1"
+     * Bun.semver.clean("~1.2.3"); // null
+     * ```
+     */
+    function clean(version: StringLike | null | undefined): string | null;
+
+    /**
+     * Options for {@link coerce}.
+     */
+    interface CoerceOptions {
+      /**
+       * Read the text from the right: take the last version in it, not the first.
+       *
+       * `"1.2.3.4"` → `"2.3.4"`
+       *
+       * @default false
+       */
+      rtl?: boolean;
+      /**
+       * Keep the prerelease and the build metadata that follow the numbers. The result is
+       * then the `raw` of the object that `node-semver` returns.
+       *
+       * `"v1.2.3-rc.1+build.5"` → `"1.2.3-rc.1+build.5"`
+       *
+       * @default false
+       */
+      includePrerelease?: boolean;
+    }
+
+    /**
+     * Makes a version of the first numbers in `version`, or returns `null` if it has none
+     * that a version can have: `semver.coerce()` of `node-semver`, which returns an object
+     * where this returns the string. A value that is not a string is converted to one.
+     *
+     * The text around the numbers is ignored. A missing minor or patch number is `0`, and
+     * numbers after the third are left out. A number with more than 16 digits is skipped. A
+     * number with a leading zero, and one above `Number.MAX_SAFE_INTEGER`, gives `null`.
+     *
+     * @example
+     * ```ts
+     * Bun.semver.coerce("v2"); // "2.0.0"
+     * Bun.semver.coerce("node v22.12 (LTS)"); // "22.12.0"
+     * Bun.semver.coerce("1.2.3.4"); // "1.2.3"
+     * Bun.semver.coerce("1.2.3.4", { rtl: true }); // "2.3.4"
+     * Bun.semver.coerce("1.2.3-rc.1", { includePrerelease: true }); // "1.2.3-rc.1"
+     * Bun.semver.coerce("version one"); // null
+     * ```
+     */
+    function coerce(version: StringLike | null | undefined, options?: CoerceOptions | null): string | null;
   }
 
   /**
