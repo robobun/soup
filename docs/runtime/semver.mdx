@@ -9,7 +9,7 @@ description: Use Bun's semantic versioning API
 
 <Frame>![Benchmark](https://github.com/oven-sh/bun/assets/709451/94746adc-8aba-4baf-a143-3c355f8e0f78)</Frame>
 
-The API provides six functions:
+The API provides nine functions:
 
 ## `Bun.semver.satisfies(version: string, range: string): boolean`
 
@@ -157,6 +157,81 @@ Returns the lowest version in `versions` that satisfies `range`, or `null` when 
 import { semver } from "bun";
 
 semver.minSatisfying(["1.2.3", "1.3.0", "2.0.0"], "^1.0.0"); // "1.2.3"
+```
+
+## `Bun.semver.valid(version: string): string | null`
+
+Returns `version` the way `node-semver` prints it, or `null` if it is not a valid version. For a string it gives the answer of `semver.valid()` from `node-semver`.
+
+```typescript
+import { semver } from "bun";
+
+semver.valid("1.2.3"); // "1.2.3"
+semver.valid("v1.2.3"); // "1.2.3"
+semver.valid("  1.2.3-rc.1+build.5\n"); // "1.2.3-rc.1"
+
+semver.valid("1.2"); // null, not a complete version
+semver.valid("01.2.3"); // null, a number has no leading zero
+semver.valid("=1.2.3"); // null
+semver.valid("^1.2.3"); // null, a range is not a version
+```
+
+- A version is `major.minor.patch`, then an optional prerelease behind a `-`, then optional build metadata behind a `+`. Whitespace around the version and one `v` in front of it are allowed.
+- The result has no `v`, no whitespace and no build metadata.
+- The string is at most 256 characters long, with its whitespace, and each number is at most `Number.MAX_SAFE_INTEGER`.
+- `valid()` does not read a version the way `parse()`, `order()` and `satisfies()` do. Those read it the way `bun install` does, which also takes `=1.2.3`, `01.2.3` and `1.0.0rc1`.
+- There is no `loose` mode. An argument that is not a string is converted to one, as in the other functions of `Bun.semver`, where `node-semver` returns `null`.
+
+```typescript
+const version = semver.valid(process.argv[2]);
+if (version === null) {
+  throw new Error(`${process.argv[2]} is not a version`);
+}
+```
+
+## `Bun.semver.clean(version: string): string | null`
+
+Returns the version in `version` without the `=` and `v` characters in front of it, or `null` if what follows them is not a valid version. For a string it gives the answer of `semver.clean()` from `node-semver`.
+
+```typescript
+import { semver } from "bun";
+
+semver.clean("  =v1.2.3  "); // "1.2.3"
+semver.clean("v1.2.3-rc.1+build.5"); // "1.2.3-rc.1"
+semver.clean("~1.2.3"); // null, `clean()` does not read ranges
+```
+
+## `Bun.semver.coerce(version: string, options?: { rtl?: boolean; includePrerelease?: boolean }): string | null`
+
+Makes a version of the first numbers in a text, or returns `null` if the text has no number that a version can have. For a string or a number it gives the answer of `semver.coerce()` from `node-semver`, as a string where `node-semver` returns a `SemVer` object.
+
+```typescript
+import { semver } from "bun";
+
+semver.coerce("v2"); // "2.0.0"
+semver.coerce("3.4"); // "3.4.0"
+semver.coerce("node v22.12 (LTS)"); // "22.12.0"
+semver.coerce("1.2.3.4"); // "1.2.3"
+semver.coerce("1.2.3-rc.1"); // "1.2.3"
+semver.coerce(42); // "42.0.0"
+semver.coerce("version one"); // null
+```
+
+- The text around the numbers is ignored. A minor or patch number that is missing is `0`, and the numbers after the third are left out.
+- A number with more than 16 digits is skipped, and the numbers after it can make the version.
+- A number with a leading zero (`01.2`) or above `Number.MAX_SAFE_INTEGER` gives `null`.
+- `rtl: true` reads from the right. It takes the last version of the text, and as many of its numbers as a version has.
+- `includePrerelease: true` keeps the prerelease and the build metadata that directly follow the numbers. The result is the `raw` of the object that `node-semver` returns. Its `version` has no build metadata.
+- `options` is an object, `null` or `undefined`. Any other value throws a `TypeError`.
+
+```typescript
+semver.coerce("1.2.3.4", { rtl: true }); // "2.3.4"
+semver.coerce("from 1.2.3 to 2.0", { rtl: true }); // "2.0.0"
+semver.coerce("v1.2.3-rc.1+build.5", { includePrerelease: true }); // "1.2.3-rc.1+build.5"
+
+// Is the installed tool new enough?
+const version = semver.coerce((await Bun.$`git --version`.text()).trim()); // "git version 2.47.1" is "2.47.1"
+semver.satisfies(version!, ">=2.40");
 ```
 
 If you need other semver functions, open an issue or pull request.

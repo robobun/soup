@@ -19,7 +19,7 @@ import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { join } from "node:path";
 import nodeSemver from "semver";
 import { unsortedPrereleases } from "./semver-fixture.js";
-const { satisfies, order, parse, inc, maxSatisfying, minSatisfying } = Bun.semver;
+const { satisfies, order, parse, inc, maxSatisfying, minSatisfying, valid, clean, coerce } = Bun.semver;
 
 // Replay a failure of a seeded differential with BUN_SEMVER_FUZZ_SEED=<seed>. Soak with BUN_SEMVER_FUZZ_ITERS=<n>.
 function seededRandom() {
@@ -99,6 +99,9 @@ test("Bun.semver is a plain object of functions", () => {
     { key: "inc", name: "inc", length: 2, writable: true, enumerable: true, configurable: true },
     { key: "maxSatisfying", name: "maxSatisfying", length: 2, writable: true, enumerable: true, configurable: true },
     { key: "minSatisfying", name: "minSatisfying", length: 2, writable: true, enumerable: true, configurable: true },
+    { key: "valid", name: "valid", length: 1, writable: true, enumerable: true, configurable: true },
+    { key: "clean", name: "clean", length: 1, writable: true, enumerable: true, configurable: true },
+    { key: "coerce", name: "coerce", length: 1, writable: true, enumerable: true, configurable: true },
   ]);
 });
 
@@ -2644,6 +2647,382 @@ describe("Bun.semver.maxSatisfying() and minSatisfying()", () => {
     // @ts-expect-error
     expect(maxSatisfying(["1.2.3"], undefined)).toBeNull();
   });
+});
+
+describe("Bun.semver.valid() and clean()", () => {
+  const long = (prefix: string, length: number) => prefix + Buffer.alloc(length - prefix.length, "a").toString();
+
+  test.each([
+    ["1.2.3", "1.2.3"],
+    ["v1.2.3", "1.2.3"],
+    ["  1.2.3\n", "1.2.3"],
+    ["\u00a0\ufeff1.2.3\u2003\u2028", "1.2.3"],
+    // A string of 8-bit characters.
+    ["\u00a01.2.3\u00a0", "1.2.3"],
+    ["\u1680\u2000\u200a\u202f\u205f\u3000\u2029\v\f\r1.2.3", "1.2.3"],
+    ["0.0.0", "0.0.0"],
+    ["1.2.3-0", "1.2.3-0"],
+    ["1.2.3-rc.1", "1.2.3-rc.1"],
+    ["1.2.3-0a.-.0.x-y", "1.2.3-0a.-.0.x-y"],
+    ["1.2.3+build.5", "1.2.3"],
+    ["1.2.3+001.-", "1.2.3"],
+    ["v1.2.3-beta.1+build.5", "1.2.3-beta.1"],
+    ["1.2.3-rc.9007199254740992", "1.2.3-rc.9007199254740992"],
+    ["9007199254740991.9007199254740991.9007199254740991", "9007199254740991.9007199254740991.9007199254740991"],
+    [long("1.2.3-", 256), long("1.2.3-", 256)],
+    [long("1.2.3+", 256), "1.2.3"],
+    [" " + long("1.2.3-", 255), long("1.2.3-", 255)],
+    // One UTF-16 code unit, and three bytes of UTF-8.
+    ["\u3000" + long("1.2.3-", 255), long("1.2.3-", 255)],
+  ])("valid(%j) is %j", (version, expected) => {
+    expect(valid(version)).toBe(expected);
+    expect(nodeSemver.valid(version)).toBe(expected);
+  });
+
+  test("valid() is null for what node-semver does not read as a version", () => {
+    const invalid = [
+      ...["", " ", "v", "1", "1.2", "1.2.", "1.2.3.4", "1.2.3.", ".1.2.3", "1..3", "a.b.c", "nope", "1.2.3 4"],
+      // What order(), satisfies() and parse() take, and node-semver does not.
+      ...["=1.2.3", "vv1.2.3", "v 1.2.3", "= v1.2.3", "01.2.3", "1.02.3", "1.2.03", "1.0.0rc1"],
+      ...["1.2.3-", "1.2.3-01", "1.2.3-rc.01", "1.2.3-rc..1", "1.2.3-rc.", "1.2.3-rc_1", "1.2.3-é"],
+      ...["1.2.3+", "1.2.3+a..b", "1.2.3+a.", "1.2.3+a+b", "1.2.3-+", "1.2.3 +a"],
+      ...["^1.2.3", "~1.2.3", ">=1.2.3", "1.x", "1.2.x", "*", "1.2.3 || 2.0.0", "1.2.3 - 2.0.0", "latest"],
+      ...["9007199254740992.0.0", "0.9007199254740992.0", "0.0.9007199254740992", "١.٢.٣"],
+      // One more than the 256 UTF-16 code units that node-semver reads, which it counts before it trims.
+      ...[long("1.2.3-", 257), long("1.2.3+", 257), "  " + long("1.2.3-", 255), "\u3000\u3000" + long("1.2.3-", 255)],
+      // Not white space for String.prototype.trim().
+      ...["\u00851.2.3", "\u180e1.2.3", "1.2.3\u200b", "\u20601.2.3", "\u{1f600}1.2.3"],
+    ];
+    expect(invalid.map(version => [version, valid(version)])).toEqual(invalid.map(version => [version, null]));
+    expect(invalid.map(version => nodeSemver.valid(version))).toEqual(invalid.map(() => null));
+  });
+
+  test.each([
+    ["1.2.3", "1.2.3"],
+    ["  =v1.2.3  ", "1.2.3"],
+    ["==vv==1.2.3", "1.2.3"],
+    ["= v1.2.3", "1.2.3"],
+    ["=\t1.2.3-rc.1+build", "1.2.3-rc.1"],
+    ["v1.2.3", "1.2.3"],
+    [" =" + long("1.2.3-", 256), long("1.2.3-", 256)],
+  ])("clean(%j) is %j", (version, expected) => {
+    expect(clean(version)).toBe(expected);
+    expect(nodeSemver.clean(version)).toBe(expected);
+  });
+
+  test("clean() is null for what is not a version behind its `=` and `v`", () => {
+    const invalid = [
+      ...["", "=", "v", "=v", "1.2", "=1.2", "~1.2.3", "^1.2.3", ">1.2.3", "<1.2.3", ">=1.2.3", "=>1.2.3"],
+      ...["v =1.2.3", "= =1.2.3", "V1.2.3", "=01.2.3", "=1.2.3.4", "1.2.3 =", "=" + long("1.2.3-", 257)],
+    ];
+    expect(invalid.map(version => [version, clean(version)])).toEqual(invalid.map(version => [version, null]));
+    expect(invalid.map(version => nodeSemver.clean(version))).toEqual(invalid.map(() => null));
+  });
+
+  test.each([valid, clean])("%p converts its argument to a string", fn => {
+    expect(fn(Buffer.from("v1.2.3"))).toBe("1.2.3");
+    expect(fn({ toString: () => "1.2.3-rc.1+build" })).toBe("1.2.3-rc.1");
+    expect(fn(["1.2.3"] as any)).toBe("1.2.3");
+    expect([fn(1 as any), fn(1.2 as any), fn(true as any), fn({} as any), fn(null), fn(undefined)]).toEqual(
+      Array(6).fill(null),
+    );
+    // @ts-expect-error
+    expect(fn()).toBeNull();
+    expect(() => fn(Symbol.for("1.2.3") as any)).toThrow("Cannot convert a symbol to a string");
+  });
+
+  test("the result is the same version for order(), satisfies() and parse()", () => {
+    for (const version of ["v1.2.3", " 1.2.3-rc.1+build.5 ", "0.0.0-0"]) {
+      const printed = valid(version)!;
+      expect(clean("=" + version)).toBe(printed);
+      expect(order(printed, version)).toBe(0);
+      expect(satisfies(printed, version)).toBe(true);
+      expect(parse(printed)!.version).toBe(printed);
+      expect(valid(printed)).toBe(printed);
+    }
+  });
+});
+
+describe("Bun.semver.coerce()", () => {
+  const digits = (digit: number, length: number) => Buffer.alloc(length, String(digit)).toString();
+  const repeat = (text: string, count: number) => Buffer.alloc(text.length * count, text).toString();
+  type Options = { rtl?: boolean; includePrerelease?: boolean };
+  // What node-semver's object prints with the prerelease and the build metadata that it read.
+  const nodeCoerce = (version: any, options?: Options) => nodeSemver.coerce(version, options)?.raw ?? null;
+
+  // https://github.com/npm/node-semver/blob/main/test/functions/coerce.js
+  test.each([
+    ...[".1", ".1.", "..1", "1.", "1.0", "1.0.0", "1", " 1", "1 ", "1 0", "1 1", "a1", "a1a", "1a"].map(v => [
+      v,
+      "1.0.0",
+    ]),
+    ...["version 1", "version1", "version1.0"].map(v => [v, "1.0.0"]),
+    ...[".1.1", "1.1 1", "1.1-1", "version1.1"].map(v => [v, "1.1.0"]),
+    ...[
+      ["0", "0.0.0"],
+      ["0.0", "0.0.0"],
+      ["0.0.0", "0.0.0"],
+      ["0.1", "0.1.0"],
+      ["0.0.1", "0.0.1"],
+      ["0.1.1", "0.1.1"],
+      ["1.2", "1.2.0"],
+      ["1.2.3", "1.2.3"],
+      ["1.2.3.4", "1.2.3"],
+      ["13", "13.0.0"],
+      ["35.12", "35.12.0"],
+      ["35.12.18", "35.12.18"],
+      ["35.12.18.24", "35.12.18"],
+      ["v1", "1.0.0"],
+      ["v1.2", "1.2.0"],
+      ["v1.2.3", "1.2.3"],
+      ["v1.2.3.4", "1.2.3"],
+      ["42.6.7.9.3-alpha", "42.6.7"],
+      ["v2", "2.0.0"],
+      ["v3.4 replaces v3.3.1", "3.4.0"],
+      ["4.6.3.9.2-alpha2", "4.6.3"],
+      ["1.2.3-rc.1+build.5", "1.2.3"],
+      ["=1.2.3", "1.2.3"],
+      ["^1.2", "1.2.0"],
+      ["package@2.3.4-beta", "2.3.4"],
+      ["é2.3é", "2.3.0"],
+      // A number of 17 digits is no number of a version, and what follows it can be one.
+      [`${digits(1, 17)}.2`, "2.0.0"],
+      [`${digits(1, 17)}.2.3`, "2.3.0"],
+      [`1.${digits(2, 17)}.3`, "1.0.0"],
+      [`1.2.${digits(3, 17)}`, "1.2.0"],
+      [`${digits(1, 17)}.2.3.4`, "2.3.4"],
+      [`1.${digits(2, 17)}.3.4`, "1.0.0"],
+      [`1.2.${digits(3, 17)}.4`, "1.2.0"],
+      [`${digits(1, 17)}.${digits(2, 16)}.${digits(3, 16)}`, `${digits(2, 16)}.${digits(3, 16)}.0`],
+      [`${digits(1, 16)}.${digits(2, 17)}.${digits(3, 16)}`, `${digits(1, 16)}.0.0`],
+      [`${digits(1, 16)}.${digits(2, 16)}.${digits(3, 17)}`, `${digits(1, 16)}.${digits(2, 16)}.0`],
+      [`11${repeat(".1", 126)}`, "11.1.1"],
+      [digits(1, 16), `${digits(1, 16)}.0.0`],
+      [`${repeat("a", 190)}${digits(1, 16)}`, `${digits(1, 16)}.0.0`],
+      [`${digits(1, 16)}.2.3.4`, `${digits(1, 16)}.2.3`],
+      [`1.${digits(2, 16)}.3.4`, `1.${digits(2, 16)}.3`],
+      [`1.2.${digits(3, 16)}.4`, `1.2.${digits(3, 16)}`],
+      [`${digits(1, 16)}.${digits(2, 16)}.${digits(3, 16)}`, `${digits(1, 16)}.${digits(2, 16)}.${digits(3, 16)}`],
+      [`1.2.3.${digits(4, 252)}.5`, "1.2.3"],
+      [`1.2.3.${digits(4, 1024)}`, "1.2.3"],
+      [`1${repeat(".2", 512)}.3.4`, "1.2.2"],
+      [`${digits(1, 17)}.4.7.4`, "4.7.4"],
+    ],
+  ])("coerce(%j) is %j", (version, expected) => {
+    expect(coerce(version)).toBe(expected);
+    expect(nodeCoerce(version)).toBe(expected);
+  });
+
+  test("coerce() is null for a text without a number that a version can have", () => {
+    const none = [
+      ...["", ".", "version one", "v", "x.y.z", "١.٢.٣"],
+      // A number with a leading zero, and one above Number.MAX_SAFE_INTEGER.
+      ...["01", "1.02", "1.2.03", "007 and 1.2.3", digits(9, 16), `a${digits(9, 16)}`, `${digits(9, 16)}a`],
+      ...[digits(1, 17), `a${digits(1, 17)}`, `${digits(1, 17)}a`, `${digits(9, 16)}.4.7.4`],
+      ...[`${digits(9, 16)}.${digits(2, 16)}.${digits(3, 16)}`, `${digits(1, 16)}.${digits(9, 16)}.${digits(3, 16)}`],
+      `${digits(1, 16)}.${digits(2, 16)}.${digits(9, 16)}`,
+    ];
+    expect(none.map(version => [version, coerce(version)])).toEqual(none.map(version => [version, null]));
+    expect(none.map(version => nodeCoerce(version))).toEqual(none.map(() => null));
+  });
+
+  test.each([
+    ["1.2.3.4", "2.3.4"],
+    ["1.2.3.4.5.6", "4.5.6"],
+    ["1.2.3/a/b/c/2.3.4", "2.3.4"],
+    ["1.2.3.4.5/6", "6.0.0"],
+    ["1.2.3.4./6", "6.0.0"],
+    ["1.2.3.4/6", "6.0.0"],
+    ["1.2.3./6", "6.0.0"],
+    ["1.2.3/6", "6.0.0"],
+    ["1.2.3.4xyz", "2.3.4"],
+    ["1.2.3", "1.2.3"],
+    ["1", "1.0.0"],
+    ["v1 and v2.5", "2.5.0"],
+    ["1.2.3\u{1f600}", "1.2.3"],
+    [`${digits(1, 17)}.2`, "2.0.0"],
+    [`1.${digits(2, 17)}.3`, "3.0.0"],
+    [`1.2.3.${digits(4, 17)}`, "1.2.3"],
+    [`11${repeat(".1", 126)}`, "1.1.1"],
+    [`1${repeat(".2", 512)}.3.4`, "2.3.4"],
+  ])("coerce(%j, { rtl: true }) is %j", (version, expected) => {
+    expect(coerce(version, { rtl: true })).toBe(expected);
+    expect(nodeCoerce(version, { rtl: true })).toBe(expected);
+  });
+
+  test.each([
+    ["1.2.3-rc.1+build.5", {}, "1.2.3-rc.1+build.5"],
+    ["v1.2.3-rc.1+build.5!", {}, "1.2.3-rc.1+build.5"],
+    ["1-rc", {}, "1.0.0-rc"],
+    ["1.2-rc.1", {}, "1.2.0-rc.1"],
+    ["1.2.3+build", {}, "1.2.3+build"],
+    ["1.2+build.-.1", {}, "1.2.0+build.-.1"],
+    ["1.2.3.4-rc", {}, "1.2.3"],
+    ["1.2.3.4-rc", { rtl: true }, "2.3.4-rc"],
+    ["1.2.3.4+rev.6", { rtl: true }, "2.3.4+rev.6"],
+    ["1.2.3.4-rc.1+rev.2", { rtl: true }, "2.3.4-rc.1+rev.2"],
+    ["1.2.3/a/b/c/2.3.4-alpha", { rtl: true }, "2.3.4-alpha"],
+    // The tags as the pattern of node-semver takes them: as far as no digit follows.
+    ["1.2.3-1a", {}, "1.2.3-1a"],
+    ["1.2.3-0a", {}, "1.2.3-0a"],
+    ["1.2.3-01", {}, "1.2.3"],
+    ["1.2.3-01a", {}, "1.2.3-01a"],
+    ["1.2.3-a.01.b", {}, "1.2.3-a"],
+    ["1.2.3-a..b", {}, "1.2.3-a"],
+    ["1.2.3-a_b", {}, "1.2.3-a"],
+    ["1.2.3-", {}, "1.2.3"],
+    ["1.2.3+", {}, "1.2.3"],
+    ["1.2.3+a..b", {}, "1.2.3+a"],
+    ["1.2.3-rc+", {}, "1.2.3-rc"],
+    ["1.2.3+a-b+c", {}, "1.2.3+a-b"],
+    // From the right, the first version that ends with the text is the answer, with the character behind it or not.
+    ["1-1.2.3.4", { rtl: true }, "1.0.0-1.2.3.4"],
+    ["1-1.2.3.4!", { rtl: true }, "1.0.0-1.2.3.4"],
+    // The build metadata ends with the text for a character of one UTF-16 code unit, and not for one of two.
+    ["1+1a\u00e9", { rtl: true }, "1.0.0+1a"],
+    ["1+1a\u{1f600}", { rtl: true }, "1.0.0"],
+  ] as [string, Options, string][])(
+    "coerce(%j, { includePrerelease: true, ...%j }) is %j",
+    (version, options, expected) => {
+      options = { includePrerelease: true, ...options };
+      expect(coerce(version, options)).toBe(expected);
+      expect(nodeCoerce(version, options)).toBe(expected);
+      // Without the option the first numbers are the same, and the tags are left out.
+      if (!options.rtl) expect(coerce(version)).toBe(expected.replace(/[-+].*/, ""));
+    },
+  );
+
+  test("a tag is as long as the pattern of node-semver takes it, and a version of more than 256 characters is null", () => {
+    const options = { includePrerelease: true };
+    for (const [version, expected] of [
+      [`1.2.3-${repeat("a", 250)}`, `1.2.3-${repeat("a", 250)}`],
+      [`1.2.3-${repeat("a", 251)}`, null],
+      [`1.2.3+${repeat("a", 250)}`, `1.2.3+${repeat("a", 250)}`],
+      [`1.2.3+${repeat("a", 251)}`, `1.2.3+${repeat("a", 250)}`],
+      [`1.2.3-rc+${repeat("a", 247)}`, `1.2.3-rc+${repeat("a", 247)}`],
+      [`1.2.3-rc+${repeat("a", 248)}`, null],
+      // The pattern takes no more than 250 characters of an identifier, and goes back to one that no digit follows.
+      [`1.2.3+${repeat("a", 249)}b1`, `1.2.3+${repeat("a", 249)}`],
+      [`1.2.3+${repeat("1", 300)}`, "1.2.3"],
+      [`1.2.3+a.${repeat("1", 300)}`, "1.2.3+a"],
+      [`1.2.3-${repeat("1", 257)}`, null],
+      [`1.2.3-${repeat("1", 258)}`, "1.2.3"],
+      [`1.2.3-${repeat("1", 256)}a`, null],
+      [`1.2.3-0${repeat("1", 255)}a`, null],
+      [`1.2.3-0${repeat("1", 256)}a`, "1.2.3"],
+      // The identifier that is letters and digits is tried first, then the one that is a number.
+      [`1.2.3-${repeat("a", 251)}1`, `1.2.3-${repeat("a", 250)}`],
+      [`1.2.3-1a${repeat("1", 300)}`, "1.2.3-1"],
+      [`1.2.3-0a${repeat("1", 300)}`, "1.2.3-0"],
+      [`1.2.3-a${repeat("1", 300)}`, "1.2.3"],
+      [`1.2.3-rc.a${repeat("1", 300)}`, "1.2.3-rc"],
+    ] as [string, string | null][]) {
+      expect([version, coerce(version, options)]).toEqual([version, expected]);
+      expect([version, nodeCoerce(version, options)]).toEqual([version, expected]);
+    }
+  });
+
+  // Each `1` is the number of a version whose prerelease is the rest of the text. In the second text, the build
+  // metadata behind the prereleases is that of each of them.
+  test("reads a long text once from the right, where the tags of each number have the next numbers in them", () => {
+    const options = { rtl: true, includePrerelease: true };
+    expect(coerce(repeat("1-a.", 50_000) + "! 7.8.9-rc.1", options)).toBe("7.8.9-rc.1");
+    expect(coerce(repeat("1-a.", 25_000) + "1+b" + repeat(".b", 50_000) + "! 7.8.9+rev.1", options)).toBe(
+      "7.8.9+rev.1",
+    );
+    expect(coerce(repeat("1-a.", 50_000) + "!!", options)).toBeNull();
+    for (const text of [repeat("1-a.", 60) + "!!", repeat("1-a.", 20) + "1+b" + repeat(".b", 40) + "!!"]) {
+      expect([text, coerce(text, options)]).toEqual([text, nodeCoerce(text, options)]);
+    }
+    expect(coerce(repeat("1-a.", 60) + "!!", options)).toBe("1.0.0-a" + repeat(".1-a", 59));
+  });
+
+  test("converts the version to a string, and reads the options as booleans", () => {
+    expect(coerce(10 as any)).toBe("10.0.0");
+    expect(coerce(1.5 as any)).toBe("1.5.0");
+    expect(coerce(Buffer.from("v4"))).toBe("4.0.0");
+    expect(coerce({ toString: () => "release-7.1" })).toBe("7.1.0");
+    expect([coerce(null), coerce(undefined), coerce(NaN as any), coerce({} as any), coerce(true as any)]).toEqual(
+      Array(5).fill(null),
+    );
+    // @ts-expect-error
+    expect(coerce()).toBeNull();
+    expect(() => coerce(Symbol.for("1.2.3") as any)).toThrow("Cannot convert a symbol to a string");
+
+    expect(coerce("1.2.3.4", null as any)).toBe("1.2.3");
+    expect(coerce("1.2.3.4", undefined)).toBe("1.2.3");
+    expect(coerce("1.2.3.4", { rtl: 1 } as any)).toBe("2.3.4");
+    expect(coerce("1.2.3.4", { rtl: 0, includePrerelease: "" } as any)).toBe("1.2.3");
+    expect(coerce("1.2.3-rc", { includePrerelease: "yes" } as any)).toBe("1.2.3-rc");
+    for (const options of ["rtl", 1, true, []]) {
+      expect(() => coerce("1.2.3", options as any)).toThrow(new TypeError("options must be an object"));
+    }
+  });
+
+  test("the result is a version for valid(), order() and satisfies()", () => {
+    for (const text of ["v2", "node v22.12 LTS", "1.2.3.4", "release/4.1"]) {
+      const version = coerce(text)!;
+      expect(valid(version)).toBe(version);
+      expect(order(version, version)).toBe(0);
+      expect(satisfies(version, "*")).toBe(true);
+    }
+    expect(satisfies(coerce("v22.12")!, "^22.1")).toBe(true);
+    expect(valid(coerce("1.2.3-rc.1+build", { includePrerelease: true })!)).toBe("1.2.3-rc.1");
+  });
+});
+
+test("valid(), clean() and coerce() give the same answers as node-semver (seeded differential)", () => {
+  const { seed, next, pick } = seededRandom();
+  const iterations = Number(process.env.BUN_SEMVER_FUZZ_ITERS ?? (isDebug || isASAN ? 500 : 20000));
+
+  const run = (character: string, lengths: number[]) => () => Buffer.alloc(pick(lengths), character).toString();
+  const number = () => pick(["0", "1", "2", "10", "01", "007", "9007199254740991", "9007199254740992"]);
+  const identifier = () => pick(["0", "1", "01", "10", "a", "rc", "-", "0a", "1a", "a1", "rc-1", "x-y-z", "A0"]);
+  const pieces: (() => string)[] = [
+    number,
+    number,
+    identifier,
+    () => pick([".", ".", ".", "-", "-", "+", "+", "v", "=", " ", "  ", "\t", "\n", "/", "_", "a", "é", "١"]),
+    () => pick(["\u00a0", "\ufeff", "\u2028", "\u3000", "\u200b", "\u{1f600}", "\ud83d", "^", "~", ">=", "x", "*"]),
+    () => pick(["\u1680", "\u2000", "\u200a", "\u2029", "\u202f", "\u205f", "\u0085", "\u180e", "\v", "\f", "\r"]),
+    () => `${number()}.${number()}.${number()}`,
+    () => `${number()}.${number()}.${number()}-${identifier()}.${identifier()}`,
+    () => `${number()}.${number()}.${number()}+${identifier()}.${identifier()}`,
+    () => `-${identifier()}.${identifier()}+${identifier()}`,
+    run("1", [15, 16, 17]),
+    run("9", [15, 16, 17]),
+    run("1", [255, 256, 257, 258]),
+    run("a", [248, 249, 250, 251, 252]),
+    run(" ", [1, 240, 250, 256]),
+  ];
+
+  // A version, or nearly one: for valid() and clean(), which take little else.
+  const space = () => pick(["", "", "", "", " ", "  ", "\t", "\n", "\u00a0", "\ufeff", "\u3000"]);
+  const version = () =>
+    space() +
+    pick(["", "", "", "v", "=", "=v", "v=", "==", "= ", "v "]) +
+    `${number()}.${number()}.${number()}` +
+    pick(["", "", `-${identifier()}`, `-${identifier()}.${identifier()}`]) +
+    pick(["", "", `+${identifier()}`, `+${identifier()}.${identifier()}`]) +
+    space();
+
+  const optionSets = [{}, { rtl: true }, { includePrerelease: true }, { rtl: true, includePrerelease: true }];
+  const disagreements: object[] = [];
+  for (let i = 0; i < iterations; i++) {
+    const text =
+      next() < 0.3 ? version() : Array.from({ length: 1 + Math.floor(next() * 8) }, () => pick(pieces)()).join("");
+    const answers = (semver: Pick<typeof Bun.semver, "valid" | "clean"> & { coerce: Function }, raw: boolean) => ({
+      valid: semver.valid(text),
+      clean: semver.clean(text),
+      coerce: optionSets.map(options => {
+        const coerced = semver.coerce(text, options);
+        return raw ? (coerced?.raw ?? null) : coerced;
+      }),
+    });
+    const [bun, node] = [answers(Bun.semver, false), answers(nodeSemver, true)];
+    if (!Bun.deepEquals(bun, node)) disagreements.push({ text, bun, node });
+  }
+  expect({ seed, disagreements }).toEqual({ seed, disagreements: [] });
 });
 
 test("a version range with >=256 || comparators does not abort", async () => {

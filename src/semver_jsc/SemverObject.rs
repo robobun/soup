@@ -5,9 +5,11 @@ use core::cmp::Ordering;
 use bun_core::strings;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc::{create_utf8_for_js, owned_utf8_into_js};
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc};
+use bun_jsc::{JSGlobalObject, JSString, JSValue, JsResult, StringJsc};
 use bun_semver::inc::{IdentifierBase, Release};
-use bun_semver::{SlicedString, Version, query};
+use bun_semver::{SlicedString, Version, coerce, query};
+
+use crate::generated_bindgen::semver_object::CoerceOptions;
 
 /// The version `parse()` accepts: a complete `major.minor.patch` with the same leading
 /// whitespace / `v` / `=` prefix as `order` and `satisfies`, followed by nothing but
@@ -362,4 +364,33 @@ fn best_satisfying(
     }
 
     Ok(best.map_or(JSValue::NULL, |(item, _, _)| item))
+}
+
+/// `Bun.semver.valid("v1.2.3")` → `"1.2.3"`, and `null` for what node-semver does not call a version.
+pub(crate) fn valid<'a>(
+    heap: &JsHeap<'a>,
+    version: Option<&'a [u8]>,
+) -> Option<JsLocal<'a, JSString>> {
+    Some(heap.create_latin1_string(coerce::valid(version?)?))
+}
+
+/// `Bun.semver.clean("  =v1.2.3  ")` → `"1.2.3"`.
+pub(crate) fn clean<'a>(
+    heap: &JsHeap<'a>,
+    version: Option<&'a [u8]>,
+) -> Option<JsLocal<'a, JSString>> {
+    Some(heap.create_latin1_string(coerce::clean(version?)?))
+}
+
+/// `Bun.semver.coerce("v2")` → `"2.0.0"`.
+pub(crate) fn coerce<'a>(
+    heap: &JsHeap<'a>,
+    version: Option<&'a [u8]>,
+    options: &CoerceOptions,
+) -> Option<JsLocal<'a, JSString>> {
+    let options = coerce::CoerceOptions {
+        rtl: options.rtl,
+        include_prerelease: options.include_prerelease,
+    };
+    Some(heap.create_latin1_string(&coerce::coerce(version?, options)?))
 }

@@ -16487,6 +16487,232 @@ Files: `src/s3_signing/precondition.rs` (new), `metadata.rs`, `credentials.rs`,
 `bun.d.ts`, `docs/runtime/s3.mdx`, `test/js/bun/s3/s3-conditional-write.test.ts` (new),
 `test/integration/bun-types/fixture/s3.ts`.
 
+### 2026-12-05: `Bun.semver.valid()`, `clean()` and `coerce()`, with the answers of `node-semver`
+
+`Bun.semver` could compare two versions, match one against a range, take one apart and bump it.
+It could not say whether a string is a version, and it could not make a version of what a person
+or a tool wrote: `v2`, `=1.2.3`, `node v22.12 (LTS)`. Those are `semver.valid()`,
+`semver.clean()` and `semver.coerce()` of `node-semver`, and for them a program still installs
+`semver` next to a runtime that has a semver engine. oven-sh/bun#7698 asks for `valid()` since
+December 2023. Its workaround, `Bun.semver.satisfies(version, "*")`, also says yes to `=1.2.3`
+and `01.2.3`. oven-sh/bun#13996 asks for `coerce()` and `clean()`, and a maintainer answered
+"Reasonable". Now:
+
+```ts
+import { semver } from "bun";
+
+semver.valid("v1.2.3-rc.1+build.5"); // "1.2.3-rc.1"
+semver.valid("1.2"); // null
+semver.valid("01.2.3"); // null
+semver.valid("^1.2.3"); // null
+
+semver.clean("  =v1.2.3  "); // "1.2.3"
+
+semver.coerce("v2"); // "2.0.0"
+semver.coerce("node v22.12 (LTS)"); // "22.12.0"
+semver.coerce("1.2.3.4"); // "1.2.3"
+semver.coerce("1.2.3.4", { rtl: true }); // "2.3.4"
+semver.coerce("v1.2.3-rc.1+build.5", { includePrerelease: true }); // "1.2.3-rc.1+build.5"
+semver.coerce("version one"); // null
+
+// Is the installed tool new enough?
+const git = semver.coerce(await Bun.$`git --version`.text()); // "git version 2.47.1" is "2.47.1"
+semver.satisfies(git!, ">=2.40");
+```
+
+What it is:
+
+- `valid(version)` returns the version as `node-semver` prints it, or `null`. A version is
+  `major.minor.patch`, an optional prerelease behind a `-` and optional build metadata behind a
+  `+`, with whitespace around it and one `v` in front of it. The result has neither of those and
+  no build metadata.
+- `clean(version)` does the same after it takes the `=` and `v` characters off the front.
+- `coerce(version, options?)` makes a version of the first numbers of a text. A missing minor or
+  patch number is `0`, numbers after the third are left out, a number of more than 16 digits is
+  skipped, and a number with a leading zero or above `Number.MAX_SAFE_INTEGER` gives `null`.
+  `rtl: true` takes the last version of the text. `includePrerelease: true` keeps the prerelease
+  and the build metadata that follow the numbers.
+- For a string the three give the answer of `node-semver` 7.7.4. The tests hold them to that
+  with `node-semver` itself, which is a dependency of the tests already. `coerce()` returns a
+  string where `node-semver` returns an object. It is the `raw` of that object, which has the
+  build metadata.
+- They do not read a version the way `parse()`, `order()` and `satisfies()` do. Those use the
+  reader of `bun install`, which takes `=1.2.3`, `01.2.3` and `1.0.0rc1`, because packages in the
+  registry have such versions. A function that says whether a string is a version cannot say yes
+  to those, so these three have the grammar of `node-semver`, which is the one of semver.org plus
+  the `v`. `valid()` also takes what `parse()` does not: `"1.2.3\n"`, and white space that is not
+  ASCII.
+- Where they differ from `node-semver`, the rest of `Bun.semver` decided. An argument that is
+  not a string is converted to one (`node-semver` returns `null` for it, and its `clean()`
+  throws). `null` and `undefined` give `null`. `options` that is not an object throws a
+  `TypeError` (`node-semver` reads it as no options). There is no `loose` mode.
+
+How it is built:
+
+- `src/semver/coerce.rs` has the three functions on bytes, with no JavaScript type in it, so
+  Rust code can call them. It has no regular expression engine. `node-semver` defines the three
+  by its patterns `FULL`, `COERCE` and `COERCEFULL`, and the file reads a text the way a
+  backtracking match of those patterns does.
+- For `valid()` that is simple, because `FULL` is anchored at both ends: three numbers, then
+  identifiers with dots between them. `node-semver` counts 256 UTF-16 code units before it trims,
+  and trims with `String.prototype.trim`, so the file counts code units in UTF-8 and knows the
+  white space of JavaScript.
+- `coerce()` is where the patterns have corners. They are not anchored, they end in
+  `(?:$|[^\d])`, and `node-semver` bounds every repetition in them (`\d{0,256}`,
+  `[a-zA-Z0-9-]{0,250}`). So a tag is not "all the identifier characters". Each identifier goes
+  up to the first end, in the order the pattern tries them, that no digit follows: the
+  identifier with a letter first, with at most 250 characters behind the letter, then `0`, then
+  the number. `1.2.3-a` and 300 digits is `1.2.3`, and `1.2.3-1a` and 300 digits is `1.2.3-1`.
+  The first draft had the two kinds of identifier in the other order, which is what older
+  versions of `node-semver` have, and the differential test found it in its first run.
+- `rtl` is the loop of `node-semver` as it is written: the next match from behind the last major
+  number, kept if it ends somewhere else, until a match ends with the text. An index in that loop
+  is one of JavaScript, so for a text that is not ASCII the file reads a copy with one byte for
+  each UTF-16 code unit.
+- With `rtl` and `includePrerelease` the loop of `node-semver` reads the tags behind every number
+  of the text, and the tags of one number have the next numbers in them: `1-a.1-a.1-a. ...` is
+  read from each `1` to the end. That is quadratic. The file keeps where the tag ends that
+  starts at a position (`TagEnd`), so each identifier is read once. The test with three texts of
+  200,000 characters of that shape takes half a second in the debug build. With the table taken
+  out of the build, a first version of that test took 19 minutes, and a native call cannot be
+  interrupted.
+- The JavaScript side is three functions in `SemverObject.bind.ts` that can allocate and cannot
+  run JavaScript (`capability: "heap"`). `valid()` and `clean()` return a part of their argument
+  and allocate the result string only. The options of `coerce()` are a bindgen dictionary.
+
+Tests, in `test/cli/install/semver.test.ts`:
+
+- 150 tests, most of them rows of tables. For `valid()` and `clean()`: the versions that they
+  print, the texts that are `null`, what `parse()` takes and `node-semver` does not, the white
+  space of `String.prototype.trim` and what only looks like it, and the limit of 256 from both
+  sides, in code units and not in bytes. For `coerce()`: the table of `node-semver`'s own test,
+  the texts that are `null`, a table for `rtl`, one for `includePrerelease` with and without
+  `rtl`, each bound of an identifier from both sides, the long text that is read once, and the
+  conversion of the arguments. A row is compared with its literal and with `node-semver`.
+- A seeded differential: random texts, made of the pieces that the patterns care about (numbers
+  of 15 to 17 and of 255 to 258 digits, identifiers of 248 to 252 characters, leading zeros,
+  tags, the white space of JavaScript and what looks like it, characters of one and of two UTF-16
+  code units, a lone surrogate), and versions that are valid or nearly valid. For each text
+  `valid()`, `clean()` and `coerce()` with its four sets of options have to equal `node-semver`.
+  A debug build runs 500 texts and a release build 20,000. The final code ran 300,000 texts
+  over two seeds without a difference (`BUN_SEMVER_FUZZ_ITERS`, `BUN_SEMVER_FUZZ_SEED`).
+- On the released 1.4.3 the three functions are `undefined`. The test file does not load there
+  at all, because it imports a function of `bun:internal-for-testing` that upstream added since.
+
+Three readers went over the finished diff, and none of them could run the build, so each point
+was checked here before it was taken. The reader of the Rust wrote the file again in JavaScript
+and compared that with `node-semver`: every string of up to seven characters over two small
+alphabets (6.4 million), 3.7 million strings against patterns with small bounds, so that a short
+string reaches the bounded repetitions, and random strings. No answer differed. The other two
+found what follows, and all of it is fixed:
+
+- The docs said that `valid()` is stricter than `parse()`. It is not for `"1.2.3\n"`, which
+  `parse()` refuses (an upstream quirk that the entry of 2026-08-30 names). They say now that the
+  two read a version in different ways.
+- An example in the docs threw "is not a version that npm accepts" for what `valid()` refuses.
+  npm reads the version of a `package.json` in loose mode, and accepts `=1.2.3`. The example is
+  about an argument of the program now.
+- The docs did not say what the functions do with a value that is not a string, with `options`
+  that is not an object, and that `coerce()` returns the `raw`. "A version is at most 256
+  characters long" was wrong: it is the string, with its white space.
+- One line of the test for the quadratic case could not fail: its build metadata ended at the
+  next `+`. The text that replaced it has 50,000 identifiers of build metadata behind 25,000
+  numbers.
+- Eight behaviours were held by the differential alone, which in a debug build runs 500 texts:
+  the index in UTF-16 code units, a character of two code units, the end of the loop of `rtl`,
+  the three bounds of the identifiers, and white space in a string of 8-bit characters. Each has
+  a row in a table now.
+- The generator made few texts that `valid()` accepts. Three of ten of its texts are versions
+  now, valid or nearly.
+- The tests built long strings with `String.prototype.repeat`, which is slow in a debug build of
+  JavaScriptCore. They use `Buffer.alloc` as `test/CLAUDE.md` says.
+
+What a call pays that does not use them: nothing. They are three more functions of the
+`Bun.semver` object. The size of the binary was not measured: no release build was made.
+
+Not done, and known:
+
+- No `loose` mode, and no second argument for `valid()` and `clean()`. Code that passes `true`
+  or `{ loose: true }` to `node-semver` gets other answers here for `=1.2.3`, `01.2.3` and
+  `1.0.0rc1`.
+- `coerce()` returns a string and not an object with `major`, `minor` and `patch`.
+  `Bun.semver.parse()` of the result gives those.
+- `parse()` still reads a version the way the package manager does. So `parse("=1.2.3")` is an
+  object and `valid("=1.2.3")` is `null`. Both are documented, and this commit changes no
+  function that was there.
+- `validRange()`, `diff()`, `gt()` and the other comparisons, `sort()` and `intersects()` are
+  still missing. The range parser prints no range, so `validRange()` is more than a day.
+- `bun_semver` is not one of the crates whose unit tests link without the C++ of Bun (it calls
+  the SIMD string search), so the file has no unit tests of its own, and the tests are in
+  JavaScript.
+
+Rebase notes. Upstream had 24 new commits, two of them large: oven-sh/bun#46528, which
+consolidates the open pull requests for `fetch`, `Bun.serve`, `node:http`, HTTP/2, HTTP/3,
+`node:net` and `node:tls` (877 files), and oven-sh/bun#49771, which adds zip to `Bun.Archive`.
+The stack is 93 patches and this one on top of oven-sh/bun 7979696f87, which was `main` when
+the day started. Three more commits landed meanwhile, and the newest of them
+(oven-sh/bun#50002) does not compile in upstream's own CI, so the stack stays where it is.
+
+- Dropped: the two patches of 2026-11-06 for `Bun.Archive`, which #49771 replaces (see
+  [Dropped](#dropped)).
+- 31 patches had conflicts. Most were two changes next to each other: a list that both sides
+  added to, an import line, the end of a test file, and four times the count of task tags in
+  `dispatch.rs`. The ones that took work:
+  - `server.writeEarlyHints()` was ported again. #46528 rewrote the three response paths that
+    it wrote through, and it fixed, in its own way, the lost response behind an automatic 100 on
+    HTTP/3 that the patch had fixed. The patch keeps its function for each transport, leaves the
+    automatic 100 of HTTP/1.1 and HTTP/3 to upstream, and on HTTP/3 adds a queue for 1xx blocks
+    in front of upstream's deferred block. Its entry above says how.
+  - Response compression for `Bun.serve`: the HEAD path of upstream now renders its headers
+    through `render_metadata`, where the patch compresses, so the patch's own code for HEAD is
+    gone. `Response` has no mutable view of its headers anymore: the patch reads and edits them
+    after `render_metadata` has taken them out. A static route writes its headers through
+    upstream's `write_route_headers`, and through a loop of its own only while `compress`
+    replaces the `Vary`.
+  - User metadata for S3: the HTTP client of upstream sends every header now, where it dropped
+    the ones behind the first 250. `MAX_USER_HEADERS` is gone from the client, and the limit of
+    238 keys is a constant of the S3 client.
+  - Conditional writes for S3: upstream has two new places that send a request a second time,
+    the replay after an HTTP/2 `GOAWAY` and the hop of a redirect. Both ask
+    `is_safe_to_send_again()` now. An archive that is written to S3 copies its options by name
+    (`copy_options`, new in #49771): the list has `metadata`, `ifMatch` and `ifNoneMatch` now.
+  - Watch mode of `Bun.build`: `continue_build` and `start_build` carry the parked call of
+    upstream next to the inputs of the watcher.
+  - `bun upgrade <version>`: upstream unpacks the zip in the process. The patch's table of
+    builds gives it the path of the executable.
+- Eight patches merged cleanly and then did not compile or failed a test of their own. Upstream
+  runs macros on a thread of their own (oven-sh/bun#49991) and has no event loop inside a call
+  anymore (oven-sh/bun#50057, #50072). So `unhandledrejection` asked `macro_mode`, which is
+  `runs_macros()` now. The Web Locks API and `db.backup()` posted a task to a kind of event
+  loop, and there is one kind. `db.backup()` also lost its wait for a macro and the two tests
+  that ran an event loop inside a call. `collectCoverageFrom` named two fields of `ParseOptions`
+  that are gone. A test of `import.meta.hot` expected a macro to find the property on the
+  prototype of the program's modules, and a macro has a global object of its own now. The other
+  three: server-side copy for S3 called `Blob::borrowed_view`, which #46528 removed (`dupe()` is
+  the same), the process title cast an argument pointer that has a type now
+  (oven-sh/bun#49720), and `append` for `Bun.write` is one more field in the options that
+  upstream's archive write fills in.
+- After the rebase, on the debug build: each of the 156 test files that the stack touches and
+  that run on a build. 20,415 tests pass. 19 fail, in eight files, and none of them because of
+  the stack. To tell, a debug build of upstream at the same commit was made without the stack:
+  - It fails the same tests of four files in the same way: the ten of `sql.test.ts` that fail
+    here (the Postgres of this container is not the one of CI), "a matcher after .resolves or
+    .rejects waits for a pending promise" of `test-aot.test.ts` (`bun test` prints a stack frame
+    that `bun test --aot` does not), "keeps the object alive across a GC" of `plugins.test.ts`
+    (it needs 9.8 seconds of its 5), and "error snapshots" of `snapshot.test.ts`.
+  - One walk of the repository in `glob/scan.test.ts` takes 30 seconds, which is its limit, with
+    either build. The repository of this container has two build directories in it.
+  - The rest is the container: `serve.test.ts` expects a low port to be refused and runs as
+    root, `process.test.js` expects another version of Node.js on the host, and the three MySQL
+    tests of `sql-debug.test.ts` are refused by the server (its Postgres tests pass).
+  - With the released binary, as the workflows of the fork run them: the type test (30 of 30,
+    with the code generators of the engine that the workflow fetches) and the source lints
+    (244).
+
+Files: `src/semver/coerce.rs` (new), `src/semver/lib.rs`, `src/semver_jsc/SemverObject.bind.ts`,
+`src/semver_jsc/SemverObject.rs`, `packages/bun-types/bun.d.ts`, `docs/runtime/semver.mdx`,
+`test/cli/install/semver.test.ts`, `test/integration/bun-types/fixture/bun.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.
@@ -16515,3 +16741,10 @@ Files: `src/s3_signing/precondition.rs` (new), `metadata.rs`, `credentials.rs`,
   Node.js 26.12.1 upstream. It publishes the same `http.server.*`, `net.*`, `child_process` and
   `worker_threads` events, has `TracingChannel#hasSubscribers`, and a subscription holds its
   channel there too.
+- 2026-11-06, zip in `Bun.Archive`, read and written in safe Rust: dropped on 2026-12-05.
+  oven-sh/bun#49771 adds zip to `Bun.Archive` upstream, behind the same `format: "zip"` option
+  and with a `src/zip` crate of its own that also forbids `unsafe`. It writes Zstandard next to
+  Deflate, reads Deflate64, and serves `node:zlib` and `bun upgrade` too.
+- 2026-11-06, `Bun.write(destination, archive)` writes what `archive.bytes()` gives: dropped on
+  2026-12-05. oven-sh/bun#49771 does it upstream: `Bun.write(path, archive)` applies `compress`
+  there now. The patch was the first half of the zip patch above.
