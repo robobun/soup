@@ -355,7 +355,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`navigator`](https://nodejs.org/api/globals.html#navigator)
 
-🟡 `userAgent`, `platform`, `hardwareConcurrency` and [`locks`](/runtime/workers#locks-with-navigator-locks) are implemented. Missing `language` and `languages`. The `Navigator` class is not a global.
+🟡 `userAgent`, `platform`, `hardwareConcurrency`, `language`, `languages` and [`locks`](/runtime/workers#locks-with-navigator-locks) are implemented. `language` is the default locale of `Intl`, and `languages` is a frozen array with that one locale in it. The `Navigator` class is not a global.
 
 ### [`PerformanceEntry`](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceEntry)
 

@@ -458,8 +458,56 @@ test("navigator", () => {
   }
 });
 
+// https://github.com/oven-sh/bun/issues/3168
+test("navigator.language and navigator.languages", () => {
+  // As in Node.js: the locale that Intl formats with when it is given none.
+  const locale = new Intl.DateTimeFormat().resolvedOptions().locale;
+  expect(navigator.language).toBe(locale);
+  expect(navigator.languages).toEqual([locale]);
+  expect(Object.isFrozen(navigator.languages)).toBe(true);
+  // One array, as in Node.js and in a browser: a program can keep it and compare it.
+  expect(navigator.languages).toBe(navigator.languages);
+  expect(() => navigator.languages.push("tlh")).toThrow(TypeError);
+  expect(navigator.languages).toEqual([locale]);
+
+  // What code written for a browser does with them.
+  expect(navigator.language.split("-")[0]).toBe(new Intl.Locale(locale).language);
+  expect(navigator.languages.includes(navigator.language)).toBe(true);
+  expect(new Intl.NumberFormat(navigator.languages).resolvedOptions().locale).toBe(locale);
+  expect(new Date(0).toLocaleDateString(navigator.language, { timeZone: "UTC" })).toBe(
+    new Date(0).toLocaleDateString(undefined, { timeZone: "UTC" }),
+  );
+});
+
+test.concurrent("navigator.language and navigator.languages in a Worker", async () => {
+  const src = `
+    const worker = new Worker(
+      "data:text/javascript," +
+        encodeURIComponent(
+          "postMessage([navigator.language, navigator.languages, Object.isFrozen(navigator.languages), navigator.languages === navigator.languages])",
+        ),
+    );
+    worker.onmessage = ({ data }) => {
+      console.log(JSON.stringify({ worker: data, main: [navigator.language, navigator.languages] }));
+      worker.terminate();
+    };
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", src],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const locale = new Intl.DateTimeFormat().resolvedOptions().locale;
+  expect({ result: stdout.trim() && JSON.parse(stdout), stderr, exitCode }).toEqual({
+    result: { worker: [locale, [locale], true, true], main: [locale, [locale]] },
+    stderr: expect.any(String),
+    exitCode: 0,
+  });
+});
+
 // https://github.com/oven-sh/bun/issues/21585
-test.concurrent.each(["userAgent", "platform", "hardwareConcurrency"])(
+test.concurrent.each(["userAgent", "platform", "hardwareConcurrency", "language", "languages"])(
   "navigator.%s is a getter-only accessor",
   async key => {
     // Spawn a fresh process so we don't mutate the test runner's own navigator object.
