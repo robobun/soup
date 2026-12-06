@@ -961,6 +961,9 @@ export default b.declarations(
     userAgent: describesMachine(b.string),
     platform: describesMachine(b.string),
     hardwareConcurrency: describesMachine(b.f64),
+    // The default locale of Intl, and a frozen list with that one locale, which the realm makes at the first read.
+    language: describesMachine(b.string),
+    languages: describesMachine(listOfStrings),
     // The LockManager of the library (src/js/internal/web_locks.ts), which the getter loads where it is first called.
     locks: {
       this: b.any,

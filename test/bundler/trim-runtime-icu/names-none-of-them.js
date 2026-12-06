@@ -42,5 +42,4 @@ for (const pattern of [/ss/iu, /σ/iu, /k/iu, /\p{Lu}+/gu, /\p{Script=Greek}+/gu
 for (const s of ["abc", "漢字", "😀", "👨‍👩‍👧", "é", "🇺🇸", "✈️", "👍🏽"]) attempt(() => Bun.stringWidth(s));
 attempt(() => Bun.inspect(new Date(0)));
 attempt(() => ["b", "a", "ä", "Z"].sort().join());
-attempt(() => navigator.language);
 done("none of the names");

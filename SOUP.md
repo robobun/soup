@@ -16286,6 +16286,207 @@ Files: `src/semver/coerce.rs` (new), `src/semver/lib.rs`, `src/semver_jsc/Semver
 `src/semver_jsc/SemverObject.rs`, `packages/bun-types/bun.d.ts`, `docs/runtime/semver.mdx`,
 `test/cli/install/semver.test.ts`, `test/integration/bun-types/fixture/bun.ts`.
 
+### 2026-12-06: `navigator.language` and `navigator.languages`, the two members of `navigator` that code for a browser reads first
+
+Bun has a `navigator`, so the test that code for a browser makes before it reads one,
+`typeof navigator !== "undefined"`, says yes. The next line is often
+`navigator.language.split("-")[0]` or `navigator.languages[0]`, and in Bun both were `undefined`:
+a `TypeError` in the one runtime where the test passes and the member is missing. Node.js has
+both since 21.2, Deno has both, and the compatibility page of Bun named them as what `navigator`
+lacks. oven-sh/bun#3168 asks for them since June 2023. A pull request of this bot for it,
+oven-sh/bun#36443, passed CI and was closed in a sweep of stale pull requests, and no maintainer
+had objected. Its two getters are here now.
+
+```ts
+navigator.language; // "en-US"
+navigator.languages; // ["en-US"], frozen
+
+// Code that was written for a browser, as it is:
+const [language] = navigator.language.split("-");
+const messages = await import(`./locales/${language}.json`);
+new Intl.NumberFormat(navigator.languages).format(1234.5);
+
+navigator.language === new Intl.DateTimeFormat().resolvedOptions().locale; // true
+navigator.languages === navigator.languages; // true: one array
+```
+
+What it is:
+
+- `navigator.language` is the locale that `Intl` formats with when it is given none, as a BCP 47
+  tag. That is the definition of Node.js, and it holds here by construction: the getter returns
+  `JSC::defaultLocale()`, which is what `Intl.DateTimeFormat().resolvedOptions().locale` is made
+  of. So `toLocaleString(navigator.language)` and `toLocaleString()` print the same.
+- `navigator.languages` is a frozen array with that one locale in it. A realm makes it at the
+  first read and returns the same array from then on, as Node.js and a browser do, so a program
+  can keep it and compare it. A `Worker` has an array of its own.
+- Both are getters without a setter, on the object where `userAgent`, `platform`,
+  `hardwareConcurrency` and `locks` are. An assignment throws in strict code and does nothing in
+  sloppy code, like for the other four.
+- In Bun on Linux the default locale of `Intl` is `en-US` whatever `LANG` says (measured with
+  `de_DE.UTF-8`, `fr_CA.UTF-8`, `ja_JP.UTF-8`, `C` and `POSIX`, on the build of upstream without
+  this stack). Upstream sets ICU's default to `en_US` at start and calls it "the locale Bun
+  reports anyway" (`bun_icu_default_locale.cpp`). So under `LANG=de_DE.UTF-8` Node.js 26 answers
+  `de-DE` and Bun answers `en-US`, for `navigator.language` as for every `Intl` constructor. The
+  getter follows `Intl`: the day `Intl` reads the environment, `navigator.language` does too,
+  with no change here.
+
+How it is built:
+
+- Two host functions in `ZigGlobalObject.cpp`, next to the getters that were there, and one lazy
+  property of the global object for the array (`m_navigatorLanguages`), in the table of lazy
+  properties that upstream has now. The closed pull request had the same two getters on a
+  prototype object. They are own accessors here, because `navigator` still is a plain object.
+- `bun build --compile` has a table that says what every built-in is and what it uses
+  (`src/codegen/builtins/`). The two getters are in it three times: as own properties of
+  `navigator` (`own-properties.txt`), as getters whose answer describes the machine that runs the
+  program and not the one that builds it (`web-constructors.builtins.ts`), and as users of ICU's
+  list of locales (`features-web.builtins.ts`). The third one is for `--trim`: a program that reads
+  `navigator.language` keeps the data that `JSC::defaultLocale()` opens, as a program that calls
+  `Intl.getCanonicalLocales()` does.
+- Upstream's tests for `--trim` had `navigator.language` in the program that uses nothing of ICU
+  (`test/bundler/trim-runtime-icu/names-none-of-them.js`), which was true while it was
+  `undefined`. The line is in the program for `Intl.getCanonicalLocales()` now, with
+  `navigator.languages` next to it.
+
+Tests, in `test/js/web/web-globals.test.js`:
+
+- The two values against `Intl`, the frozen array and its identity, a `push()` that throws, and
+  three lines of the kind that code for a browser has: the language subtag, `includes()`, and the
+  list as the `locales` argument of an `Intl` constructor.
+- The same values in a `Worker`, with an array of its own that is frozen too.
+- `language` and `languages` are in upstream's table test for the getters of `navigator` now
+  (oven-sh/bun#21585): a getter and no setter, enumerable, configurable, an assignment that
+  throws in strict code and is ignored in sloppy code.
+- On a build of this stack without the feature, the four new tests fail and the four that were
+  there pass. With it, all eight pass. On the released 1.4.2 the file does not load at all: it
+  has the tests of `PromiseRejectionEvent`, which is in this stack only.
+- `test/aot/built-in-one-environment-run-in-another.test.ts` of upstream prints both members
+  from a compiled program and from plain Bun and compares them. It passes.
+
+What a program pays that does not read them: one lazy property of the global object (8 bytes per
+realm) and two accessors on `navigator`, which the realm makes when `navigator` is first read.
+The size of the binary was not measured: no release build was made.
+
+Not done, and known:
+
+- The `Navigator` class is still not a global (oven-sh/bun#35936). The closed pull request had
+  it. With it the six getters move to `Navigator.prototype`, and the table of built-ins has to
+  describe a class with a constructor that throws. That is more than this day had.
+- `navigator.language` does not follow `LANG` or the language of the operating system. That is a
+  decision about the default locale of `Intl`, and it is upstream's.
+- The `--trim` tests (`test/bundler/trim-runtime-icu/`, `test/aot/trimmed-is-whole/`) are
+  skipped on a debug build, which has no `--trim` ("this build of Bun doesn't support --trim"),
+  and no release build was made. The declaration that keeps ICU's list of locales for the two
+  getters names the feature that `Intl.getCanonicalLocales()` is in (`IntlOther`). It is not
+  proven by a run.
+- oven-sh/bun#50052, a draft of upstream for Node.js 26.12.1, names `navigator.language` as a
+  member that exists in "Node mode" only. If it lands in that form, this patch is the part for
+  the programs that are not started as `node`.
+
+Rebase notes. Upstream had 28 new commits, and four of them change what a patch of this stack
+stands on: oven-sh/bun#50091 gives the state of the shell interpreter a single owner,
+oven-sh/bun#50128 makes `Log` a shared `&Log` and takes the CLI context out of the globals,
+oven-sh/bun#50066 borrows the contents of a source for the time of the parse, and
+oven-sh/bun#50080 puts checked borrows and reference counts into stream sources, `Blob` and
+`Response`. The stack is 94 patches and this one on top of oven-sh/bun b4928cbc250. Nothing was
+dropped.
+
+- The 13 shell patches were written again for the new interpreter: `wc`, `head` and `tail`,
+  `sort` and `uniq`, `cut`, `test` and `[`, the `[[ ]]` tests, `for`, `while` and `until`,
+  `$(( ))`, background commands and `wait`, `kill()`/`signal()`/`timeout()`, the empty path
+  operand and the empty `"$VAR"`. #50091 changes the signature of every state function and of
+  every builtin (`&mut Interpreter`, an argument vector without `argv[0]`, `sink_and_state()`),
+  takes the pointers out of the nodes (an `EnvId` where a node had its environment, `&'a` where
+  it had a pointer into the syntax tree), and turns every call that can come back into the
+  interpreter into a `Yield` variant. Outside the parser, most hunks of the 13 patches did not
+  apply. How it was done:
+  - Each of the 13 commits was replayed first without its changes to the source files that
+    upstream has. Its tests, its docs and its new files were there, and the stack built again
+    without the shell features.
+  - The features were then ported in four worktrees at the same time, one feature after the
+    other in each: the builtins that read (`wc`, `head`/`tail`, `sort`/`uniq`, `cut`), the
+    conditions (`[[ ]]`, `test`), the control flow and the jobs (`kill()`, `for`, `while`,
+    background), and the expansions (`$(( ))`, the two fixes for empty words). A port had the
+    old commit, upstream's own conversion of the code next to it as the model (`cat.rs` for a
+    builtin that reads, `If.rs` for a loop), and `cargo check`. No test could run there.
+  - The four lines were merged and built, and the tests were run on the result. Then each port
+    was folded into the commit of its feature. Where several features add to one list (the
+    imports and the table of `Builtin.rs`, the modules, the task tags), the commit of each has
+    its own entry and no other, and the count of task tags in `dispatch.rs` is right in every
+    commit. `cargo check` passes at each of the 13 commits.
+  - A ported commit has the size of the old one: the 13 together are 8,036 added lines in
+    `src/runtime/shell` and `src/shell_parser`, and were 8,092. What is different, next to the
+    signatures: a builtin does not see its arguments after `start()`, so `wc`, `sort`, `uniq` and
+    `cut` keep their operands in their state. The task of a read without a poll holds a `Weak`
+    reader where it held an `Rc`, because the callbacks of a read need the interpreter now, and a
+    reader that the script let go of has nobody to tell. `head` and `tail` take stdin out of the
+    builtin while they write bytes that they borrow from it, as upstream's `cat` does. The depth
+    of loops is copied by `dupe_for_subshell()` and set to zero where a subshell starts, because
+    upstream removed the kind of an environment. `InKind::Ignore`, which upstream removed as
+    unused, is back: it is the stdin of a job. The script has no `foreground_done` flag: the
+    `exit_code` that upstream sets when the root script ends is that flag. `Cmd` tells an empty
+    `argv[0]` from none again, which upstream had folded into one test.
+- 14 patches outside the shell had conflicts, all of them two changes next to each other: a
+  `log_mut()` or a `&mut Log` that upstream rewrote in a line that the patch changes (the
+  `engines` check, `#semver:` ranges, the `bun.lock` merge, `bun pm sbom`, `jsr:`, `path:`,
+  `bun pm ls --json`), a function that upstream changed beside a new one (the table of commands
+  for "did you mean", `presignPost()` with `RefCountedBlob`, the S3 metadata with `Box<Store>`),
+  two additions to one list (the error codes of `node:sea`, the imports of `bunfig.rs` for
+  custom reporters), the helper of the `dataurl` loader that had the `source_contents_backing`
+  which #50066 removed, and the stubs for a build without the ahead-of-time compiler, which
+  oven-sh/bun#50090 removed together with that build (in-source tests).
+- 12 more patches merged cleanly and then did not compile, and six of the 14 needed more lines
+  than their conflict had:
+  - The `Log`: 32 lines in 13 files of the stack had `&mut Log`, `let mut log` or `log_mut()`.
+    `add_resolve_error_with_notes()` of `alias` takes `&self`. The `bun.lock` merge and
+    `globalSetup` cut the messages of a failed attempt out of a log, which is
+    `msgs.with_taken()` and `Cell::update()` now. `collectCoverageFrom` parses with a copy of the
+    transpiler, as `TranspilerJob::run` does: the copy gets its log through `resolver.log` and
+    `ParseOptions::log`.
+  - The CLI context is not a global any more, so `--watch-exclude` reaches the hot reloader as
+    an argument of `enable_hot_module_reloading()`, from the two commands that start it.
+  - `module.findPackageJSON()` reads a manifest through `cache::Fs::read_file_and_close()` (the
+    resolver has no `caches.fs`) and swaps the log of the resolver with `SetForScope`, as
+    upstream's `FileFinder` does since #50128.
+  - `legalComments` needs its own `use bun_core::strings` in the parser, server-side copy for
+    S3 converts the `Box<Store>` that `Store::init_s3()` returns, and `--watch-path` reads
+    `vm.log`, which is a `&'static Log`.
+  - The Web Locks API uses `$isAbortSignal`, which the commit for `kill()`/`signal()`/`timeout()`
+    registers in the tables of the ahead-of-time compiler.
+- `cargo clippy --workspace` is clean. It had five findings in the stack: three `&mut` that the
+  `Log` change left behind (`bun pm sbom`, `bun pm ls --json`, `path:`), and two from the rebase
+  of 2026-12-05 (an `as_deref_mut()` in response compression, an `or()` with a call in it in the
+  conditional writes for S3). `cargo fmt` changed four files that were edited by hand.
+- After the rebase, on the debug build: the 193 test files that the stack touches and that run
+  on a build, with every test file of `test/js/bun/shell` among them. 20,829 tests pass. 19
+  fail, in eight files, and none of them because of the stack: a debug build of upstream at the
+  same commit, made without the stack, fails each of them in the same way.
+  - The ten of `sql.test.ts` (the Postgres of this container is not the one of CI), the three
+    MySQL tests of `sql-debug.test.ts`, "a matcher after .resolves or .rejects waits for a
+    pending promise" of `test-aot.test.ts`, "keeps the object alive across a GC" of
+    `plugins.test.ts`, "error snapshots" of `snapshot.test.ts`, the low port of `serve.test.ts`
+    (the tests run as root) and the version of Node.js on the host in `process.test.js`.
+  - "immediate exit" of `shell-load.test.ts` starts a thousand shell commands at once, and this
+    container allows 1,024 open files.
+  - Tests that take four of their five seconds on this machine failed in the runs that shared
+    it with a build, with either binary: `bun build --compile` copies a debug binary of 1.8 GB.
+    Each of them passed when it ran alone. The tests of `new Bun.Glob([...])` took four times as
+    long at the end of the day as at its start: the directory for temporary files had 18,000
+    entries by then, and a pattern with `..` in it reads that directory.
+  - With the released binary, as the workflows of the fork run them: the type test (30 of 30,
+    with the code generators of the engine that the workflow fetches) and the source lints
+    (244).
+  - `cargo check` of the workspace passes for Windows on x64 and for macOS on arm64 too.
+
+Files: `src/jsc/bindings/ZigGlobalObject.cpp`, `src/jsc/bindings/ZigGlobalObject.h`,
+`src/codegen/builtins/data/own-properties.txt`,
+`src/codegen/builtins/host/web-constructors.builtins.ts`,
+`src/codegen/builtins/host/features-web.builtins.ts`, `packages/bun-types/globals.d.ts`,
+`docs/runtime/nodejs-compat.mdx`, `test/js/web/web-globals.test.js`,
+`test/bundler/trim-runtime-icu/intl-get-canonical-locales.js`,
+`test/bundler/trim-runtime-icu/names-none-of-them.js`,
+`test/integration/bun-types/fixture/globals.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

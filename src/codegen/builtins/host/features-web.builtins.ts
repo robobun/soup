@@ -38,6 +38,8 @@ export default b.declarations(
   // Which of ICU's data these entries of the engine open.
   extendAll(["IntlLocale"], "Intl.Locale", "Intl.supportedValuesOf"),
   extendAll(["IntlPluralRules"], "Intl.PluralRules", "Intl.RelativeTimeFormat"),
+  // The default locale is the first of the preferred ones that ICU has data for: JSC::defaultLocale reads the list of ICU's locales.
+  extendAll(["IntlOther"], "navigator.language", "navigator.languages"),
   extendAll(["HtmlRewriter", "Bodies", "WebStreams"], "HTMLRewriter"),
   extendAll(
     ["HtmlRewriter"],

@@ -1630,6 +1630,13 @@ interface Navigator {
   readonly userAgent: string;
   readonly platform: "MacIntel" | "Win32" | "Linux x86_64";
   readonly hardwareConcurrency: number;
+  /**
+   * The locale that `Intl` formats with when it is given none, as a BCP 47 language tag: the
+   * same string as `Intl.DateTimeFormat().resolvedOptions().locale`.
+   */
+  readonly language: string;
+  /** A frozen array with {@link Navigator.language} in it. Every read returns the same array. */
+  readonly languages: readonly string[];
 }
 
 declare var navigator: Navigator;

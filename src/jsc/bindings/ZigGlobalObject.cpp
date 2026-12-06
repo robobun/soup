@@ -60,6 +60,7 @@
 #include "JavaScriptCore/JSWeakMap.h"
 #include "JavaScriptCore/LazyClassStructure.h"
 #include "JavaScriptCore/LazyClassStructureInlines.h"
+#include "JavaScriptCore/IntlObject.h"
 #include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/JSBasePrivate.h"
 #include "JavaScriptCore/ScriptExecutable.h"
@@ -2162,6 +2163,18 @@ JSC_DEFINE_HOST_FUNCTION(functionNavigatorGetHardwareConcurrency, (JSC::JSGlobal
     return JSValue::encode(JSC::jsNumber(WTF::numberOfProcessorCores()));
 }
 
+// The locale that `Intl` formats with when it is given none, as in Node.js.
+JSC_DEFINE_HOST_FUNCTION(functionNavigatorGetLanguage, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    return JSValue::encode(JSC::jsString(JSC::getVM(globalObject), JSC::defaultLocale(globalObject)));
+}
+
+JSC_DEFINE_HOST_FUNCTION(functionNavigatorGetLanguages, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame*))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return JSValue::encode(globalObject->m_navigatorLanguages.getInitializedOnMainThread(globalObject));
+}
+
 // The LockManager is JavaScript (src/js/internal/web_locks.ts), evaluated the first time `locks` is read.
 JSC_DEFINE_HOST_FUNCTION(functionNavigatorGetLocks, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame*))
 {
@@ -2908,17 +2921,31 @@ void GlobalObject::finishCreation(VM& vm)
              JSC::JSGlobalObject* globalObject = init.owner;
              unsigned accessorAttributes = PropertyAttribute::Accessor | 0;
 
-             JSC::JSObject* obj = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 5);
+             JSC::JSObject* obj = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 7);
 
              obj->putDirectNativeIntrinsicGetter(init.vm, globalObject, JSC::Identifier::fromString(init.vm, "userAgent"_s), functionNavigatorGetUserAgent, JSC::NoIntrinsic, accessorAttributes);
              obj->putDirectNativeIntrinsicGetter(init.vm, globalObject, JSC::Identifier::fromString(init.vm, "platform"_s), functionNavigatorGetPlatform, JSC::NoIntrinsic, accessorAttributes);
              obj->putDirectNativeIntrinsicGetter(init.vm, globalObject, JSC::Identifier::fromString(init.vm, "hardwareConcurrency"_s), functionNavigatorGetHardwareConcurrency, JSC::NoIntrinsic, accessorAttributes);
              obj->putDirectNativeIntrinsicGetter(init.vm, globalObject, JSC::Identifier::fromString(init.vm, "locks"_s), functionNavigatorGetLocks, JSC::NoIntrinsic, accessorAttributes);
+             obj->putDirectNativeIntrinsicGetter(init.vm, globalObject, JSC::Identifier::fromString(init.vm, "language"_s), functionNavigatorGetLanguage, JSC::NoIntrinsic, accessorAttributes);
+             obj->putDirectNativeIntrinsicGetter(init.vm, globalObject, JSC::Identifier::fromString(init.vm, "languages"_s), functionNavigatorGetLanguages, JSC::NoIntrinsic, accessorAttributes);
 
              obj->putDirect(init.vm, init.vm.propertyNames->toStringTagSymbol,
                  jsNontrivialString(init.vm, "Navigator"_s), PropertyAttribute::DontEnum | PropertyAttribute::ReadOnly);
 
              init.set(obj);
+         } },
+        // One frozen array for the realm, so that `navigator.languages === navigator.languages`.
+        { OBJECT_OFFSETOF(GlobalObject, m_navigatorLanguages), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
+             auto scope = DECLARE_TOP_EXCEPTION_SCOPE(init.vm);
+             JSC::JSGlobalObject* globalObject = init.owner;
+             JSC::JSArray* languages = JSC::constructEmptyArray(globalObject, nullptr, 1);
+             scope.assertNoExceptionExceptTermination();
+             languages->putDirectIndex(globalObject, 0, JSC::jsString(init.vm, JSC::defaultLocale(globalObject)));
+             scope.assertNoExceptionExceptTermination();
+             JSC::objectConstructorFreeze(globalObject, languages);
+             scope.assertNoExceptionExceptTermination();
+             init.set(languages);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_sessionStorage), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              auto* globalObject = static_cast<Zig::GlobalObject*>(init.owner);
