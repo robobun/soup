@@ -420,3 +420,11 @@ expectType(await Promise.allKeyed(promisesByName)).is<{ [name: string]: boolean 
 Promise.allKeyed(1);
 // @ts-expect-error
 Promise.allSettledKeyed("text");
+
+expectType<string>(navigator.language);
+expectType<readonly string[]>(navigator.languages);
+new Intl.NumberFormat(navigator.languages);
+// @ts-expect-error the array is frozen
+navigator.languages.push("en");
+// @ts-expect-error a getter without a setter
+navigator.language = "en";
