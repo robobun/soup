@@ -560,6 +560,140 @@ describe("parse shell", () => {
     expect(result).toEqual(expected);
   });
 
+  // `${` in a JS template literal starts an interpolation, so the sources
+  // here go to the parser as a raw array.
+  describe("${...}", () => {
+    const first = (source: string) => JSON.parse(parse({ raw: [source] })).stmts[0].exprs[0];
+    // The arguments of `echo`. An argument that is one atom is that atom.
+    const unwrap = (cmd: any) => cmd.name_and_args.slice(1).map((arg: any) => arg.simple ?? arg);
+    const args = (source: string) => unwrap(first("echo " + source).cmd);
+    const compound = (...atoms: object[]) => ({ compound: { atoms, brace_expansion_hint: false, glob_hint: false } });
+    const param = (name: string, op: string, ...word: object[]) => ({ param: { name, op, quoted: false, word } });
+    const quoted = (name: string, op: string, ...word: object[]) => ({ param: { name, op, quoted: true, word } });
+    const positional = (argv: number, op: string, ...word: object[]) => ({ param: { argv, op, quoted: false, word } });
+    const operators = [":-", "-", ":+", "+", ":=", "=", ":?", "?", "#", "##", "%", "%%"];
+
+    test("${NAME} and ${1} are the atoms of $NAME and $1", () => {
+      expect(args('${X} ${1} a${X}b "${X}"')).toEqual([
+        { Var: "X" },
+        { VarArgv: 1 },
+        compound({ Text: "a" }, { Var: "X" }, { Text: "b" }),
+        compound({ Var: "X" }, { quoted_empty: {} }),
+      ]);
+    });
+
+    test("${10}, ${#NAME} and a bad substitution", () => {
+      expect(args('${10} ${#X} ${#1} "${#X}" "${10}"')).toEqual([
+        positional(10, "value"),
+        param("X", "length"),
+        positional(1, "length"),
+        quoted("X", "length"),
+        { param: { argv: 10, op: "value", quoted: true, word: [] } },
+      ]);
+      // The name is the text of the form.
+      expect(args('${X/a/b} "${X^^}" ${}')).toEqual([
+        param("${X/a/b}", "bad"),
+        quoted("${X^^}", "bad"),
+        param("${}", "bad"),
+      ]);
+    });
+
+    test("each operator, behind a name and behind a number", () => {
+      const forms = (op: string) => "${X" + op + 'a} "${X' + op + 'a}" ${10' + op + "}";
+      expect(args(operators.map(forms).join(" "))).toEqual(
+        operators.flatMap(op => [param("X", op, { Text: "a" }), quoted("X", op, { Text: "a" }), positional(10, op)]),
+      );
+    });
+
+    test("the parts of a word", () => {
+      const subst = { cmd_subst: { script: JSON.parse(parse`echo`), quoted: false } };
+      const source = "${X:-''\"q\"$Y$1} ${X:- a\t$(echo)} ${X:-$((1))${Z:+z}} ${X%.*'*'} ${X:-} \"${X:-a  b}\"";
+      expect(args(source)).toEqual([
+        param("X", ":-", { quoted_empty: {} }, { Text: "q" }, { Var: "Y" }, { VarArgv: 1 }),
+        param("X", ":-", { param_space: " " }, { Text: "a" }, { param_space: "\t" }, subst),
+        param("X", ":-", { arith: { simple: { Text: "1" } } }, param("Z", ":+", { Text: "z" })),
+        param("X", "%", { Text: "." }, { asterisk: {} }, { Text: "*" }),
+        param("X", ":-"),
+        quoted("X", ":-", { Text: "a  b" }),
+      ]);
+    });
+
+    // As in sh: the `~` is the home directory when it is the whole word or a `/` follows it.
+    test("a tilde at the start of a word", () => {
+      expect(args("${X:-~} ${X:-~/a~} ${X:=~} ${X:-${Y:+~/}}")).toEqual([
+        param("X", ":-", { tilde: {} }),
+        param("X", ":-", { tilde: {} }, { Text: "/a~" }),
+        param("X", ":=", { tilde: {} }),
+        param("X", ":-", param("Y", ":+", { tilde: {} }, { Text: "/" })),
+      ]);
+      expect(args('${X:-a~} ${X:-~a} ${X:-~$Y} ${X:-a ~} ${X:-"~"/a} "${X:-~}" "${X:-~/a}"')).toEqual([
+        param("X", ":-", { Text: "a~" }),
+        param("X", ":-", { Text: "~a" }),
+        param("X", ":-", { Text: "~" }, { Var: "Y" }),
+        param("X", ":-", { Text: "a" }, { param_space: " " }, { Text: "~" }),
+        param("X", ":-", { Text: "~" }, { Text: "/a" }),
+        quoted("X", ":-", { Text: "~" }),
+        quoted("X", ":-", { Text: "~/a" }),
+      ]);
+    });
+
+    test("an argument of text and a form, and its hints", () => {
+      expect(args('a${X:-b}c$Z "a ${X:-b}" ${X:-a}${10} a${X/b}')).toEqual([
+        compound({ Text: "a" }, param("X", ":-", { Text: "b" }), { Text: "c" }, { Var: "Z" }),
+        compound({ Text: "a " }, quoted("X", ":-", { Text: "b" })),
+        compound(param("X", ":-", { Text: "a" }), positional(10, "value")),
+        compound({ Text: "a" }, param("${X/b}", "bad")),
+      ]);
+      // A `*` and a `{a,b}` in a form are no glob and no brace expansion of the argument.
+      const hints = (source: string) =>
+        args(source).map((arg: any) => Object.keys(arg.compound).filter(key => arg.compound[key] === true));
+      expect(hints("a${X:-*} a${X%*} a${X:-{b,c}} *${X:-a} {a,b}${X:-c}")).toEqual([
+        [],
+        [],
+        [],
+        ["glob_hint"],
+        ["brace_expansion_hint"],
+      ]);
+    });
+
+    test("in an assignment, a redirect, a for list, [[ ]] and $(( ))", () => {
+      const form = param("X", ":-", { Text: "a" }, { param_space: " " }, { Text: "b" });
+      const length = quoted("X", "length");
+      const cmd = first("A=${X:-a b} B=b${X:+c} echo > ${X:-a b}").cmd;
+      expect(cmd.assigns).toEqual([
+        { label: "A", value: { simple: form } },
+        { label: "B", value: compound({ Text: "b" }, param("X", ":+", { Text: "c" })) },
+      ]);
+      expect(cmd.redirect_file).toEqual({ atom: { simple: form } });
+      expect(first('A="${#X}"').assign).toEqual([{ label: "A", value: { simple: length } }]);
+      expect(first("for i in ${X:-a b} c; do echo; done").for.words[0]).toEqual({ simple: form });
+      expect(first('[[ ${X:-a b} == "${#X}" ]]').condexpr.args).toEqual([{ simple: form }, { simple: length }]);
+      expect(args("$((${#X} + 1))")).toEqual([{ arith: compound(length, { Text: " + 1" }) }]);
+    });
+
+    test("a form that does not end is an error", () => {
+      expect(() => parse({ raw: ["A=${X:-a; echo b"] })).toThrow("Unclosed parameter expansion");
+      expect(() => parse({ raw: ["echo ${X"] })).toThrow("Unclosed parameter expansion");
+      // With its `}`, the `;` is text of the word.
+      expect(first("A=${X:-a;b}").assign).toEqual([
+        { label: "A", value: { simple: param("X", ":-", { Text: "a;b" }) } },
+      ]);
+    });
+
+    test("a JavaScript value is not the name of a parameter, and text in a word", () => {
+      const withValues = (raw: string[], ...values: unknown[]) =>
+        unwrap(JSON.parse(parse({ raw }, ...values)).stmts[0].exprs[0].cmd);
+      expect(withValues(["echo ${", "}"], "X")).toEqual([
+        compound({ Text: "$" }, { brace_begin: {} }, { Text: "X" }, { brace_end: {} }),
+      ]);
+      expect(withValues(["echo ${X:-", "} ${X:-", "/a} ${X%", "}"], "~", "~", "*")).toEqual([
+        param("X", ":-", { Text: "~" }),
+        param("X", ":-", { Text: "~" }, { Text: "/a" }),
+        param("X", "%", { Text: "*" }),
+      ]);
+    });
+  });
+
   describe("if_clause", () => {
     test("basic", () => {
       const expected = {

@@ -176,6 +176,16 @@ impl<'a> For<'a> {
         };
         let jump = interp.envs[shell].loop_jump.take();
         match jump {
+            Some(
+                stop @ LoopJump {
+                    kind: LoopJumpKind::Stop(status),
+                    ..
+                },
+            ) => {
+                // Not for a loop: it stays, for what is around this one.
+                interp.envs[shell].loop_jump = Some(stop);
+                return Self::finish(interp, this, status);
+            }
             Some(LoopJump { kind, levels }) if levels > 1 => {
                 // Meant for a loop further out: leave this one and pass it on.
                 interp.envs[shell].loop_jump = Some(LoopJump {
