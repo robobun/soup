@@ -121,6 +121,9 @@ pub(crate) mod test {
         CloseParen,
         Var(&'a [u8]),
         VarArgv(u8),
+        ParamBegin(ast::ParamHead),
+        ParamSpace(&'a [u8]),
+        ParamEnd,
         Text(&'a [u8]),
         SingleQuotedText(&'a [u8]),
         DoubleQuotedText(&'a [u8]),
@@ -136,6 +139,11 @@ pub(crate) mod test {
             match the_token {
                 Token::Var(txt) => TestToken::Var(&buf[txt.start as usize..txt.end as usize]),
                 Token::VarArgv(int) => TestToken::VarArgv(int),
+                Token::ParamBegin(head) => TestToken::ParamBegin(head),
+                Token::ParamSpace(txt) => {
+                    TestToken::ParamSpace(&buf[txt.start as usize..txt.end as usize])
+                }
+                Token::ParamEnd => TestToken::ParamEnd,
                 Token::Text(txt) => TestToken::Text(&buf[txt.start as usize..txt.end as usize]),
                 Token::SingleQuotedText(txt) => {
                     TestToken::SingleQuotedText(&buf[txt.start as usize..txt.end as usize])
@@ -212,6 +220,16 @@ pub(crate) mod test {
                     w.write_char('}')
                 }
                 T::VarArgv(n) => write!(w, "{{\"VarArgv\":{}}}", n),
+                T::ParamBegin(head) if head.quoted => {
+                    write!(w, "{{\"ParamBeginQuoted\":\"{}\"}}", head.as_str())
+                }
+                T::ParamBegin(head) => write!(w, "{{\"ParamBegin\":\"{}\"}}", head.as_str()),
+                T::ParamSpace(s) => {
+                    w.write_str("{\"ParamSpace\":")?;
+                    encode_json_string(w, s)?;
+                    w.write_char('}')
+                }
+                T::ParamEnd => unit!("ParamEnd"),
                 T::Text(s) => {
                     w.write_str("{\"Text\":")?;
                     encode_json_string(w, s)?;
@@ -267,7 +285,7 @@ pub(crate) fn shell_cmd_from_js(
 ) -> JsResult<()> {
     let mut builder = ShellSrcBuilder::init(global, out_script, jsstrings, false);
     let mut jsobjref_buf = [0u8; 128];
-    let mut arith = ArithSeen::default();
+    let mut expansion = ExpansionSeen::default();
 
     let mut string_iter = string_args.array_iterator(global)?;
     let mut i: u32 = 0;
@@ -295,7 +313,7 @@ pub(crate) fn shell_cmd_from_js(
                 jsstrings,
                 &mut jsobjref_buf[..],
                 0,
-                &mut arith,
+                &mut expansion,
             )?;
             builder = ShellSrcBuilder::init(global, out_script, jsstrings, false);
         }
@@ -304,21 +322,43 @@ pub(crate) fn shell_cmd_from_js(
     Ok(())
 }
 
-/// Whether the script so far has a `$((`. From there on a value may be in an
-/// arithmetic expression, where text without a special character is still
-/// syntax (`x++`). Such a value then comes by reference, and the lexer, which
-/// knows where an expression is, takes only a number in one.
+/// Whether the script so far has a `$((` or a `${`. From there on a value may
+/// be in an arithmetic expression or where a `${...}` has the name of its
+/// parameter, and text without a special character is syntax there (`x++`, a
+/// name). Such a value then comes by reference. The lexer, which knows where
+/// it is, takes only a number in an expression, and reads a `${` with a value
+/// for a name as text.
 #[derive(Default)]
-pub(crate) struct ArithSeen {
+pub(crate) struct ExpansionSeen {
     seen: bool,
     /// How much of the script was searched.
     searched: usize,
 }
 
-impl ArithSeen {
+impl ExpansionSeen {
     fn update(&mut self, script: &[u8]) -> bool {
         if !self.seen {
-            self.seen = strings::contains(&script[self.searched.saturating_sub(2)..], b"$((");
+            let mut from = self.searched.saturating_sub(2);
+            while let Some(found) = strings::index_of_char_usize(&script[from..], b'$') {
+                let dollar = from + found;
+                self.seen = match script.get(dollar + 1) {
+                    Some(b'(') => script.get(dollar + 2) == Some(&b'('),
+                    // The `\${` of a template is text: the `$` has a backslash of its own.
+                    Some(b'{') => {
+                        let backslashes = script[..dollar]
+                            .iter()
+                            .rev()
+                            .take_while(|&&byte| byte == b'\\')
+                            .count();
+                        backslashes % 2 == 0
+                    }
+                    _ => false,
+                };
+                if self.seen {
+                    break;
+                }
+                from = dollar + 1;
+            }
             self.searched = script.len();
         }
         self.seen
@@ -335,10 +375,10 @@ pub(crate) fn handle_template_value(
     jsstrings: &mut Vec<BunString>,
     jsobjref_buf: &mut [u8],
     depth: u32,
-    arith: &mut ArithSeen,
+    expansion: &mut ExpansionSeen,
 ) -> JsResult<()> {
-    let in_arith = arith.update(out_script);
-    let mut builder = ShellSrcBuilder::init(global, out_script, jsstrings, in_arith);
+    let plain_by_ref = expansion.update(out_script);
+    let mut builder = ShellSrcBuilder::init(global, out_script, jsstrings, plain_by_ref);
     if !template_value.is_empty() {
         if let Some(_array_buffer) = template_value.as_array_buffer(global) {
             let idx = out_jsobjs.size();
@@ -450,7 +490,7 @@ pub(crate) fn handle_template_value(
                     jsstrings,
                     jsobjref_buf,
                     depth + 1,
-                    arith,
+                    expansion,
                 )?;
                 if i < last {
                     let str = BunString::static_(" ");
@@ -523,8 +563,8 @@ pub(crate) struct ShellSrcBuilder<'a> {
     pub(crate) outbuf: &'a mut Vec<u8>,
     pub(crate) jsstrs_to_escape: &'a mut Vec<BunString>,
     pub(crate) jsstr_ref_buf: [u8; 128],
-    /// See [`ArithSeen`].
-    pub(crate) arith: bool,
+    /// A value with no special character comes by reference too. See [`ExpansionSeen`].
+    pub(crate) plain_by_ref: bool,
 }
 
 impl<'a> ShellSrcBuilder<'a> {
@@ -532,14 +572,14 @@ impl<'a> ShellSrcBuilder<'a> {
         global: &'a JSGlobalObject,
         outbuf: &'a mut Vec<u8>,
         jsstrs_to_escape: &'a mut Vec<BunString>,
-        arith: bool,
+        plain_by_ref: bool,
     ) -> Self {
         Self {
             global_this: global,
             outbuf,
             jsstrs_to_escape,
             jsstr_ref_buf: [0u8; 128],
-            arith,
+            plain_by_ref,
         }
     }
 
@@ -586,7 +626,7 @@ impl<'a> ShellSrcBuilder<'a> {
                 self.append_js_str_ref(bunstr)?;
                 return Ok(true);
             }
-            if self.arith {
+            if self.plain_by_ref {
                 self.append_js_ref(LEX_JS_TEXT_PREFIX, bunstr);
                 return Ok(true);
             }
@@ -620,7 +660,7 @@ impl<'a> ShellSrcBuilder<'a> {
                 self.append_js_str_ref(BunString::clone_utf8(utf8))?;
                 return Ok(true);
             }
-            if self.arith {
+            if self.plain_by_ref {
                 self.append_js_ref(LEX_JS_TEXT_PREFIX, BunString::clone_utf8(utf8));
                 return Ok(true);
             }

@@ -729,7 +729,10 @@ pub mod ast {
             let expands = |atom: &SimpleAtom| {
                 matches!(
                     atom,
-                    SimpleAtom::Var(_) | SimpleAtom::VarArgv(_) | SimpleAtom::CmdSubst(_)
+                    SimpleAtom::Var(_)
+                        | SimpleAtom::VarArgv(_)
+                        | SimpleAtom::CmdSubst(_)
+                        | SimpleAtom::Param(_)
                 )
             };
             match self {
@@ -737,6 +740,99 @@ pub mod ast {
                 Atom::Compound(c) => c.atoms.iter().any(expands),
             }
         }
+    }
+
+    /// What a `${...}` does with its parameter and with the word behind its operator.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum ParamOp {
+        /// `${NAME}`, for a parameter that has no token of its own: `${10}` and above.
+        Value,
+        /// `${#NAME}`: how many characters the value has.
+        Length,
+        /// `-`: the word when the parameter is absent.
+        Default,
+        /// `+`: the word when the parameter is present, and nothing when it is absent.
+        Alternate,
+        /// `=`: when the parameter is absent, the word is assigned to it and is the result.
+        Assign,
+        /// `?`: when the parameter is absent, the word is a message and the script ends.
+        Error,
+        /// `#`, `##`, `%` and `%%`: the value without the part that the word, a pattern, matches.
+        Trim(crate::pattern::Trim),
+        /// No form that Bun Shell has, as `${NAME/a/b}`. Its expansion ends the script.
+        Bad,
+    }
+
+    /// How a `${...}` starts, behind the name of its parameter.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct ParamHead {
+        pub op: ParamOp,
+        /// The operator starts with `:`, so a parameter with an empty value counts as absent.
+        pub colon: bool,
+        /// The form is in double quotes: it is an argument also when it expands to nothing.
+        pub quoted: bool,
+    }
+
+    impl ParamHead {
+        /// Reads the operator at the start of `src`, which is behind the name. Returns it with its length.
+        pub(crate) fn parse(src: &[u8]) -> Option<(ParamOp, bool, usize)> {
+            use crate::pattern::Trim;
+            let (colon, at) = match src.first() {
+                Some(b':') => (true, 1),
+                _ => (false, 0),
+            };
+            let is_doubled = src.get(at + 1) == src.get(at);
+            let (op, len) = match src.get(at)? {
+                b'-' => (ParamOp::Default, 1),
+                b'+' => (ParamOp::Alternate, 1),
+                b'=' => (ParamOp::Assign, 1),
+                b'?' => (ParamOp::Error, 1),
+                b'#' if !colon && is_doubled => (ParamOp::Trim(Trim::LongestPrefix), 2),
+                b'#' if !colon => (ParamOp::Trim(Trim::ShortestPrefix), 1),
+                b'%' if !colon && is_doubled => (ParamOp::Trim(Trim::LongestSuffix), 2),
+                b'%' if !colon => (ParamOp::Trim(Trim::ShortestSuffix), 1),
+                _ => return None,
+            };
+            Some((op, colon, at + len))
+        }
+
+        pub const fn as_str(self) -> &'static str {
+            use crate::pattern::Trim;
+            match (self.op, self.colon) {
+                (ParamOp::Value, _) => "value",
+                (ParamOp::Length, _) => "length",
+                (ParamOp::Default, true) => ":-",
+                (ParamOp::Default, false) => "-",
+                (ParamOp::Alternate, true) => ":+",
+                (ParamOp::Alternate, false) => "+",
+                (ParamOp::Assign, true) => ":=",
+                (ParamOp::Assign, false) => "=",
+                (ParamOp::Error, true) => ":?",
+                (ParamOp::Error, false) => "?",
+                (ParamOp::Trim(Trim::ShortestPrefix), _) => "#",
+                (ParamOp::Trim(Trim::LongestPrefix), _) => "##",
+                (ParamOp::Trim(Trim::ShortestSuffix), _) => "%",
+                (ParamOp::Trim(Trim::LongestSuffix), _) => "%%",
+                (ParamOp::Bad, _) => "bad",
+            }
+        }
+    }
+
+    /// The parameter of a `${...}`.
+    #[derive(Clone, Copy)]
+    pub enum ParamTarget<'arena> {
+        /// A variable. For [`ParamOp::Bad`]: the text of the form, for the message.
+        Name(&'arena [u8]),
+        /// `${0}`, `${1}`, ...
+        Positional(u32),
+    }
+
+    /// See [`SimpleAtom::Param`].
+    pub struct ParamExp<'arena> {
+        pub target: ParamTarget<'arena>,
+        pub head: ParamHead,
+        /// What is behind the operator. It is expanded only when it is used.
+        pub word: Atom<'arena>,
     }
 
     #[derive(Clone)]
@@ -757,6 +853,10 @@ pub mod ast {
         /// `$((expression))`. The expression is a word: what `$x` and `$(cmd)` in it expand to
         /// is part of its text.
         Arith(&'arena Atom<'arena>),
+        /// A `${...}` that is more than the `$NAME` or the `$1` that it names.
+        Param(&'arena ParamExp<'arena>),
+        /// Unquoted blanks in the word of a `Param`. They end an argument where the word makes arguments.
+        ParamSpace(&'arena [u8]),
     }
 
     #[derive(Clone)]
@@ -776,6 +876,9 @@ pub mod ast {
         pub(crate) brace_expansion_hint: bool,
         pub(crate) glob_hint: bool,
     }
+
+    const _: () = assert!(size_of::<SimpleAtom<'static>>() == 24);
+    const _: () = assert!(size_of::<Atom<'static>>() == 32);
 }
 
 // ───────────────────────────── Parser ─────────────────────────────
@@ -1881,6 +1984,13 @@ impl<'bump> Parser<'bump> {
                             break;
                         }
                     }
+                    Token::ParamBegin(head) => {
+                        atoms.push(ast::SimpleAtom::Param(self.parse_param(head)?));
+                        if self.delimits(self.peek()) {
+                            let _ = self.r#match(TokenTag::Delimit);
+                            break;
+                        }
+                    }
                     Token::SingleQuotedText(txtrng)
                     | Token::DoubleQuotedText(txtrng)
                     | Token::Text(txtrng) => {
@@ -1950,6 +2060,8 @@ impl<'bump> Parser<'bump> {
                     | Token::CmdSubstQuoted
                     | Token::CmdSubstEnd
                     | Token::ArithEnd
+                    | Token::ParamSpace(_)
+                    | Token::ParamEnd
                     | Token::JSObjRef(_)
                     | Token::Delimit
                     | Token::Eof
@@ -2014,6 +2126,9 @@ impl<'bump> Parser<'bump> {
                     atoms.push(ast::SimpleAtom::CmdSubst(self.parse_cmd_subst()?));
                 }
                 Token::ArithBegin => atoms.push(ast::SimpleAtom::Arith(self.parse_arith()?)),
+                Token::ParamBegin(head) => {
+                    atoms.push(ast::SimpleAtom::Param(self.parse_param(head)?));
+                }
                 Token::Delimit => {
                     let _ = self.advance();
                 }
@@ -2035,6 +2150,104 @@ impl<'bump> Parser<'bump> {
             }),
         };
         Ok(self.allocate(expression))
+    }
+
+    /// A `${...}` from its `ParamBegin` to its `ParamEnd`.
+    #[cold]
+    fn parse_param(&mut self, head: ast::ParamHead) -> ParseResult<&'bump ast::ParamExp<'bump>> {
+        if !self.stack_check.is_safe_to_recurse() {
+            self.add_error(format_args!("Nesting depth exceeded"))?;
+            return Err(ParseError::NestingTooDeep.into());
+        }
+        let _ = self.expect(TokenTag::ParamBegin);
+        let target = match self.peek() {
+            Token::Var(range) => {
+                let _ = self.advance();
+                let name = self.text(range);
+                match name.first() {
+                    Some(b'0'..=b'9') => ast::ParamTarget::Positional(
+                        bun_core::fmt::parse_decimal::<u32>(name).unwrap_or(u32::MAX),
+                    ),
+                    _ => ast::ParamTarget::Name(name),
+                }
+            }
+            token => return self.unexpected_in_param(token),
+        };
+
+        let mut atoms = bun_alloc::ArenaVec::new_in(self.alloc);
+        loop {
+            let token = self.peek();
+            match token {
+                Token::ParamEnd => {
+                    let _ = self.advance();
+                    break;
+                }
+                Token::Text(range)
+                | Token::SingleQuotedText(range)
+                | Token::DoubleQuotedText(range) => {
+                    let _ = self.advance();
+                    let text = self.text(range);
+                    // As in sh, a `~` is the home directory when it is the whole word or a `/` follows it.
+                    let is_tilde_prefix = atoms.is_empty()
+                        && token.tag() == TokenTag::Text
+                        && (text.starts_with(b"~/")
+                            || (text == b"~" && self.peek().tag() == TokenTag::ParamEnd));
+                    if text.is_empty() {
+                        atoms.push(ast::SimpleAtom::QuotedEmpty);
+                    } else if is_tilde_prefix {
+                        atoms.push(ast::SimpleAtom::Tilde);
+                        if text.len() > 1 {
+                            atoms.push(ast::SimpleAtom::Text(&text[1..]));
+                        }
+                    } else {
+                        atoms.push(ast::SimpleAtom::Text(text));
+                    }
+                }
+                Token::Var(range) => {
+                    let _ = self.advance();
+                    atoms.push(ast::SimpleAtom::Var(self.text(range)));
+                }
+                Token::VarArgv(int) => {
+                    let _ = self.advance();
+                    atoms.push(ast::SimpleAtom::VarArgv(int));
+                }
+                Token::ParamSpace(range) => {
+                    let _ = self.advance();
+                    atoms.push(ast::SimpleAtom::ParamSpace(self.text(range)));
+                }
+                Token::Asterisk => {
+                    let _ = self.advance();
+                    atoms.push(ast::SimpleAtom::Asterisk);
+                }
+                Token::CmdSubstBegin => {
+                    atoms.push(ast::SimpleAtom::CmdSubst(self.parse_cmd_subst()?));
+                }
+                Token::ArithBegin => atoms.push(ast::SimpleAtom::Arith(self.parse_arith()?)),
+                Token::ParamBegin(inner) => {
+                    atoms.push(ast::SimpleAtom::Param(self.parse_param(inner)?));
+                }
+                token => return self.unexpected_in_param(token),
+            }
+        }
+
+        let word = match atoms.len() {
+            1 => ast::Atom::new_simple(atoms.into_iter().next().unwrap()),
+            _ => ast::Atom::Compound(ast::CompoundAtom {
+                atoms: atoms.into_bump_slice(),
+                brace_expansion_hint: false,
+                glob_hint: false,
+            }),
+        };
+        Ok(self.allocate(ast::ParamExp { target, head, word }))
+    }
+
+    #[cold]
+    fn unexpected_in_param<T>(&mut self, token: Token) -> ParseResult<T> {
+        self.add_error(format_args!(
+            "Unexpected token in parameter expansion: {}",
+            bstr::BStr::new(token.as_human_readable(self.strpool))
+        ))?;
+        Err(ParseError::Unexpected.into())
     }
 
     fn allocate<T>(&self, val: T) -> &'bump mut T {
@@ -2060,6 +2273,8 @@ impl<'bump> Parser<'bump> {
         IfClauseTok::from_text(self.text(range))
     }
 
+    // `parse_atom` runs these three for each word. With one more arm there, the inliner left calls to them.
+    #[inline(always)]
     fn advance(&mut self) -> Token {
         if !self.is_at_end() {
             self.current += 1;
@@ -2067,6 +2282,7 @@ impl<'bump> Parser<'bump> {
         self.prev()
     }
 
+    #[inline(always)]
     fn is_at_end(&self) -> bool {
         self.peek().tag() == TokenTag::Eof
             || (self.inside_subshell.is_some()
@@ -2139,6 +2355,7 @@ impl<'bump> Parser<'bump> {
     }
 
     /// Consumes token if it matches
+    #[inline(always)]
     fn r#match(&mut self, toktag: TokenTag) -> bool {
         if self.peek().tag() == toktag {
             let _ = self.advance();
@@ -2385,6 +2602,9 @@ pub enum TokenTag {
     DoubleBracketClose,
     Delimit,
     Eof,
+    ParamBegin,
+    ParamSpace,
+    ParamEnd,
 }
 
 #[derive(Clone, Copy, bun_core::EnumTag)]
@@ -2445,7 +2665,17 @@ pub enum Token {
 
     Delimit,
     Eof,
+
+    /// `${NAME<op>`, or `${#NAME` and `${10`, which have no operator. The next token is a `Var` with the name of
+    /// the parameter or the digits of its number. Then come the tokens of the word, up to the `ParamEnd`.
+    ParamBegin(ast::ParamHead),
+    /// A run of unquoted blanks in the word of a `ParamBegin`.
+    ParamSpace(TextRange),
+    /// The `}` of a `ParamBegin`.
+    ParamEnd,
 }
+
+const _: () = assert!(size_of::<Token>() == 12);
 
 #[derive(Clone, Copy)]
 pub struct TextRange {
@@ -2493,6 +2723,9 @@ impl Token {
             Token::CloseParen => b"`)`",
             Token::Var(r) => &strpool[r.start as usize..r.end as usize],
             Token::VarArgv(n) => VARARGV_STRINGS[n as usize],
+            Token::ParamBegin(_) => b"`${`",
+            Token::ParamSpace(r) => &strpool[r.start as usize..r.end as usize],
+            Token::ParamEnd => b"`}`",
             Token::Text(r) => &strpool[r.start as usize..r.end as usize],
             Token::SingleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
             Token::DoubleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
@@ -2541,8 +2774,8 @@ const MAX_SUBSHELL_DEPTH: u32 = 128;
 pub const LEX_JS_OBJREF_PREFIX: &[u8] = b"\x08__bun_";
 pub const LEX_JS_STRING_PREFIX: &[u8] = b"\x08__bunstr_";
 /// A string with no special character, which is pasted into the script as text. It comes by
-/// reference where it may be in an arithmetic expression: there the lexer has to know that it is
-/// a value. Anywhere else it is read as the text it would have been.
+/// reference where it may be in an arithmetic expression or behind a `${`: there the lexer has to
+/// know that it is a value. Anywhere else it is read as the text it would have been.
 pub const LEX_JS_TEXT_PREFIX: &[u8] = b"\x08__buntxt_";
 pub const LEX_JS_REF_TERMINATOR: u8 = SPECIAL_JS_CHAR;
 
@@ -2825,7 +3058,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             self.arith_value(bunstr);
                         } else {
                             self.break_word(AddDelimiter::No)?;
-                            self.handle_js_string_ref(bunstr)?;
+                            self.handle_js_string_ref::<false>(bunstr)?;
                         }
                         continue;
                     }
@@ -3094,7 +3327,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             if !peeked.escaped && peeked.char == u32::from(b'(') {
                                 self.break_word(AddDelimiter::No)?;
                                 match self.arith_end() {
-                                    Some(end) => self.eat_arith(end)?,
+                                    Some(end) => self.eat_arith::<false>(end)?,
                                     None => self.eat_subshell(SubShellKind::Dollar)?,
                                 }
                                 fell_through = true;
@@ -3103,12 +3336,14 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
 
                             // Handle variable
                             self.break_word(AddDelimiter::No)?;
-                            let var_tok = self.eat_var()?;
+                            let var_tok = self.eat_var::<false>()?;
 
                             match var_tok.len() {
                                 0 => {
-                                    self.append_char_to_str_pool(u32::from(b'$'))?;
-                                    self.break_word(AddDelimiter::No)?;
+                                    if !(self.at_param() && self.eat_param()?) {
+                                        self.append_char_to_str_pool(u32::from(b'$'))?;
+                                        self.break_word(AddDelimiter::No)?;
+                                    }
                                 }
                                 1 => 'blk: {
                                     let c = self.strpool[var_tok.start as usize];
@@ -3439,6 +3674,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             && match self.tokens[self.tokens.len() - 1].tag() {
                 TokenTag::Var
                 | TokenTag::VarArgv
+                | TokenTag::ParamEnd
                 | TokenTag::Text
                 | TokenTag::SingleQuotedText
                 | TokenTag::DoubleQuotedText
@@ -3460,6 +3696,8 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 | TokenTag::CmdSubstBegin
                 | TokenTag::CmdSubstQuoted
                 | TokenTag::ArithBegin
+                | TokenTag::ParamBegin
+                | TokenTag::ParamSpace
                 | TokenTag::OpenParen
                 | TokenTag::CloseParen
                 | TokenTag::JSObjRef
@@ -3624,76 +3862,14 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
     /// directly followed by another, which is how other shells tell the two apart. A parenthesis
     /// in a string, in a `$(...)` or in backticks is none of the expression's.
     fn arith_end(&self) -> Option<usize> {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum In {
-            /// `$(...)` or `(...)`
-            Parens,
-            Backticks,
-            /// `"..."` in one of the two above
-            Quotes,
-        }
-
-        let bytes = self.chars.src_bytes_at_cursor();
-        if !bytes.starts_with(b"((") {
-            return None;
-        }
-        // What is open inside the expression, and the parentheses of the expression itself.
-        let mut open: Vec<In> = Vec::new();
-        let mut depth: u32 = 0;
-        let mut i = 2;
-        while let Some(&byte) = bytes.get(i) {
-            let next = bytes.get(i + 1).copied();
-            match (open.last().copied(), byte) {
-                (Some(In::Quotes), b'\\') => {
-                    if matches!(next, Some(b'$' | b'`' | b'"' | b'\\' | b'\n' | b'#')) {
-                        i += 1;
-                    }
-                }
-                (_, b'\\') => i += 1,
-                (Some(In::Quotes), b'"') => {
-                    open.pop();
-                }
-                (_, b'$') if next == Some(b'(') => {
-                    open.push(In::Parens);
-                    i += 1;
-                }
-                (Some(In::Backticks), b'`') => {
-                    open.pop();
-                }
-                (Some(In::Quotes), b'`') if open.iter().rev().nth(1) == Some(&In::Backticks) => {
-                    open.truncate(open.len() - 2);
-                }
-                (_, b'`') => open.push(In::Backticks),
-                (Some(In::Quotes), _) => {}
-                (_, b'\'') => i += 1 + strings::index_of_char_usize(&bytes[i + 1..], b'\'')?,
-                (_, b'"') => open.push(In::Quotes),
-                (None, b'(') => depth += 1,
-                (None, b')') if depth > 0 => depth -= 1,
-                (None, b')') => {
-                    return (next == Some(b')')).then(|| self.chars.cursor_pos() + i);
-                }
-                (None, _) => {}
-                (Some(_), b'#') if matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r') => {
-                    i += strings::index_of_char_usize(&bytes[i..], b'\n')?;
-                }
-                (Some(_), b'(') => open.push(In::Parens),
-                (Some(In::Parens), b')') => {
-                    open.pop();
-                }
-                _ => {}
-            }
-            if open.len() > MAX_SUBSHELL_DEPTH as usize {
-                return None;
-            }
-            i += 1;
-        }
-        None
+        let end = arith_len(self.chars.src_bytes_at_cursor())?;
+        Some(self.chars.cursor_pos() + end)
     }
 
     /// Reads `((expression))`, with the lexer at the first `(`. The expression is read like the
     /// inside of a double-quoted string: `$x`, `$(cmd)` and backticks are expansions in it, and
     /// everything else, a `*` or a `>` included, is its text.
-    fn eat_arith(&mut self, end: usize) -> Result<(), LexerError> {
+    fn eat_arith<const IN_WORD: bool>(&mut self, end: usize) -> Result<(), LexerError> {
         if self.subshell_depth >= MAX_SUBSHELL_DEPTH {
             self.add_error(b"Subshell nesting depth exceeded");
             return Err(LexerError::SubshellDepthExceeded);
@@ -3766,7 +3942,10 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         Ok(())
     }
 
-    fn handle_js_string_ref(&mut self, bunstr: &bun_core::String) -> Result<(), LexerError> {
+    fn handle_js_string_ref<const IN_WORD: bool>(
+        &mut self,
+        bunstr: &bun_core::String,
+    ) -> Result<(), LexerError> {
         if bunstr.length() == 0 {
             // Empty JS string ref: emit a zero-length DoubleQuotedText token directly.
             // The parser converts this to a quoted_empty atom, preserving the empty arg.
@@ -4015,7 +4194,297 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         true
     }
 
-    fn eat_var(&mut self) -> Result<TextRange, LexerError> {
+    /// Behind a `$` that no name follows: whether a `{` is next.
+    #[inline]
+    fn at_param(&mut self) -> bool {
+        self.peek()
+            .is_some_and(|next| !next.escaped && next.char == u32::from(b'{'))
+    }
+
+    /// At the `{` behind a `$`: reads a `${...}`. `false`: a value of JavaScript is where the name of the parameter
+    /// would be, so this is no form, nothing was read, and the `$` is text.
+    #[cold]
+    #[inline(never)]
+    fn eat_param(&mut self) -> Result<bool, LexerError> {
+        use ast::{ParamHead, ParamOp};
+        let src = self.chars.src_bytes_at_cursor();
+        let quoted = self.chars.state == CharState::Double;
+        let head = |op: ParamOp, colon: bool| ParamHead { op, colon, quoted };
+
+        if src.get(1) == Some(&b'#') {
+            let name_len = param_name_len(&src[2..]);
+            match src.get(2 + name_len) {
+                Some(&SPECIAL_JS_CHAR) => return Ok(false),
+                Some(b'}') if name_len > 0 => {
+                    self.tokens
+                        .push(Token::ParamBegin(head(ParamOp::Length, false)));
+                    self.push_param_name(&src[2..2 + name_len]);
+                    self.tokens.push(Token::ParamEnd);
+                    self.skip_ascii(src, name_len + 3);
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+
+        let name_len = param_name_len(&src[1..]);
+        let name = &src[1..1 + name_len];
+        let after_name = &src[1 + name_len..];
+        if let [SPECIAL_JS_CHAR, ..] | [b':', SPECIAL_JS_CHAR, ..] = *after_name {
+            return Ok(false);
+        }
+        if name_len > 0 && after_name.first() == Some(&b'}') {
+            match *name {
+                [digit @ b'0'..=b'9'] => self.tokens.push(Token::VarArgv(digit - b'0')),
+                [b'0'..=b'9', ..] => {
+                    self.tokens
+                        .push(Token::ParamBegin(head(ParamOp::Value, false)));
+                    self.push_param_name(name);
+                    self.tokens.push(Token::ParamEnd);
+                }
+                _ => self.push_param_name(name),
+            }
+            self.skip_ascii(src, name_len + 2);
+            return Ok(true);
+        }
+
+        if self.subshell_depth >= MAX_SUBSHELL_DEPTH {
+            self.add_error(b"Subshell nesting depth exceeded");
+            return Err(LexerError::SubshellDepthExceeded);
+        }
+        self.subshell_depth += 1;
+        let operator = if name_len > 0 {
+            ParamHead::parse(after_name)
+        } else {
+            None
+        };
+        if let Some((op, colon, op_len)) = operator {
+            self.tokens.push(Token::ParamBegin(head(op, colon)));
+            self.push_param_name(name);
+            self.skip_ascii(src, 1 + name_len + op_len);
+            if matches!(op, ParamOp::Trim(_)) {
+                // The double quotes around a form do not quote its pattern.
+                self.chars.state = CharState::Normal;
+                self.lex_param_word(false, true)?;
+                if quoted {
+                    self.chars.state = CharState::Double;
+                }
+            } else {
+                self.lex_param_word(quoted, false)?;
+            }
+        } else {
+            // No form that Bun Shell has. What is in it is read as a word, for the place of its `}`, and left out.
+            let tokens_len = self.tokens.len();
+            let errors_len = self.errors.len();
+            let start = self.chars.cursor_pos() - 1;
+            self.skip_ascii(src, 1);
+            self.lex_param_word(quoted, false)?;
+            if self.errors.len() == errors_len {
+                self.tokens.truncate(tokens_len);
+                // At the end of a script that is not ASCII the cursor is past it.
+                let src = self.chars.src_bytes();
+                let form = &src[start..self.chars.cursor_pos().min(src.len())];
+                let text_len =
+                    strings::index_of_char_usize(form, SPECIAL_JS_CHAR).unwrap_or(form.len());
+                self.tokens
+                    .push(Token::ParamBegin(head(ParamOp::Bad, false)));
+                self.push_param_name(&form[..text_len]);
+                self.tokens.push(Token::ParamEnd);
+            }
+        }
+        self.subshell_depth -= 1;
+        Ok(true)
+    }
+
+    /// The `Var` behind a `ParamBegin`, or the one that a `${NAME}` is.
+    fn push_param_name(&mut self, name: &[u8]) {
+        let start = self.j;
+        self.strpool.extend_from_slice(name);
+        self.j += name.len() as u32;
+        self.tokens
+            .push(Token::Var(TextRange { start, end: self.j }));
+        self.word_start = self.j;
+    }
+
+    /// Moves past the first `len` bytes of `src`, which starts at the cursor. They are ASCII and have no backslash.
+    fn skip_ascii(&mut self, src: &[u8], len: usize) {
+        let before_last = len.checked_sub(2).map(|at| src[at]);
+        self.bump_cursor_ascii(self.chars.cursor_pos() + len, before_last, src[len - 1]);
+    }
+
+    /// Lexes the word of a `${NAME<op>word}`, up to the `}` that ends the form. In the word, quotes, a `$`, a
+    /// backtick and a value of JavaScript are what they are in any word. Unquoted blanks are a `ParamSpace`. Every
+    /// other character is text, but for an unquoted `*` in a `pattern`.
+    ///
+    /// `quoted`: the form is in double quotes and its word is no pattern. A `'` is then text, and a `"` starts
+    /// and ends a part of the word in which a `}` does not end the form.
+    #[cold]
+    fn lex_param_word(&mut self, quoted: bool, pattern: bool) -> Result<(), LexerError> {
+        let base_state = self.chars.state;
+        let mut in_inner_quotes = false;
+        // Where the tokens of the `"..."` that is open in the word begin.
+        let mut double_quote_start = 0;
+        loop {
+            let Some(input) = self.eat() else {
+                self.add_error(b"Unclosed parameter expansion");
+                return Ok(());
+            };
+            let char = input.char;
+            if char == u32::from(SPECIAL_JS_CHAR) {
+                if self.looks_like_js_string_ref() {
+                    if let Some(bunstr) = self.eat_js_string_ref() {
+                        self.break_word(AddDelimiter::No)?;
+                        self.handle_js_string_ref::<true>(bunstr)?;
+                        continue;
+                    }
+                } else if self.looks_like_js_text_ref() {
+                    if let Some(bunstr) = self.eat_js_text_ref() {
+                        self.append_string_to_str_pool(bunstr)?;
+                        continue;
+                    }
+                } else if self.looks_like_js_obj_ref() {
+                    self.add_error(b"JS object reference not allowed in parameter expansion");
+                    return Ok(());
+                }
+            } else if input.escaped {
+                // A backslash before a newline continues the line.
+                if char == u32::from(b'\n') {
+                    continue;
+                }
+            } else {
+                let state = self.chars.state;
+                match u8::try_from(char).unwrap_or(0) {
+                    b'}' if state == base_state && !in_inner_quotes => {
+                        self.break_word(AddDelimiter::No)?;
+                        self.tokens.push(Token::ParamEnd);
+                        return Ok(());
+                    }
+                    b'"' if quoted => {
+                        in_inner_quotes = !in_inner_quotes;
+                        continue;
+                    }
+                    b'"' if state == CharState::Normal => {
+                        self.break_word(AddDelimiter::No)?;
+                        self.chars.state = CharState::Double;
+                        double_quote_start = self.tokens.len();
+                        continue;
+                    }
+                    b'"' if state == CharState::Double => {
+                        self.break_word(AddDelimiter::No)?;
+                        // As in `lex`: `"$A"` is a word even when `A` is empty.
+                        let quoted = &self.tokens[double_quote_start..];
+                        if !quoted.is_empty()
+                            && quoted
+                                .iter()
+                                .all(|tok| matches!(tok, Token::Var(_) | Token::VarArgv(_)))
+                        {
+                            let pos = self.j;
+                            self.tokens.push(Token::DoubleQuotedText(TextRange {
+                                start: pos,
+                                end: pos,
+                            }));
+                        }
+                        self.chars.state = CharState::Normal;
+                        continue;
+                    }
+                    b'\'' if !quoted && state != CharState::Double => {
+                        self.break_word(AddDelimiter::No)?;
+                        self.chars.state = if state == CharState::Single {
+                            CharState::Normal
+                        } else {
+                            CharState::Single
+                        };
+                        continue;
+                    }
+                    // In double quotes a backslash does not escape a `}`, but in a word it keeps the `}` in the word.
+                    b'\\' if state == CharState::Double => {
+                        if self.peek().is_some_and(|next| next.char == u32::from(b'}')) {
+                            let _ = self.eat();
+                            self.append_char_to_str_pool(u32::from(b'}'))?;
+                            continue;
+                        }
+                    }
+                    b'$' if state != CharState::Single => {
+                        self.eat_dollar_in_word()?;
+                        continue;
+                    }
+                    b'`' if state != CharState::Single => {
+                        // The `` `...` `` that this form is in ends here, inside the word.
+                        if self.in_subshell == Some(SubShellKind::Backtick) {
+                            self.add_error(b"Unclosed parameter expansion");
+                            return Ok(());
+                        }
+                        self.break_word(AddDelimiter::No)?;
+                        self.eat_subshell(SubShellKind::Backtick)?;
+                        continue;
+                    }
+                    b' ' | b'\t' | b'\n' if state == CharState::Normal => {
+                        self.eat_param_space(char)?;
+                        continue;
+                    }
+                    b'*' if pattern && state == CharState::Normal => {
+                        self.break_word(AddDelimiter::No)?;
+                        self.tokens.push(Token::Asterisk);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            self.append_char_to_str_pool(char)?;
+        }
+    }
+
+    /// One token for a run of unquoted blanks in the word of a `${NAME<op>word}`. `first` was just eaten.
+    fn eat_param_space(&mut self, first: u32) -> Result<(), LexerError> {
+        self.break_word(AddDelimiter::No)?;
+        let start = self.j;
+        self.append_char_to_str_pool(first)?;
+        while let Some(next) = self.peek() {
+            if next.escaped || !matches!(u8::try_from(next.char), Ok(b' ' | b'\t' | b'\n')) {
+                break;
+            }
+            let _ = self.eat();
+            self.append_char_to_str_pool(next.char)?;
+        }
+        self.tokens
+            .push(Token::ParamSpace(TextRange { start, end: self.j }));
+        self.word_start = self.j;
+        Ok(())
+    }
+
+    /// What `lex` does behind a `$` outside single quotes, for a `$` in the word of a `${NAME<op>word}`.
+    ///
+    /// `lex` is the one caller of `eat_var`, `eat_arith`, `handle_js_string_ref` and `arith_end`, and has them
+    /// inline. So that it keeps them, this function and `lex_param_word` call other functions: the copies that
+    /// `IN_WORD` makes of the first three, and `arith_len_in_word`.
+    #[cold]
+    fn eat_dollar_in_word(&mut self) -> Result<(), LexerError> {
+        self.break_word(AddDelimiter::No)?;
+        if self
+            .peek()
+            .is_some_and(|next| !next.escaped && next.char == u32::from(b'('))
+        {
+            return match arith_len_in_word(self.chars.src_bytes_at_cursor()) {
+                Some(len) => self.eat_arith::<true>(self.chars.cursor_pos() + len),
+                None => self.eat_subshell(SubShellKind::Dollar),
+            };
+        }
+        let name = self.eat_var::<true>()?;
+        match *name.slice(&self.strpool) {
+            [] => {
+                if !(self.at_param() && self.eat_param()?) {
+                    self.append_char_to_str_pool(u32::from(b'$'))?;
+                    self.break_word(AddDelimiter::No)?;
+                }
+            }
+            [digit @ b'0'..=b'9'] => self.tokens.push(Token::VarArgv(digit - b'0')),
+            _ => self.tokens.push(Token::Var(name)),
+        }
+        self.word_start = self.j;
+        Ok(())
+    }
+
+    fn eat_var<const IN_WORD: bool>(&mut self) -> Result<TextRange, LexerError> {
         let start = self.j;
         let mut i: usize = 0;
         let mut is_int = false;
@@ -4402,6 +4871,183 @@ impl<'a, const ENCODING: StringEncoding> ShellCharIter<'a, ENCODING> {
 }
 
 // ───────────────────────────── var-name / eq helpers ─────────────────────────────
+
+/// `bytes` start at the `(` of a `$(`: how many of them are in front of the `))` of `$((expression))`, if that is
+/// what this is.
+#[inline(always)]
+fn arith_len(bytes: &[u8]) -> Option<usize> {
+    match arith_scan(bytes, 0, 0, &mut Vec::new()) {
+        ArithScan::Ends(at) => Some(at),
+        ArithScan::NoExpression | ArithScan::TooDeep => None,
+    }
+}
+
+/// [`arith_len`] for the word of a `${NAME<op>word}`. `Lexer::lex` has the scan inline for the expressions that it
+/// reads itself.
+#[inline(never)]
+fn arith_len_in_word(bytes: &[u8]) -> Option<usize> {
+    arith_len(bytes)
+}
+
+/// What [`arith_scan`] finds at a `((`.
+#[derive(Clone, Copy)]
+enum ArithScan {
+    /// An expression. Its `))` is at this place in the bytes.
+    Ends(usize),
+    /// A command substitution that starts with a subshell, or nothing that ends.
+    NoExpression,
+    /// More in one another than the lexer reads. No scan goes on after this one.
+    TooDeep,
+}
+
+/// The scan of [`arith_len`] for the `((` at `start`, which is in `nesting` expressions.
+///
+/// `nested` has what each `$((` inside the first expression is, by where its `((` starts. An expression in this one
+/// has to be known for what it is, because a `'` is text in it and a quote in a `$(...)`. When a `$((` is no
+/// expression, the scan goes on through its bytes, and every `$((` in them is asked again: without `nested` each
+/// would be scanned again, and so would each one inside it.
+#[inline(always)]
+fn arith_scan(
+    bytes: &[u8],
+    start: usize,
+    nesting: u32,
+    nested: &mut Vec<(usize, ArithScan)>,
+) -> ArithScan {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum In {
+        /// `$(...)` or `(...)`
+        Parens,
+        Backticks,
+        /// `"..."` in one of the others
+        Quotes,
+        /// `${...}`
+        Braces,
+        /// `${NAME#pattern}` and the other three with a pattern, which the lexer reads as if no quotes were
+        /// around the form.
+        Pattern,
+    }
+
+    if !bytes[start..].starts_with(b"((") {
+        return ArithScan::NoExpression;
+    }
+    // What is open inside the expression, and the parentheses of the expression itself.
+    let mut open: Vec<In> = Vec::new();
+    let mut depth: u32 = 0;
+    let mut i = start + 2;
+    while let Some(&byte) = bytes.get(i) {
+        let next = bytes.get(i + 1).copied();
+        match (open.last().copied(), byte) {
+            (Some(In::Quotes), b'\\') => {
+                if matches!(next, Some(b'$' | b'`' | b'"' | b'\\' | b'\n' | b'#')) {
+                    i += 1;
+                }
+            }
+            (_, b'\\') => i += 1,
+            (Some(In::Quotes), b'"') => {
+                open.pop();
+            }
+            (_, b'$') if next == Some(b'(') && bytes.get(i + 2) == Some(&b'(') => {
+                match nested_arith_scan(bytes, i + 1, nesting + 1, nested) {
+                    ArithScan::Ends(at) => i = at + 1,
+                    ArithScan::NoExpression => {
+                        open.push(In::Parens);
+                        i += 1;
+                    }
+                    ArithScan::TooDeep => return ArithScan::TooDeep,
+                }
+            }
+            (_, b'$') if next == Some(b'(') => {
+                open.push(In::Parens);
+                i += 1;
+            }
+            (_, b'$') if next == Some(b'{') => {
+                let name_len = param_name_len(&bytes[i + 2..]);
+                let is_pattern =
+                    name_len > 0 && matches!(bytes.get(i + 2 + name_len), Some(b'#' | b'%'));
+                open.push(if is_pattern { In::Pattern } else { In::Braces });
+                i += 1;
+            }
+            (Some(In::Backticks), b'`') => {
+                open.pop();
+            }
+            (Some(In::Quotes), b'`') if open.iter().rev().nth(1) == Some(&In::Backticks) => {
+                open.truncate(open.len() - 2);
+            }
+            (_, b'`') => open.push(In::Backticks),
+            (Some(In::Quotes), _) => {}
+            (Some(In::Braces | In::Pattern), b'}') => {
+                open.pop();
+            }
+            // In a form that is in double quotes, as one of the expression itself is, a `'` is text.
+            (Some(In::Braces), b'\'')
+                if !matches!(
+                    open.iter().rfind(|&&within| within != In::Braces),
+                    Some(In::Parens | In::Backticks | In::Pattern)
+                ) => {}
+            (_, b'\'') => match strings::index_of_char_usize(&bytes[i + 1..], b'\'') {
+                Some(len) => i += 1 + len,
+                None => return ArithScan::NoExpression,
+            },
+            (_, b'"') => open.push(In::Quotes),
+            (Some(In::Braces | In::Pattern), _) => {}
+            (None, b'(') => depth += 1,
+            (None, b')') if depth > 0 => depth -= 1,
+            (None, b')') if next == Some(b')') => return ArithScan::Ends(i),
+            (None, b')') => return ArithScan::NoExpression,
+            (None, _) => {}
+            (Some(_), b'#') if matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r') => {
+                match strings::index_of_char_usize(&bytes[i..], b'\n') {
+                    Some(len) => i += len,
+                    None => return ArithScan::NoExpression,
+                }
+            }
+            (Some(_), b'(') => open.push(In::Parens),
+            (Some(In::Parens), b')') => {
+                open.pop();
+            }
+            _ => {}
+        }
+        if open.len() > MAX_SUBSHELL_DEPTH as usize {
+            return ArithScan::TooDeep;
+        }
+        i += 1;
+    }
+    ArithScan::NoExpression
+}
+
+/// [`arith_scan`] for a `$((` inside an expression: what `nested` has for it, or a scan that `nested` keeps.
+#[inline(never)]
+fn nested_arith_scan(
+    bytes: &[u8],
+    start: usize,
+    nesting: u32,
+    nested: &mut Vec<(usize, ArithScan)>,
+) -> ArithScan {
+    if nesting > MAX_SUBSHELL_DEPTH {
+        return ArithScan::TooDeep;
+    }
+    if let Ok(known) = nested.binary_search_by_key(&start, |&(at, _)| at) {
+        return nested[known].1;
+    }
+    let scan = arith_scan(bytes, start, nesting, nested);
+    // The scan added the ones inside this one.
+    if let Err(place) = nested.binary_search_by_key(&start, |&(at, _)| at) {
+        nested.insert(place, (start, scan));
+    }
+    scan
+}
+
+/// How many bytes at the start of `src` name a parameter: a variable, or the digits of `$N`.
+fn param_name_len(src: &[u8]) -> usize {
+    let is_name_byte: fn(&&u8) -> bool = match src.first() {
+        Some(b'0'..=b'9') => |byte| byte.is_ascii_digit(),
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'_') => {
+            |byte| byte.is_ascii_alphanumeric() || **byte == b'_'
+        }
+        _ => return 0,
+    };
+    src.iter().take_while(is_name_byte).count()
+}
 
 /// Only these characters allowed:
 /// - a-zA-Z

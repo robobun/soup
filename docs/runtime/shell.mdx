@@ -611,6 +611,141 @@ Things to know:
 
 ---
 
+## Parameter expansion (`${...}`)
+
+`${NAME}` is the value of a variable, like `$NAME`. The braces say where the name ends, and an operator behind the name gives a default, a required value, or a part of the value:
+
+```sh script.sh icon="file-code"
+echo "${GREETING:-hello}, ${USER_NAME:?set USER_NAME first}"
+
+FILE=src/app.test.ts
+echo "${FILE##*/} ${FILE%.ts}.js ${#FILE}"
+```
+
+```sh terminal icon="terminal"
+$ USER_NAME=bun bun script.sh
+hello, bun
+app.test.ts src/app.test.js 15
+```
+
+| Form                                  | `NAME` has a value                                 | `NAME` is not set                                |
+| ------------------------------------- | -------------------------------------------------- | ------------------------------------------------ |
+| `${NAME}`                             | the value                                          | nothing                                          |
+| `${NAME:-word}`, `${NAME-word}`       | the value                                          | `word`                                           |
+| `${NAME:+word}`, `${NAME+word}`       | `word`                                             | nothing                                          |
+| `${NAME:=word}`, `${NAME=word}`       | the value                                          | `word`, and `NAME` is set to `word`              |
+| `${NAME:?word}`, `${NAME?word}`       | the value                                          | the script ends, and `word` is the error message |
+| `${#NAME}`                            | the number of characters of the value              | `0`                                              |
+| `${NAME#pattern}`, `${NAME##pattern}` | the value without the start that `pattern` matches | nothing                                          |
+| `${NAME%pattern}`, `${NAME%%pattern}` | the value without the end that `pattern` matches   | nothing                                          |
+
+With the `:`, a variable that is set to the empty string also counts as not set. In a `.sh` file, `NAME` can be a positional argument: `${1:-default}`, `${10}`.
+
+These forms are for shell source: a `.sh` file, a script in `package.json`, or `bun exec`. They make a script work where it runs in Bun Shell and where it runs in `sh`:
+
+```json package.json icon="file-json"
+{
+  "scripts": {
+    "dev": "next dev --port ${PORT:-3000}",
+    "deploy": "./deploy.sh --env ${DEPLOY_ENV:?set DEPLOY_ENV first}",
+    "image": "docker build -t app:${npm_package_version} ."
+  }
+}
+```
+
+In a `$` template literal, `${...}` is a JavaScript interpolation, and most of the time that is the better tool: `${process.env.PORT ?? 3000}`. To give a form to the shell from JavaScript, interpolate it as `{ raw }`. `\${NAME}` is the text `${NAME}`:
+
+```js
+import { $ } from "bun";
+
+await $`echo ${{ raw: "${PORT:-3000}" }}`; // 3000
+await $`echo \${PORT:-3000}`; // ${PORT:-3000}
+```
+
+### The word behind the operator
+
+The word is expanded only when it is the result. It can have quotes, `$NAME`, `$(command)`, `$((expression))` and other `${...}` forms in it. Every other character is text, also a `*`, a `;` or a `{`:
+
+```sh
+echo ${CONFIG:-$HOME/.config/${APP:-app}.json}
+# git runs only when REV is not set
+echo ${REV:-$(git rev-parse --short HEAD)}
+echo "${NOTE:-n/a; see the docs}"
+```
+
+Unquoted blanks in the word of a `-` or a `+` separate arguments, so one form can add several arguments or none. In double quotes the result is one argument:
+
+```sh
+curl ${TOKEN:+--header "Authorization: Bearer $TOKEN"} https://example.com
+ls "${DIR:-my documents}"
+```
+
+A `~` that is the whole word, or that is in front of a `/`, is the home directory: `${CACHE:-~/.cache}`.
+
+`${NAME:=word}` also assigns the word to `NAME`. `sh` scripts use it behind the `:` command, which Bun Shell does not have. Use `true`:
+
+```sh
+true ${PORT:=3000} ${HOST:=localhost}
+echo "$HOST:$PORT"
+```
+
+### Patterns
+
+`#` takes the shortest match off the start of the value and `##` the longest. `%` and `%%` do the same at the end. In the pattern, a `*` stands for any text:
+
+| With `FILE=src/lib/app.test.ts` | Result             |
+| ------------------------------- | ------------------ |
+| `${FILE##*/}`                   | `app.test.ts`      |
+| `${FILE%/*}`                    | `src/lib`          |
+| `${FILE%.*}`                    | `src/lib/app.test` |
+| `${FILE%%.*}`                   | `src/lib/app`      |
+| `${FILE#src/}`                  | `lib/app.test.ts`  |
+
+A `*` in quotes or behind a backslash is text, and so is one that comes from a variable or from `$(command)`. The double quotes around a form do not quote its pattern: `"${FILE%.*}"` works, and `"${FILE%'.*'}"` takes off a literal `.*`.
+
+On Windows, paths have `\` between their parts, so `${PWD##*/}` takes nothing off there. `$(basename "$PWD")` and `$(dirname "$FILE")` work on every platform.
+
+### A form that fails ends the script
+
+When `NAME` is not set, `${NAME:?word}` writes `bun: NAME: word` to stderr. The command that it is in does not run, and nothing behind that command runs: the script ends with exit code `1`. So a check at the top of a script holds for the rest of it, and a value that is missing never becomes an empty argument:
+
+```sh
+# With DEPLOY_DIR not set: "bun: DEPLOY_DIR: parameter null or not set", and the rm does not run
+true "${DEPLOY_DIR:?}"
+rm -rf "$DEPLOY_DIR"/*
+```
+
+```js
+import { $ } from "bun";
+
+const { stderr, exitCode } = await $`${{ raw: "echo ${TOKEN:?is missing}; echo not reached" }}`.nothrow().quiet();
+console.log(exitCode); // 1
+console.log(stderr.toString()); // bun: TOKEN: is missing
+```
+
+A `${...}` that Bun Shell does not have, such as `${NAME/a/b}` or `${NAME:1:2}` of bash, ends the script in the same way, with `bun: ${NAME/a/b}: bad substitution`. Inside `( ... )`, `$( ... )`, a member of a pipeline or a background command, only that part ends.
+
+A form is looked at when its word is expanded. When a word in front of it in the same command fails in another way, for example a glob with no match, the command fails there and does not run, the form is not looked at, and the script goes on.
+
+Nothing else ends a script early yet. A glob with no match and an arithmetic error fail only their command, and `exit` does not end the script so far: it ends only the command that it is.
+
+### A value is one argument, and data is never a name
+
+- The value of a variable is one argument, as with `$NAME`: Bun Shell does not split it at blanks, and a `*` in it is not a glob. With `FILES="a b"`, `${FILES:-none}` is the one argument `a b`. In `sh` it is two.
+- An interpolated JavaScript value is never the name of a parameter or its operator. `${{ raw: "${" }}${name}}` is the text `${...}` with the value in it. Behind an operator, a value is the word, and it is text there: a `$(...)`, a `}` or a blank in it does nothing.
+
+Things to know:
+
+- In a pattern, only `*` is special. `?` and `[a-z]` are text.
+- A `*` or a `{a,b}` beside a form expands only in the last argument that the form's word makes, as it does beside a `$(command)` that prints several words. In `*.md${EXTRA:+ $EXTRA}`, the `*.md` stays as written when `EXTRA` is set. Put a space in front of the form.
+- In `$((...))`, what a form gives is one number: `$(( ${N:-1} + 1 ))` works, and `$(( ${N:-i + 1} ))` is the error `not an integer`. Write `$(( ${N:-$((i + 1))} ))`.
+- In a script of `package.json`, `bun run` with Bun Shell gives the arguments behind the script name as `$1`, `$2` and so on, and also adds them to the end of the script. `sh` only adds them. So `${1:-default}` is for a `.sh` file, and is not the same in both shells in a `package.json` script.
+- A `${` with no `}` is an error before the script runs: `Unclosed parameter expansion`.
+- `$?`, `$#`, `$@`, `$*` and `$$`, with or without braces, are not supported yet.
+- Forms can be nested 128 deep, together with `$(...)`.
+
+---
+
 ## Conditional expressions (`[[ ... ]]`)
 
 `[[ ... ]]` tests a condition and exits with `0` when it holds and `1` when it does not, so it works with `&&`, `||` and `if`:

@@ -16,7 +16,8 @@ use core::fmt::{self, Write};
 
 use super::parse::ast::{
     Assign, Atom, Binary, BinaryOp, Cmd, CmdSubst, CompoundAtom, CondExpr, Expr, For, If, JSBuf,
-    Pipeline, PipelineItem, Redirect, RedirectFlags, Script, SimpleAtom, Stmt, Subshell, While,
+    ParamExp, ParamTarget, Pipeline, PipelineItem, Redirect, RedirectFlags, Script, SimpleAtom,
+    Stmt, Subshell, While,
 };
 
 // ───────────────────────────── primitives ─────────────────────────────
@@ -293,6 +294,14 @@ fn write_simple_atom(w: &mut impl Write, s: &SimpleAtom<'_>) -> fmt::Result {
         SimpleAtom::VarArgv(n) => {
             write!(w, "{{\"VarArgv\":{}", n)?;
         }
+        SimpleAtom::Param(p) => {
+            w.write_str("{\"param\":")?;
+            write_param(w, p)?;
+        }
+        SimpleAtom::ParamSpace(t) => {
+            w.write_str("{\"param_space\":")?;
+            encode_json_string(w, t)?;
+        }
         SimpleAtom::Text(t) => {
             w.write_str("{\"Text\":")?;
             encode_json_string(w, t)?;
@@ -312,6 +321,25 @@ fn write_simple_atom(w: &mut impl Write, s: &SimpleAtom<'_>) -> fmt::Result {
             w.write_str("{\"arith\":")?;
             write_atom(w, expression)?;
         }
+    }
+    w.write_char('}')
+}
+
+/// The word is the array of its atoms, whether it has one or more.
+fn write_param(w: &mut impl Write, p: &ParamExp<'_>) -> fmt::Result {
+    match p.target {
+        ParamTarget::Name(name) => {
+            w.write_str("{\"name\":")?;
+            encode_json_string(w, name)?;
+        }
+        ParamTarget::Positional(n) => write!(w, "{{\"argv\":{}", n)?,
+    }
+    write!(w, ",\"op\":\"{}\",\"quoted\":", p.head.as_str())?;
+    write_bool(w, p.head.quoted)?;
+    w.write_str(",\"word\":")?;
+    match &p.word {
+        Atom::Simple(atom) => write_array(w, core::slice::from_ref(atom), write_simple_atom)?,
+        Atom::Compound(compound) => write_array(w, compound.atoms, write_simple_atom)?,
     }
     w.write_char('}')
 }

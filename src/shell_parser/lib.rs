@@ -10,6 +10,13 @@ pub mod arith;
 #[path = "braces.rs"]
 pub mod braces;
 
+#[path = "pattern.rs"]
+pub mod pattern;
+
+#[cfg(test)]
+#[path = "../parsers/native_test_shims.rs"]
+mod native_test_shims;
+
 // ─── lexer / parser / AST ───────────────────────────────────────────────────
 // Shell lex/parse — moved down from `bun_runtime::shell::shell_body`
 // so `Interpreter::parse` can consume it without the JSC bridge.

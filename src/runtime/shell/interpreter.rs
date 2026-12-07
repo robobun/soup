@@ -900,8 +900,9 @@ impl<'a> Interpreter<'a> {
             || self.loop_jump_pending(id)
     }
 
-    /// A `break` or `continue` ran in `id`'s env and its loop has not seen it yet. The sequencing
-    /// states in between stop early on it as well, which is all the unwinding there is.
+    /// A `break` or `continue` ran in `id`'s env and its loop has not seen it yet, or a
+    /// [`LoopJumpKind::Stop`] ends the script of the env. The sequencing states in between stop
+    /// early on it as well, which is all the unwinding there is.
     fn loop_jump_pending(&self, id: NodeId) -> bool {
         let shell = match self.node(id) {
             Node::Script(s) => s.base.shell,
@@ -1686,8 +1687,15 @@ impl Interpreter<'_> {
 }
 
 impl VarArgv {
-    /// Appends the value of `$N` to `out`.
-    pub(crate) fn append(&mut self, out: &mut Vec<u8>, original_int: u8) {
+    /// Appends the value of `$N` to `out`. Returns whether `$N` is set.
+    ///
+    /// `IN_FORM` makes what a `${N<op>word}` calls another function than the one that `$N` calls, which has no
+    /// other caller and stays inline there.
+    pub(crate) fn append<const IN_FORM: bool>(
+        &mut self,
+        out: &mut Vec<u8>,
+        original_int: u32,
+    ) -> bool {
         let mut int = original_int;
         match self.event_loop {
             EventLoopHandle::Js { .. } => {
@@ -1695,7 +1703,7 @@ impl VarArgv {
                     if let Ok(p) = bun_core::self_exe_path() {
                         out.extend_from_slice(p.as_bytes());
                     }
-                    return;
+                    return true;
                 }
                 int -= 1;
 
@@ -1704,7 +1712,7 @@ impl VarArgv {
                     .bun_vm()
                     .cast::<bun_jsc::virtual_machine::VirtualMachine>();
                 if vm_ptr.is_null() {
-                    return;
+                    return false;
                 }
                 // SAFETY: `bun_vm()` on a JS event loop returns the live
                 // `*VirtualMachine` owning that loop.
@@ -1712,7 +1720,7 @@ impl VarArgv {
                 if let Some(main) = vm.main() {
                     if int == 0 {
                         out.extend_from_slice(main);
-                        return;
+                        return true;
                     }
                     int -= 1;
                 }
@@ -1720,7 +1728,7 @@ impl VarArgv {
                 if let Some(worker) = vm.worker_ref() {
                     let argv = worker.argv();
                     if int as usize >= argv.len() {
-                        return;
+                        return false;
                     }
                     if self.vm_args_utf8.len() != argv.len() {
                         self.vm_args_utf8.reserve(argv.len());
@@ -1730,29 +1738,32 @@ impl VarArgv {
                         }
                     }
                     out.extend_from_slice(self.vm_args_utf8[int as usize].slice());
-                    return;
+                    return true;
                 }
 
                 if (int as usize) < vm.argv.len() {
                     out.extend_from_slice(&vm.argv[int as usize]);
+                    return true;
                 }
+                false
             }
             EventLoopHandle::Mini(_) => {
                 if self.command_ctx.is_null() {
-                    return;
+                    return false;
                 }
                 // SAFETY: derived from the `ctx` argument of `init_and_run_impl`, which outlives the interpreter.
                 let ctx = unsafe { &*self.command_ctx };
                 if int as usize > ctx.passthrough.len() {
-                    return;
+                    return false;
                 }
                 if int == 0 {
                     if let Some(last) = ctx.positionals.last() {
                         out.extend_from_slice(last);
                     }
-                    return;
+                    return true;
                 }
                 out.extend_from_slice(&ctx.passthrough[int as usize - 1]);
+                true
             }
         }
     }
@@ -1828,9 +1839,9 @@ pub(crate) struct ShellExecEnv<'a> {
     /// `until` from its condition on. `break` and `continue` mean something only
     /// when it is not zero.
     pub(crate) loop_depth: u32,
-    /// A `break` or `continue` ran and the loop it names has not seen it yet.
-    /// The sequencing states between the two finish early on it (see
-    /// `Interpreter::interrupted`).
+    /// A `break` or `continue` ran and the loop it names has not seen it yet,
+    /// or a [`LoopJumpKind::Stop`] ends the script of this env. The sequencing
+    /// states in between finish early on it (see `Interpreter::interrupted`).
     pub(crate) loop_jump: Option<LoopJump>,
     /// The env of a job (`list &`), or a copy made inside one. What runs in it is
     /// not a foreground child, and a `$( )` in it does not read the script's stdin.
@@ -1855,6 +1866,10 @@ struct JobScope {
 pub(crate) enum LoopJumpKind {
     Break,
     Continue,
+    /// Not for a loop: a `${NAME:?word}` failed or a `${...}` is no form that Bun Shell has. Every
+    /// list of commands of the env ends, and no loop takes the jump, so the script of the env ends
+    /// too, with this status. `levels` is not read.
+    Stop(ExitCode),
 }
 
 #[derive(Clone, Copy)]

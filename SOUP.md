@@ -16487,6 +16487,360 @@ Files: `src/jsc/bindings/ZigGlobalObject.cpp`, `src/jsc/bindings/ZigGlobalObject
 `test/bundler/trim-runtime-icu/names-none-of-them.js`,
 `test/integration/bun-types/fixture/globals.ts`.
 
+### 2026-12-07: parameter expansion in Bun Shell, `${NAME:-word}` and the other forms of `sh`, and a check that ends the script
+
+Bun Shell read `$NAME` and had no `${...}` at all. `echo ${HOME}` printed `${HOME}`, and
+`next dev --port ${PORT:-3000}` started Next.js on the port `${PORT:-3000}`. The lexer saw a `$`
+with no name behind it, kept it as text, and read the `{` as the start of a brace expansion.
+That is the syntax that `sh` scripts use most after `$NAME`, and Bun Shell is what runs a `.sh`
+file, a `bun exec`, and every script of a `package.json` on Windows. So
+`"docker build -t app:${npm_package_version} ."` worked on Linux and macOS and built the tag
+`app:${npm_package_version}` on Windows. Now:
+
+```sh
+echo "${GREETING:-hello}, ${USER_NAME:?set USER_NAME first}"
+# A default that stays, and two arguments or none
+true ${PORT:=3000}
+curl ${TOKEN:+--header "Authorization: Bearer $TOKEN"} "$URL"
+
+# Prints: app.test.ts src/lib src/lib/app.test.js 19
+FILE=src/lib/app.test.ts
+echo ${FILE##*/} ${FILE%/*} ${FILE%.ts}.js ${#FILE}
+
+# With DEPLOY_DIR not set: "bun: DEPLOY_DIR: parameter null or not set", exit code 1, and no rm
+true "${DEPLOY_DIR:?}"
+rm -rf "$DEPLOY_DIR"/*
+```
+
+```ts
+import { $ } from "bun";
+
+// In a template `${...}` is JavaScript. A form comes as { raw }, from a file, or from a package.json script.
+await $`echo ${{ raw: "${PORT:-3000}" }}`; // 3000
+```
+
+This bot has sent the feature to upstream three times (oven-sh/bun#33274, #45032, #46691). Each
+pull request was closed by the sweep for stale pull requests, and no maintainer wrote an objection.
+This commit has the lexer for a word, the code for fields and much of the tests of #46691. The
+rest is new, because upstream gave the interpreter a single owner since (oven-sh/bun#50091), and
+because a review of the design before the work chose other rules in three places: every `${...}`
+is a form or an error and never text, the word of a form is expanded by an `Expansion` of its own,
+as the expression of a `$((...))` is, and a check that fails ends the script.
+
+What it is:
+
+- The forms of POSIX `sh`: `${NAME}`, `${NAME:-word}`, `${NAME:=word}`, `${NAME:+word}`,
+  `${NAME:?word}`, each of the four also without the `:`, `${#NAME}`, and the four that take a
+  pattern off the value, `${NAME#pattern}`, `${NAME##pattern}`, `${NAME%pattern}` and
+  `${NAME%%pattern}`. `NAME` can be a positional argument, and `${10}` is the tenth one, which
+  `$10` never was.
+- A variable is found where `$NAME` finds it. "Not set" and "set to the empty string" are two
+  states, as they are for `[ -v NAME ]` and for `.env({ NAME: "" })`, and the `:` is what makes
+  them one.
+- The word is expanded only when it is the result: `${REV:-$(git rev-parse HEAD)}` runs `git` only
+  when `REV` is not set. In it, quotes, `$NAME`, `$(...)`, `$((...))` and other forms work. Every
+  other character is text, also `;`, `*` and `{a,b}`.
+- Unquoted blanks in the word of a `-` or a `+` separate arguments, so `${TOKEN:+--token $TOKEN}`
+  is two arguments or none. In double quotes, in an assignment value, in `[[ ]]` and in `$(( ))`
+  the result is one string with its blanks.
+- The value of the parameter is one argument, as `$NAME` is in Bun Shell: it is not split and a
+  `*` in it is not a glob. `sh` splits it.
+- In a pattern, a `*` that the script has there is any text. A `*` in quotes, from a variable or
+  from a `$(...)` is a `*`, by the rule that Bun Shell has for globs: data is not syntax. The
+  double quotes around a form do not quote its pattern, as in `sh`: `"${FILE%.*}"` works, and
+  `"${FILE%'.*'}"` takes off a `.*` that is there. A parameter with nothing in it has nothing to
+  take off, so its pattern is not expanded.
+- In a `$((...))`, what a form gives is one number, whether it is the value or the word:
+  `$(( ${N:-1} + 1 ))`. The rule of the entry of 2026-10-27 holds for a form too.
+- `${NAME:?word}` for a parameter that is not there writes `bun: NAME: word` to stderr. Its command
+  does not run, and neither does anything behind it: the script ends with exit code 1, and `$`
+  rejects with a `ShellError`. A `${...}` that Bun Shell does not have (`${NAME/a/b}`, `${NAME:1:2}`,
+  `${}`) is `bun: ${NAME/a/b}: bad substitution` and ends the script in the same way, when it is
+  expanded and not before. In `( )`, in `$( )`, in a member of a pipeline and in a job, only that
+  part ends.
+- A `${` with no `}` is the error `Unclosed parameter expansion` before the script runs.
+- A value of JavaScript is never the name of a parameter or its operator: `${{ raw: "${" }}${name}}`
+  is the text `${...}`. Behind an operator a value is the word, and it is data there.
+
+Why a failed check ends the script, when nothing else in Bun Shell does. The design review ran
+four scripts of the kind `D=${X:?msg}; rm -rf $D/*` with each rule. When `:?` fails only its
+command, as a glob with no match and `$((1/0))` do, the `rm` runs with an empty `D` in one or two
+of the four, and `$` resolves with exit code 0. `exit` cannot be the remedy, because `exit` ends
+only its own command here, on purpose (the entry of 2026-10-16). A check that
+does not hold back what it is in front of is worse than no check, so the rule of `sh` is the rule
+here. It is the one exception, and the docs say so. If the maintainers want the other rule, it is
+the removal of one jump kind and two arms, and the docs then have to warn about the line behind a
+failed check.
+
+How it is built:
+
+- The lexer (`src/shell_parser/parse.rs`). A `$` with no name behind it already had a branch of
+  its own, the one that kept the `$` as text. Only that branch asks whether a `{` is next, and
+  calls `eat_param`, which is `#[cold]`. The path of `$NAME` has no new instruction. `${NAME}`
+  and `${1}` become the `Var` and `VarArgv` tokens that `$NAME` and `$1` are, so nothing behind
+  the lexer knows them apart. Any other form is a `ParamBegin` with its operator, a `Var` with the
+  name, the tokens of the word and a `ParamEnd`.
+- `lex_param_word` reads the word with a loop of its own and not with a mode of the main loop.
+  Blanks are a `ParamSpace` token, a `*` is an `Asterisk` only in a pattern, and a `$` in the word
+  goes through `eat_dollar_in_word`, which does what the main loop does behind a `$`. Three
+  readers that the main loop is the one caller of (`eat_var`, `eat_arith`,
+  `handle_js_string_ref`) have a `const IN_WORD: bool` parameter that nothing reads: it makes the
+  copies that the word reader calls other functions, so that the compiler still puts the first
+  copies inline in `lex`. The review measured 30 instructions for each `$NAME` without that.
+- A form that Bun Shell does not have is read as a word too, for the place of its `}`, and then its
+  tokens are taken out again and three are left: `ParamBegin` with `bad`, the text of the form, and
+  `ParamEnd`. So one reader decides where a form ends. The one other place that has to know is
+  `arith_end`, which looks for the `))` of an expression before the lexer reads the expression.
+  It skips a `${...}` now. For that it has to know what a `$((` inside the expression is,
+  because a `'` is text in a form of an expression and a quote in one of a `$(...)`. It asks by
+  a scan of that `$((`, and keeps the answers of one search by the place of the `$((`: a `$((`
+  that is no expression is walked through again, and every `$((` in it would be scanned again.
+- A pattern is read as if no quotes were around its form: the lexer goes out of the double
+  quotes for the word of a `#` or a `%` and back in at the `}`.
+- The parser makes `SimpleAtom::Param(&ParamExp)` of a form, with the word as an atom, in
+  `parse_atom` and in `parse_arith`. All nine places that read a word call the first, so an
+  argument, an assignment value, a redirect target, an operand of `[[ ]]` and the list of a `for`
+  have the forms without a line of their own. `Token` is 12 bytes, `SimpleAtom` 24 and `Atom` 32 as
+  before, and the file asserts it now.
+- `Expansion` (`src/runtime/shell/states/Expansion.rs`) expands a form in `expand_param`, also
+  `#[cold]`. When the value is the result, it is appended and that is all: no node, no allocation.
+  When the word is needed, a child `Expansion` walks it, as one does for the expression of a
+  `$((...))`. For a `-` and a `+` the child goes on with the argument of its parent: it takes over
+  what the parent has written, ends fields at the blanks of the word, and the parent takes it all
+  back. For a `=`, a `?` and a pattern the child makes a string, and the parent assigns it, prints
+  it or takes it off the value (`src/shell_parser/pattern.rs`, which is linear in the value, has
+  no `unsafe`, and is tested against every cut of every short value).
+- Fields are #46691's code: `EarlierFields` says what became of the fields before the one that is
+  open, so that `${U:-"" b}` is an empty argument and `b`, `${U:-a }` is `a` and no empty
+  argument, and a `~` in front goes to the first field.
+- The end of the script is a third kind of the jump that `break` and `continue` leave in the env
+  (`LoopJumpKind::Stop`). Every list of commands already asks `Interpreter::interrupted` whether a
+  jump waits, so they end without a new test. `For` and `While` do not take this jump: they end
+  with its status and leave it for what is around them. With the jump of a `break`, a `while`
+  whose condition has the failed form ended with status 0. A subshell, a `$( )`, a member of a
+  pipeline and a job have an env of their own, and the jump ends there with them.
+- The template builder (`src/runtime/shell/shell_body.rs`) already looked for a `$((` in the
+  script so far, because from there on a value with no special character has to come by reference
+  (a number in an expression). The same scan now finds a `${` too, with a count of the backslashes
+  in front of the `$`, so that the `\${` of a template is still text. The lexer reads a `${` with a
+  value where the name would be as text, as before.
+
+Tests:
+
+- `test/js/bun/shell/bunshell.test.ts`, 67 tests, most of them tables in which a row is a script,
+  what it prints, what it writes to stderr and its exit code. Every operator for a parameter
+  that is not set, that is empty and that has a value, as an argument, in double quotes, in an
+  assignment value and in an operand of `[[ ]]`. `${#NAME}` with characters of two, three and
+  four bytes. The patterns, with a `*` from quotes, from a variable and from a `$(...)`. Where a
+  form can be: the name of a command, a redirect target, `export`, the list of a `for`, the
+  condition of an `if` and of a `while`, a `$(...)`, a `$((...))` with a `)` in the word. The
+  word: where an argument ends (a child `bun` prints its arguments as JSON), quotes, a `""`,
+  nested forms, a `$(...)` that runs only when the word is used (a file is the witness), a `~`,
+  and a `*` that stays text when files match it.
+- The end of the script has a table of its own: 27 places where a failed form ends it (behind
+  `;`, `&&` and `||`, in each branch and in the condition of an `if`, in the condition, the body
+  and the list of each loop, in two loops, in an assignment, in a redirect target, in the word
+  of another form, in an expression), 11 where it ends only a subshell, a `$( )`, a member of a
+  pipeline or a job, 4 where a form that would fail is in a command that does not run, and the
+  `ShellError` that `$` rejects with.
+- `test/js/bun/shell/lex.test.ts` (22 tests) and `parse.test.ts` (9) have the tokens and the
+  atoms: each operator, the word, a form in double quotes, a form that Bun Shell does not have,
+  each way a form can stay open, a value of JavaScript in each place of the head, and the same
+  tokens from the lexer for scripts that are not ASCII. One table holds `arith_end` and the word
+  reader together: 18 words with a `)`, a `))` or a `}` in quotes, escapes, a `$(...)` and a
+  nested form, each in seven kinds of `$((...))`.
+- `test/cli/run/run-shell.test.ts` (12 tests) runs a `.sh` file both ways, the scripts of a
+  `package.json` with `--shell=bun`, and a table of 104 rows. Where the machine has bash 5.2 the
+  table first runs with `--shell=system`, so that bash says what `sh` gives, and then with
+  Bun Shell. Eight rows differ on purpose, and each names its reason: a value is not split, a
+  `*` in a word is text, `?` is text in a pattern.
+- `env.positionals.test.ts` (7), `exec.test.ts` (8) and `yield.test.ts` (2) have `${1}` to
+  `${12}` of a script file, `bun exec`, and a `Blob` in a `$(...)` of a word that is used and of
+  one that is not.
+- `src/shell_parser/pattern.rs` has five unit tests. One compares `trim()` with a search of every
+  cut for every value of up to six characters and every pattern of up to five (six million
+  calls). One runs a megabyte of `a` against `*b` and against half a million stars.
+- On the released 1.4.2, 123 of the 127 new tests fail. The four that pass hold what has to
+  stay: three rows with a `\${` that is text in a template, and the nest of `$((` that is no
+  expression.
+- The three writers of the tests also ran generated scripts against dash 0.5.12 and bash 5.2.37:
+  about 24,000 scripts of words and control flow, 170,000 patterns, and 240,000 random scripts
+  and templates through the two lexers. That found five faults, which are fixed, and each has a
+  row now: a panic for a script that is not ASCII and ends in a form that Bun Shell does not have
+  (the cursor of that lexer is one past the end there), `${U:-"$E"}` that was no argument where
+  `"$E"` is an empty one, a backslash in the pattern of a form in double quotes that quoted
+  nothing, a `'` in a form of a `$((...))` inside another `$((...))` that `arith_end` took for a
+  quote, and a `${U:?$((1/0))}` that did not end the script.
+
+A review of the finished commit, before the push, found what follows. All of it is in the commit:
+
+- The search of `arith_end` called itself for a `$((` inside the expression and, when that was no
+  expression, walked through the same bytes again. Each level of a nest of `$((` that are
+  command substitutions doubled the time: 26 levels took two seconds, with no `${` in the
+  script, and the search runs inside the call of the `$` tag, where no timeout reaches it. The
+  answers are kept now (above). 64 levels take what one level takes, and the test runs the
+  scripts in a process of their own, so that it fails where the lexer would not come back.
+- Two examples in the docs had a comment behind a command. Bun Shell reads the next line into
+  such a comment (the entry of 2026-10-16), so the `rm` of the example that shows the check was
+  an argument of `true`. The comments are on lines of their own, and every block of the section
+  was run as it is written.
+- `"${X%'.txt'}"` took nothing off, because a `'` was text in every form in double quotes. It is
+  text in a word and a quote in a pattern, and a `~` in such a pattern is the home directory.
+- `${U#${V:?m}}` ended the script for a `U` that is not set. `sh` does not look at the pattern
+  then.
+- The docs offered `${1:-default}` for the scripts of a `package.json`. There Bun Shell has the
+  arguments of `bun run` as `$1` and `sh` has not, so the two differ, and the docs say so.
+- Rows for what nothing held: the count of backslashes in the scan of the template builder (a
+  count of "none" for "an even number" passed every test), the number that a form has to be in
+  an expression, `${X:#a}` as a bad substitution, the `~` in front of a `$(...)` with two
+  arguments, a `*.txt` in front of a word that ends its argument, and the arguments of a
+  package script.
+- `Expansion` is as large as it was, 160 bytes, and every node of the interpreter has its size.
+  The file asserts it now.
+
+What changes for a script that has no `${`:
+
+- A `~` in front of a `$(...)` that gives more than one argument. It went to the last of them
+  and goes to the first now, as in `sh`: with `HOME=/home/user`, `~/$(echo 'x y')` was `/x` and
+  `~y`, and is `/home/user/x` and `y`. That is the code for fields of #46691, which a word with
+  no form uses too. `~$(echo /x y)` is `/home/user/x` and `y`, where `sh` has `~/x`: Bun Shell
+  puts the home directory in front of a `/` from an expansion, as it did.
+- A `$((` in a `$((` in a `$((`, more than 64 deep, was read as a command substitution, and a
+  nest of 70 did not parse. Expressions nest 128 deep now, as `$(...)` does.
+- Nothing else. The tests that were there pass, and no expectation in them was edited.
+
+What a script pays that has no `${`:
+
+- No allocation, no node of the interpreter, no second pass over the script and no system call.
+  A line `true $A` makes 12 allocations with and without this commit (counted at the entries of
+  the allocator, as the difference between a script of 2,000 and one of 4,000 lines).
+- `Token`, `SimpleAtom`, `Atom`, the lexer, `ExpansionState`, `Expansion` and the node of the
+  interpreter have the sizes that they had: 12, 24, 32, 216, 16, 160 and 160 bytes.
+- Instructions, counted and not timed. Two release builds, linked as CI links them (ThinLTO), of
+  the stack without and with this commit, run under `qemu-x86_64 -one-insn-per-tb -d exec`, which
+  writes a line for each instruction inside the 344 (now 370) functions of the shell. A script
+  has 2,000 and then 4,000 lines `true <word>`, and the numbers are what one line costs, before
+  and after. "Read" is the lexer and the parser only (the lines are in an `if false`):
+
+  | The word                 | Read           | Read and run   |
+  | ------------------------ | -------------- | -------------- |
+  | `a`                      | 1,596 to 1,585 | 4,363 to 4,358 |
+  | `$NAME`                  | 1,919 to 1,891 | 4,744 to 4,698 |
+  | `"$NAME"`                | 2,267 to 2,248 | 5,144 to 5,110 |
+  | `$1`                     | 1,853 to 1,822 | 4,623 to 4,601 |
+  | `$` and no name          | 1,789 to 1,804 | 4,556 to 4,577 |
+  | `$(true)`                | 3,325 to 3,291 |                |
+  | `$((1+1))`               | 2,720 to 2,715 | 6,995 to 7,017 |
+  | `{a,b}`                  | 2,370 to 2,329 | 7,255 to 7,256 |
+  | `A=b`, a line of its own | 1,138 to 1,138 | 2,775 to 2,783 |
+
+  The words that scripts are made of cost what they did, or a few instructions less, which is
+  the compiler's doing and not a merit of the commit. Three things cost more: a `$` with no name
+  behind it (15 instructions to read it, for the test of the `{`), an arithmetic expansion that
+  runs (22) and an assignment that runs (8).
+
+- A field of a `$(...)` that is split into arguments costs 299 instructions where it cost 262,
+  because the code for fields keeps one more state. A round of `for i in $(seq 1 N)` pays
+  that too (2,594 to 2,625). A round of `while [[ $i != N ]]; do i=$((i+1)); done` is 6,368 to
+  6,398.
+- A `$` template that is read and not run: 14 to 54 instructions more, of about 10,000
+  (`` $`echo ${a} ${b}` `` is 10,417 to 10,450). The scan for a `$((` is a scan for a `$` now.
+- The first build of the day was not level, and the count is what showed it, function by
+  function. One more arm in `parse_atom` made the compiler leave a call to `Parser::match`
+  where it had the function inline: 24 instructions for each line. The three
+  `#[inline(always)]` that #46691 had in the parser for this are back. A test at the end of
+  every word for "is this the word of a form" and two for the state of the fields were 17
+  instructions for each line, and are one test in front of the others now. The bound of a field
+  was in a function marked `#[cold]`, which every field of a `$(...)` called.
+- The binary: `.text` is 159,969,101 bytes without the commit and 160,013,133 with it, 44,032
+  more (0.03 %). The functions of the shell are 437,997 and 473,473 bytes. `Lexer::lex` is 8,987
+  and 9,492 bytes (8,978 and 9,225 for scripts that are not ASCII), with the readers inline that
+  it had inline.
+- What a form costs: a line with `${NAME}` is 69 instructions more than one with `$NAME`. With
+  `${NAME:-b}` and a value it is 5,455, and two allocations more than `$NAME` (the form and its
+  word, in the arena of the script). With no value it is 6,706, for the node that walks the word.
+- What was text and is an error now: the 8,794 `package.json` files of this checkout, with the
+  `node_modules` of the tests, have 8,158 scripts, 3,520 of them different. 11 have a form. One
+  is a bad substitution now, `${i/.js/.txt}` in the `build-examples` script of `jackspeak`,
+  which wrote to a file with that name before. None has a `${` with no `}`.
+
+Not done, and known:
+
+- The question for the maintainers is above: a failed `${NAME:?word}` and a bad substitution end
+  the script, and nothing else does. A second one: `${NAME/a/b}`, `${NAME:1:2}`, `${NAME^^}` and
+  the other forms of bash were text with exit code 0 and are an error now. #46691 counted the
+  scripts of 332,632 `package.json` files: 797 have a form, and 2 of them one that Bun Shell does
+  not have.
+- `$?`, `$#`, `$@`, `$*`, `$$` and `$!` are still text, with and without braces (`${?}` is a bad
+  substitution). oven-sh/bun#45490 is open for `$?` and `$$`.
+- There is no `:` command, so `: ${PORT:=3000}` of `sh` is `true ${PORT:=3000}` here
+  (oven-sh/bun#46375 was closed stale). `unset` and `set -u` do not exist either.
+- In a pattern only `*` is special. `?` and `[a-z]` are text, because they are text in a glob of
+  Bun Shell too. In a form in double quotes, quotes inside the pattern are text.
+- A `*` in a word is text, where `sh` makes a glob of it: `${FILES:-*.ts}` is `*.ts`.
+- A `*` or a `{a,b}` beside a form expands only in the last argument that the word makes:
+  `{a,b}${U:-c }` is the one argument `{a,b}c`, and `*.md${EXTRA:+ $EXTRA}` keeps `*.md` as
+  text when `EXTRA` is set. #46691 had the same limit and two tests that are marked as failing
+  for it.
+- `$.braces()` has a tokenizer of its own and does not know a `${`.
+- An unclosed `${` fails the script before its first line. `sh` runs the lines in front of it.
+- `exit` still ends only its command. With the jump kind of this commit it could end the script,
+  and that is a change to what a script does today that is not in this commit.
+- The `.env`, `.npmrc` and `bunfig.toml` readers each have a `${NAME}` of their own, with three
+  sets of rules. None of them is touched.
+- A form is looked at when its word is expanded. `cp dist/*.js ${DEST:?}` with no file that
+  matches fails at the glob, as it did, and the script goes on: the command did not run, and the
+  check was not reached. The docs say so.
+- In `$((...))` the word of a form is one number too: `$(( ${N:-i + 1} ))` is "not an integer",
+  where `sh` reads the word as a part of the expression. To read it so, a value of JavaScript
+  in such a word has to be checked as a number when the script is read, as one in an expression
+  is. `$(( ${N:-$((i + 1))} ))` works.
+- On Windows a path has `\` between its parts, so `${PWD##*/}` takes nothing off there. The
+  docs name `$(basename "$PWD")`. Nothing of this commit ran on Windows or on macOS: the lexer
+  and the parser have no code for a platform, and the tests that need `sh` are skipped there.
+- The scripts that compared Bun Shell with dash and bash (above) are not in the tree. The table
+  of `run-shell.test.ts` is, and it asks bash when the machine has one.
+- Which field is text when a `*` is in the argument of a form is decided by the atom and not by
+  what ended the field (`is_text_of_form`, from #46691).
+
+Rebase notes. Upstream had 7 new commits: `fs.watch` and `fs.watchFile` (oven-sh/bun#50001,
+#50004), `YAML.parse` (#50005), a child that floods its stdio (#50003), the loop buffers
+(#50009), streamed UTF-8 (#50006) and the follow-ups to #46528 (#50143). The stack is 95
+patches and this one on top of oven-sh/bun 3996a5a3984, which was `main` when the day started.
+No patch had a conflict, nothing was dropped, and the stack built at the first try. Seven more
+commits landed upstream while the work of the day ran, and the stack stays where it is.
+
+- After the rebase, on the debug build, one process for each file as CI does: the 159 test
+  files that the stack touches and that run on a build, and every test file of
+  `test/js/bun/shell`. The ones that fail do not fail because of the stack or of this commit:
+  - Three files do not load, because the `node_modules` of the tests in this container lack
+    `semver`, `pixelmatch` and `change-case` (`semver.test.ts`, `snapshot.test.ts`,
+    `caseChange.test.ts`).
+  - As on 2026-12-06, and for the reasons that entry gives: ten tests of `sql.test.ts`, the
+    three MySQL tests of `sql-debug.test.ts`, one of `test-aot.test.ts`, one of
+    `plugins.test.ts`, the low port of `serve.test.ts`, the version of Node.js in
+    `process.test.js`, and "immediate exit" of `shell-load.test.ts`.
+  - "hostname: custom IPv4 address" of `serve-types.test.ts` fails in the same way on a build
+    of the stack without this commit.
+  - Eight tests of `glob/scan.test.ts` that walk the repository take 10 seconds of their 5: the
+    repository has a second full build directory since the release builds of this day.
+  - Three tests of `shell/leak.test.ts` ran out of their 100 seconds while the release build
+    and qemu had the machine. Alone the file passes (44 of 44).
+- With the released binary, as the workflow of the fork runs them: the source lints (244).
+  `cargo clippy` for `bun_shell_parser` and `bun_runtime` is clean, and `cargo fmt` changed
+  nothing at the end.
+
+Files: `src/shell_parser/parse.rs`, `src/shell_parser/pattern.rs` (new),
+`src/shell_parser/json_fmt.rs`, `src/shell_parser/lib.rs`,
+`src/runtime/shell/states/Expansion.rs`, `src/runtime/shell/states/For.rs`,
+`src/runtime/shell/states/While.rs`, `src/runtime/shell/interpreter.rs`,
+`src/runtime/shell/shell_body.rs`, `docs/runtime/shell.mdx`,
+`test/js/bun/shell/bunshell.test.ts`, `test/js/bun/shell/lex.test.ts`,
+`test/js/bun/shell/parse.test.ts`, `test/js/bun/shell/exec.test.ts`,
+`test/js/bun/shell/env.positionals.test.ts`, `test/js/bun/shell/yield.test.ts`,
+`test/js/bun/shell/fixtures/positionals3.bun.sh`, `test/js/bun/shell/fixtures/positionals4.bun.sh`,
+`test/cli/run/run-shell.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

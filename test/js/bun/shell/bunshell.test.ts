@@ -42,6 +42,12 @@ export const bunEnv: NodeJS.ProcessEnv = {
   PWD: (process.env.PWD || process.cwd()).replaceAll("\\", "/"),
 };
 
+// The parameter expansion tests read these names as not set.
+const notSet = ["A", "B", "BAR", "C", "FOO", "NONE", "U", "V", "W"];
+for (const name of Object.keys(bunEnv)) {
+  if (notSet.includes(name) || name.startsWith("SHELL_TEST_")) delete bunEnv[name];
+}
+
 $.env(bunEnv);
 $.cwd(process.cwd().replaceAll("\\", "/"));
 $.nothrow();
@@ -65,6 +71,8 @@ afterAll(async () => {
 });
 
 const BUN = bunExe();
+// For `bun -e <this> -- <arguments>`: prints the arguments as JSON, so a test sees where each one ends.
+const printArgs = "console.log(JSON.stringify(process.argv.slice(1)))";
 
 describe("bunshell", () => {
   describe("exit codes", async () => {
@@ -276,6 +284,118 @@ describe("bunshell", () => {
         expect(stderr.toString()).toBe("");
         expect(stdout.toString()).toBe("$SHELL_TEST_SECRET\n");
         expect(exitCode).toBe(0);
+      });
+    });
+
+    // The first `${FOO}` of each script is written in the shell source and
+    // expands. The second one gets its name, or the end of its name, from an
+    // interpolated value and stays text.
+    describe("interpolated value after a literal ${ stays literal", () => {
+      const source = { raw: "${FOO}" };
+      const open = { raw: "${" };
+      const name = "FOO";
+      TestBuilder.command`FOO=bar && echo ${source} ${open}${name}}`.stdout("bar ${FOO}\n").runAsTest("no quotes");
+      TestBuilder.command`FOO=bar && echo "${source} ${open}${name}}"`
+        .stdout("bar ${FOO}\n")
+        .runAsTest("double quotes");
+      TestBuilder.command`FOO=bar && echo ${source} a${open}${name}}b`
+        .stdout("bar a${FOO}b\n")
+        .runAsTest("inside a word");
+      TestBuilder.command`FOO=bar && echo ${source} ${open}${1}}`.stdout("bar ${1}\n").runAsTest("a number");
+      TestBuilder.command`FOO=bar && echo ${source} ${open}${["FOO"]}}`.stdout("bar ${FOO}\n").runAsTest("an array");
+      TestBuilder.command`FOO=bar && echo ${source} ${open}${{ toString: () => "FOO" }}}`
+        .stdout("bar ${FOO}\n")
+        .runAsTest("an object with toString");
+      TestBuilder.command`FOO=bar && echo ${source} ${open}${Bun.file("FOO")}}`
+        .stdout("bar ${FOO}\n")
+        .runAsTest("a Bun.file path");
+      TestBuilder.command`FOOBAR=long && FOO=short && echo ${source} ${{ raw: "${FOO" }}${Bun.file("BAR")}}`
+        .stdout("short ${FOOBAR}\n")
+        .runAsTest("a Bun.file path that would complete a name");
+      TestBuilder.command`FOO=bar && echo ${source} ${{ raw: "${FOO" }}${":-other"}} ${{ raw: "${NONE:" }}${"-other"}}`
+        .stdout("bar ${FOO:-other} ${NONE:-other}\n")
+        .runAsTest("a value that would be the operator");
+      TestBuilder.command`FOO=bar && echo ${source} ${{ raw: "${#" }}${name}} ${{ raw: "${FOO" }}${"%r"}}`
+        .stdout("bar ${#FOO} ${FOO%r}\n")
+        .runAsTest("a value that would be the name of a length or the operator of a trim");
+      // A `${` with a backslash of its own is text, and one behind two backslashes is a form: what is behind it
+      // comes by reference in the second case only, and names nothing in either.
+      TestBuilder.command`FOOBAR=long && echo ${{ raw: "\\${FOO" }}${"BAR"}} ${{ raw: "\\${" }}${"FOOBAR"}}`
+        .stdout("${FOOBAR} ${FOOBAR}\n")
+        .runAsTest("behind an escaped ${");
+      TestBuilder.command`FOOBAR=long && echo ${{ raw: "\\\\${FOO" }}${"BAR"}} ${{ raw: "\\\\${" }}${"FOOBAR"}}`
+        .stdout("\\${FOOBAR} \\${FOOBAR}\n")
+        .runAsTest("behind two backslashes and a ${");
+      TestBuilder.command`FOOBAR=long && echo ${{ raw: "\\\\\\\\${FOO" }}${"BAR"}}`
+        .stdout("\\\\${FOOBAR}\n")
+        .runAsTest("behind four backslashes and a ${");
+      // A backslash-newline breaks the word today, so this prints `$ {FOO}`.
+      TestBuilder.command`FOO=bar && echo ${source} ${{ raw: "$\\\n{" }}${name}}`
+        .stdout(stdout => expect(stdout.replace("$ {", "${")).toBe("bar ${FOO}\n"))
+        .runAsTest("after a line continuation between $ and {");
+
+      test("does not complete a variable name", async () => {
+        const { stdout, stderr, exitCode } =
+          await $`FOOBAR=long && FOO=short && echo ${source} ${{ raw: "${FOO" }}${"BAR"}}`.env({ ...bunEnv });
+        expect(stderr.toString()).toBe("");
+        expect(stdout.toString()).toBe("short ${FOOBAR}\n");
+        expect(exitCode).toBe(0);
+      });
+
+      test("does not name a variable from the environment", async () => {
+        const { stdout, stderr, exitCode } = await $`echo ${source} ${open}${"SHELL_TEST_SECRET"}}`.env({
+          ...bunEnv,
+          FOO: "bar",
+          SHELL_TEST_SECRET: "hunter2",
+        });
+        expect(stderr.toString()).toBe("");
+        expect(stdout.toString()).toBe("bar ${SHELL_TEST_SECRET}\n");
+        expect(exitCode).toBe(0);
+      });
+
+      test("when $ is called with a strings array", async () => {
+        const { stdout, stderr, exitCode } = await $({ raw: ["FOO=bar && echo ${FOO} ${", "}"] } as any, name);
+        expect(stderr.toString()).toBe("");
+        expect(stdout.toString()).toBe("bar ${FOO}\n");
+        expect(exitCode).toBe(0);
+      });
+    });
+
+    // The template opens the form and its operator. The value is the word, and it is data there.
+    describe("interpolated value in the word of a literal ${NAME<op>", () => {
+      const open = { raw: "${SHELL_TEST_UNSET:-" };
+      TestBuilder.command`echo ${open}${"a; echo INJECTED"}}`.stdout("a; echo INJECTED\n").runAsTest("a command");
+      TestBuilder.command`echo ${open}${"$(echo INJECTED) `echo INJECTED` $HOME"}}`
+        .stdout("$(echo INJECTED) `echo INJECTED` $HOME\n")
+        .runAsTest("a substitution or a variable");
+      TestBuilder.command`echo ${open}${"a}b"}}c ${open}${"x y"}}`.stdout("a}bc x y\n").runAsTest("a closing brace");
+      TestBuilder.command`echo ${open}${"~"}} ${open}${"*"}} ${open}${"${FOO:-d}"}}`
+        .stdout("~ * ${FOO:-d}\n")
+        .runAsTest("a tilde, a glob or another form");
+      TestBuilder.command`echo ${open}${"plain"}} ${{ raw: "${SHELL_TEST_UNSET:-a" }}${"b"}}`
+        .stdout("plain ab\n")
+        .runAsTest("plain text");
+      TestBuilder.command`true ${{ raw: "${SHELL_TEST_A:=" }}${"$(echo INJECTED)"}}; echo "$SHELL_TEST_A"`
+        .stdout("$(echo INJECTED)\n")
+        .runAsTest("the value of an assignment");
+      TestBuilder.command`echo ${{ raw: "${SHELL_TEST_UNSET:?" }}${"need $HOME; echo INJECTED"}}; echo not reached`
+        .exitCode(1)
+        .stderr("bun: SHELL_TEST_UNSET: need $HOME; echo INJECTED\n")
+        .runAsTest("the message of a ?");
+      TestBuilder.command`X=a.b.c; echo ${{ raw: "${X%" }}${".*"}} ${{ raw: "${X%%." }}${"*"}}`
+        .stdout("a.b.c a.b.c\n")
+        .runAsTest("a * in a pattern is no wildcard");
+
+      test("blanks make no new argument", async () => {
+        const { stdout } = await $`${BUN} -e ${printArgs} -- ${open}${"x y"}} ${open}${" lead"}} ${open}${"a"} ${"b"}}`;
+        expect(JSON.parse(stdout.toString())).toEqual(["x y", " lead", "a", "b"]);
+      });
+
+      test("a Blob, a Response or a Buffer is an error", () => {
+        for (const value of [new Blob(["x"]), new Response("x"), Buffer.from("x")]) {
+          // `void`: the call itself is to throw. `toThrow` would wait for a promise that the function returns.
+          expect(() => void $`echo ${open}${value}}`).toThrow("JS object reference not allowed in parameter expansion");
+        }
       });
     });
 
@@ -893,6 +1013,10 @@ describe("bunshell", () => {
       TestBuilder.command`HOME=/home/user USERPROFILE=/home/user && echo ~/$(echo bin)`
         .stdout("/home/user/bin\n")
         .runAsTest("cmd subst as last atom");
+      // The `~` is for the first argument that the word gives.
+      TestBuilder.command`HOME=/home/user USERPROFILE=/home/user && for i in ~/$(echo 'x y') ~$(echo /x y); do echo "[$i]"; done`
+        .stdout("[/home/user/x]\n[y]\n[/home/user/x]\n[y]\n")
+        .runAsTest("cmd subst that gives two arguments");
     });
 
     describe("interpolated values", async () => {
@@ -1425,6 +1549,640 @@ booga"
       const procEnv = JSON.parse(str);
 
       expect(procEnv).toEqual({ ...bunEnv, BUN_TEST_VAR: "1", FOO: "bar" });
+    });
+
+    // `${` in a JS template literal starts an interpolation, so `{ raw }` carries a form to the shell.
+    const raw = (src: string) => TestBuilder.command`${{ raw: src }}`;
+    const run = async (src: string, env: Record<string, string | undefined> = bunEnv) => {
+      const { stdout, stderr, exitCode } = await $`${{ raw: src }}`.env(env).nothrow();
+      return { stdout: stdout.toString(), stderr: stderr.toString(), exitCode };
+    };
+    // Each row is a script that runs on its own: what it prints, what it writes to stderr, and its exit code.
+    const expectRows = async (rows: [script: string, stdout: string, stderr?: string, exitCode?: number][]) => {
+      const results: [string, Awaited<ReturnType<typeof run>>][] = [];
+      for (const [script] of rows) results.push([script, await run(script)]);
+      expect(results).toEqual(
+        rows.map(([script, stdout, stderr = "", exitCode = 0]) => [script, { stdout, stderr, exitCode }]),
+      );
+    };
+    // Each row is a word and the arguments that it gives. All the words are in one command, after `E=; S="a b"`,
+    // with /home/user as the home directory.
+    const expectFields = async (rows: [word: string, fields: string[]][], cwd = process.cwd()) => {
+      const words = { raw: rows.map(([word]) => word).join(" @@ ") };
+      const { stdout, stderr } = await $`E=; S="a b"; ${BUN} -e ${printArgs} -- ${words}`
+        .cwd(cwd)
+        .env({ ...bunEnv, HOME: "/home/user", USERPROFILE: "/home/user" })
+        .quiet();
+      expect(stderr.toString()).toBe("");
+      const fields: string[][] = [[]];
+      for (const arg of JSON.parse(stdout.toString())) arg === "@@" ? fields.push([]) : fields.at(-1)!.push(arg);
+      expect(rows.map(([word], i) => [word, fields[i]])).toEqual(rows);
+    };
+
+    describe("${NAME}", () => {
+      test("expands like $NAME", async () => {
+        await expectRows([
+          ['FOO=bar; FOObar=no; echo ${FOO} "${FOO}" a${FOO}b ${FOO}bar', "bar bar abarb barbar\n"],
+          ['FOO="a  b"; echo "x ${FOO} y"', "x a  b y\n"],
+          ["FOO=a; BAR=b; echo ${FOO}${BAR}$FOO a${U}b", "aba ab\n"],
+          ["A_1=v; _b=w; echo ${A_1} ${_b} ${A_1:+set} ${#_b} ${_b%w}. ${A_1x:-none}", "v w set 1 . none\n"],
+          ["echo '${FOO}' \\${FOO}", "${FOO} ${FOO}\n"],
+          ["echo ${FOO}; FOO=bar; echo ${FOO}; FOO=b; echo ${FOO}", "\nbar\nb\n"],
+          ["FOO=a; (FOO=b; echo ${FOO}); echo ${FOO}", "b\na\n"],
+          ["FOO=bar; echo $(echo ${FOO}) `echo ${FOO}`", "bar bar\n"],
+          ["FOO=bar; BAR=${FOO}; echo $BAR", "bar\n"],
+          ["FOO=echo; ${FOO} hi", "hi\n"],
+          ["FOO=bar; echo ${FOO}{a,b} {${FOO},c} {a,b}", "bara barb bar c a b\n"],
+          ["FOO=bar; [[ -n ${FOO} ]] && [[ ${FOO} == bar ]] && echo yes", "yes\n"],
+          ["[[ -n ${U} ]]", "", "", 1],
+        ]);
+      });
+
+      raw("FOO=bar; echo hi > out_${FOO}.txt")
+        .ensureTempDir()
+        .fileEquals("out_bar.txt", "hi\n")
+        .runAsTest("in a redirect target");
+      raw("mkdir sub && cd sub && echo ${PWD} && echo $PWD")
+        .ensureTempDir()
+        .stdout(stdout => {
+          const [braced, bare] = stdout.split("\n");
+          expect(braced).toEndWith("sub");
+          expect(braced).toBe(bare);
+        })
+        .runAsTest("${PWD} after cd");
+
+      test("is one argument, also when it is empty in double quotes", async () => {
+        await expectFields([
+          ['"${S}" x${S}y ${S}', ["a b", "xa by", "a b"]],
+          ['a "${U}" "${E}" "${9}" b ${U} ${E} ${9} c', ["a", "", "", "", "b", "c"]],
+        ]);
+      });
+
+      // A `.bun.sh` file gets the arguments that follow its name.
+      TestBuilder.command`${BUN} run ./positional.bun.sh a.tar.gz b "" d e f g h i ten`
+        .ensureTempDir()
+        .file(
+          "positional.bun.sh",
+          [
+            'echo "${1} ${9} ${10} ${11:-none} ${3:-empty} [${3-unset}] ${12+set}."',
+            'echo "${#1} ${#10} ${#3} ${#11}"',
+            'echo "${1%.*} ${1%%.*} ${1#*.} ${1##*.} ${10%n}"',
+            '[[ ${0} == $0 ]] && echo "${0:+zero}"',
+            "echo ${2:+two words} ${1:=x} ${1:?} ${1?}",
+            "echo ${11:=x}",
+            "echo not reached",
+          ].join("\n"),
+        )
+        .stdout(
+          "a.tar.gz i ten none empty [] .\n8 3 0 0\na.tar a tar.gz gz te\nzero\ntwo words a.tar.gz a.tar.gz a.tar.gz\n",
+        )
+        .stderr("bun: $11: cannot assign in this way\n")
+        .exitCode(1)
+        .runAsTest("a positional parameter");
+      TestBuilder.command`${BUN} run ./assign.bun.sh`
+        .ensureTempDir()
+        .file("assign.bun.sh", "echo ${1:=x}\necho not reached\n")
+        .stderr("bun: $1: cannot assign in this way\n")
+        .exitCode(1)
+        .runAsTest("${1:=x} is an error");
+    });
+
+    test("${#NAME} is the number of characters of the value", async () => {
+      await expectRows([
+        ['X=héllo; E=; echo ${#X} ${#E} ${#U} "${#X}" a${#X}b', "5 0 0 5 a5b\n"],
+        ['X="a b  c"; Y=日本語; Z=😀; echo ${#X} ${#Y} ${#Z}', "6 3 1\n"],
+        ["X=abc; Y=${#X}; echo $Y; [[ ${#X} == 3 ]] && echo yes; echo $(( ${#X} + 1 ))", "3\nyes\n4\n"],
+      ]);
+    });
+
+    test("${NAME#pattern} and ${NAME%pattern} take a part of the value away", async () => {
+      await expectRows([
+        [
+          "X=a/b/c.tar.gz; echo ${X#*/} ${X##*/} ${X%.*} ${X%%.*} ${X%/*} ${X#a/} ${X%gz} ${X#nomatch}",
+          "b/c.tar.gz c.tar.gz a/b/c.tar a/b/c a/b b/c.tar.gz a/b/c.tar. a/b/c.tar.gz\n",
+        ],
+        ["X=abcabc; echo ${X#*b} ${X##*b} ${X%b*} ${X%%b*} ${X#a*c} ${X##a*c}.", "cabc c abca a abc .\n"],
+        [
+          'X=abc; echo "[${X#abc}] [${X%abc}] [${X#*}] [${X##*}] [${X%*}] [${X%%*}] [${X#}] [${U%a}]"',
+          "[] [] [abc] [] [abc] [] [abc] []\n",
+        ],
+        // Double quotes around the form do not quote the pattern. Double quotes in it do.
+        ['X=a.b.c; echo "${X%.*}" "${X%%.*}" "${X#*.}" "${X##*.}" "${X%"."*}" "${X%"*"}"', "a.b a b.c c a.b a.b.c\n"],
+        // The double quotes around a form do not quote its pattern: quotes in it and a `~` are what they are
+        // with no quotes around the form.
+        [
+          'X=file.txt; echo "${X%\'.txt\'}" ${X%\'.txt\'} "${X%".txt"}" "${X%.t"x"t}" "${X%\'*\'}"',
+          "file file file file file.txt\n",
+        ],
+        ['HOME=/home/user; T=/home/user/x; echo "${T#~/}" ${T#~/} "${T#"~"/}"', "x x /home/user/x\n"],
+        // A backslash quotes a character of the pattern, also in a form in double quotes.
+        ['X=a.txt; Y="ab*"; echo "${X%\\.txt}" ${X%\\.txt} "${Y%\\*}" ${Y%\\*} "${Y%"\\*"}"', "a a ab ab ab*\n"],
+        // Only a `*` that the pattern itself has, outside quotes, is a wildcard.
+        [
+          "X='a*b*c'; P='*'; echo ${X%\"*\"c} ${X%'*'c} ${X%\\*c} ${X%$P*} ${X#a$P} ${X%$(echo '*')c} ${X%*c}",
+          "a*b a*b a*b a*b b*c a*b a*b*\n",
+        ],
+        ["X=abc; Y='a?c[d]'; echo ${X#?} ${X%[c]} ${Y#a?} ${Y%[d]}", "abc abc c[d] a?c\n"],
+        ["X=aXbXc; Y=X; echo ${X#*$Y} ${X##*$Y} ${X%$Y*} ${X%%${Y}*} ${X#*${U:-X}}", "bXc c aXb a bXc\n"],
+        // The value is one argument, as that of $NAME is.
+        [
+          'X="a b  c"; for i in ${X% *} "${X#* }"; do echo "[$i]"; done; V=${X%% *}; echo "[$V]"; [[ ${X##* } == c ]] && echo yes',
+          "[a b ]\n[b  c]\n[a]\nyes\n",
+        ],
+      ]);
+    });
+
+    describe("${NAME<op>word}", () => {
+      // The result for a parameter that is not set, is empty, or is `v`. `!`: the form fails and ends the script.
+      const results: Record<string, [string, string, string]> = {
+        ":-": ["w", "w", "v"],
+        "-": ["w", "", "v"],
+        ":+": ["", "", "w"],
+        "+": ["", "w", "w"],
+        ":=": ["w", "w", "v"],
+        "=": ["w", "", "v"],
+        ":?": ["!", "!", "v"],
+        "?": ["!", "", "v"],
+      };
+      const cells = Object.entries(results).flatMap(([op, byState], row) =>
+        (["unset", "empty", "set"] as const).map((state, column) => {
+          const name = `SHELL_TEST_P${row}${column}`;
+          const result = byState[column];
+          return {
+            id: `${op} ${state}`,
+            name,
+            setup: state === "unset" ? "" : `${name}=${state === "set" ? "v" : ""}; `,
+            form: "${" + name + op + "w}",
+            result,
+            // The value of the parameter after the form.
+            after: op.endsWith("=") && result === "w" ? "w" : state === "set" ? "v" : "",
+          };
+        }),
+      );
+
+      test.each<[string, (form: string, result: string) => string, (result: string) => string]>([
+        ["an argument", form => `echo .${form}.`, result => `.${result}.`],
+        ["an argument in double quotes", form => `echo ".${form}."`, result => `.${result}.`],
+        ["an assignment value", form => `VALUE=${form}; echo "[$VALUE]"`, result => `[${result}]`],
+        ["a [[ ]] operand", (form, result) => `[[ .${form}. == .${result}. ]] && echo yes`, () => "yes"],
+      ])("every operator in %s", async (_place, command, shown) => {
+        const passing = cells.filter(cell => cell.result !== "!");
+        const script = passing
+          .map(cell => `${cell.setup}${command(cell.form, cell.result)}; echo "${cell.id} [$${cell.name}]"`)
+          .join("\n");
+        expect(await run(script)).toEqual({
+          stdout: passing.map(cell => `${shown(cell.result)}\n${cell.id} [${cell.after}]\n`).join(""),
+          stderr: "",
+          exitCode: 0,
+        });
+        // A `?` that fails ends its script.
+        for (const cell of cells.filter(cell => cell.result === "!")) {
+          expect([cell.id, await run(`${cell.setup}${command(cell.form, "w")}; echo not reached`)]).toEqual([
+            cell.id,
+            { stdout: "", stderr: `bun: ${cell.name}: w\n`, exitCode: 1 },
+          ]);
+        }
+      });
+
+      test("where a form can be", async () => {
+        await expectRows([
+          ["C=echo; ${U:-$C} hi; ${C:+echo} ho; ${U:-echo a} b", "hi\nho\na b\n"],
+          ['VALUE=${U:-a  b}; echo "[$VALUE]"; export EXPORTED=${U:- c }; echo "[$EXPORTED]"', "[a  b]\n[ c ]\n"],
+          [
+            '[[ ${U:-a b} == "a b" ]] && [[ ${U:-x $(echo a b)} == "x a b" ]] && [[ -n ${U:- } ]] && [[ -z ${U:-} ]] && echo yes',
+            "yes\n",
+          ],
+          ['for i in ${U:-a b} "${U:-c d}" x${U:- y }z; do echo "[$i]"; done', "[a]\n[b]\n[c d]\n[x]\n[y]\n[z]\n"],
+          [
+            "if [[ ${U:-yes} == yes ]]; then echo then; else echo else; fi; if ${U:-false}; then echo then; else echo else; fi",
+            "then\nelse\n",
+          ],
+          ['N=; while [[ ${N:-0} != 00 ]]; do N=${N}0; echo "n=$N"; done', "n=0\nn=00\n"],
+          ['echo $(echo ${U:-a b}) "$(echo "${U:-c  d}")" `echo ${U:-e}`', "a b c  d e\n"],
+          [
+            'N=5; echo $(( ${N:-1} + 1 )) $(( ${U:-1} + 1 )) $((${U:-2}*${N:-3})) "$(( ${#N} + 1 ))" $(( ${U:=4} + 1 )) $U',
+            "6 2 10 2 5 4\n",
+          ],
+          // What a form gives to an expression is one number, also when it is the word that the script has.
+          [
+            'Y="z=9"; z=1; echo $(( ${U:-$Y} )); echo "z=$z"',
+            "z=1\n",
+            'bun: z=9: not an integer (error token is "z=9")\n',
+          ],
+          [
+            "i=3; echo $(( ${U:-i + 1} )); echo after",
+            "after\n",
+            'bun: i + 1: not an integer (error token is "i + 1")\n',
+          ],
+          [
+            "i=3; echo $(( ${U:-$((i + 1))} )) $(( ${U:-$(echo 2)} * 2 )) $(( ${i:+$i} + ${#i} )) $(( ${i%3}1 ))",
+            "4 4 4 1\n",
+          ],
+          // A `)` in the word does not end the expression.
+          ["N=5; echo $(( ${N:-)} + 1 )) $(( (${N:-))} + 1) * 2 )) $(( ${U:-$(echo 3)} * 2 ))", "6 12 6\n"],
+        ]);
+      });
+
+      raw('echo hi > out_${U:-a}.txt; S=b; echo hi > out_${S:+c}.txt; echo hi > "${U:-a b}"')
+        .ensureTempDir()
+        .fileEquals("out_a.txt", "hi\n")
+        .fileEquals("out_c.txt", "hi\n")
+        .fileEquals("a b", "hi\n")
+        .runAsTest("in a redirect target");
+      raw("echo hi > ${U:-a b}")
+        .ensureTempDir()
+        .exitCode(1)
+        .stderr("bun: ambiguous redirect: at `echo`\n")
+        .doesNotExist("a")
+        .runAsTest("a redirect target of two words is ambiguous");
+
+      test("in the value of export and of an assignment before a command", async () => {
+        const printEnv = "console.log(JSON.stringify([process.env.SHELL_TEST_A, process.env.SHELL_TEST_B]))";
+        const assign = { raw: "export SHELL_TEST_A=${U:-a  b}; SHELL_TEST_B=${U:- c }" };
+        expect(await $`${assign} ${BUN} -e ${printEnv}`.json()).toEqual(["a  b", " c "]);
+      });
+
+      describe("the word", () => {
+        test("unquoted blanks end an argument", async () => {
+          await expectFields([
+            ["${U:-a b}", ["a", "b"]],
+            ["${U:-  a\tb  }", ["a", "b"]],
+            ["${U:-a\nb}", ["a", "b"]],
+            ["pre${U:- a }post", ["pre", "a", "post"]],
+            ["x${U:-a b}y${U:-c d}z", ["xa", "byc", "dz"]],
+            ["${U:-a}${U:-b c}d", ["ab", "cd"]],
+            ["${U:-}", []],
+            ["${U:- }", []],
+            ["x${U:-}y", ["xy"]],
+            ["x${U:-b }", ["xb"]],
+            ["${U:-a }${U:-}", ["a"]],
+            ["${E:+a}${U:- b}", ["b"]],
+            // An expansion to nothing beside the blanks is no argument.
+            ["pre${U:- a $E}post", ["pre", "a", "post"]],
+            ["x${U:- $E }y", ["x", "y"]],
+            ["x=${U:-$E y}", ["x=", "y"]],
+            ["a${U:-${V:- b}}", ["a", "b"]],
+            ["${U:-${V:-b }}c", ["b", "c"]],
+            ["${S:+x y}", ["x", "y"]],
+            ["${S:+--flag $S}", ["--flag", "a b"]],
+            ["${E:+--flag $E}", []],
+            ["${U-a b}", ["a", "b"]],
+            ["${E+ a  b }", ["a", "b"]],
+          ]);
+        });
+
+        test("quotes and escapes keep blanks", async () => {
+          await expectFields([
+            ['"${U:-a  b}"', ["a  b"]],
+            ['"pre ${U:-a  b} post"', ["pre a  b post"]],
+            ["${U:-'a b' \"c d\" e\\ f}", ["a b", "c d", "e f"]],
+            ['${U:-a"b c"d e}', ["ab cd", "e"]],
+            ['${U:-a}" "${U:-b}', ["a b"]],
+            ["${U:-a\\ }b", ["a b"]],
+            ["${U:- \\ }", [" "]],
+            ['"${U:-a "b  c" d}"', ["a b  c d"]],
+            ["\"${U:-'a  b'}\"", ["'a  b'"]],
+            ['${S+"$S"}', ["a b"]],
+          ]);
+        });
+
+        test('a "" is an empty argument', async () => {
+          await expectFields([
+            ['${U:-""}', [""]],
+            ["${U:-''}", [""]],
+            ["${U:-''}x", ["x"]],
+            ['${U:-"" b}', ["", "b"]],
+            ['${U:-a "" b}', ["a", "", "b"]],
+            ['${U:-"" ""}', ["", ""]],
+            ['${U:-"" }', [""]],
+            ['${U:-$E ""}', [""]],
+            // Double quotes with nothing but a variable in them too.
+            ['${U:-"$E"}', [""]],
+            ['${U:-a "$E" b}', ["a", "", "b"]],
+            ['${U-"$E$E"}', [""]],
+            ['${U:-"${E}"}', [""]],
+            ['${S:+"$E"}', [""]],
+            ['${E:+"$E"}', []],
+            ['""${U:- a}', ["", "a"]],
+            ['${U:-a }""', ["a", ""]],
+            ['${S:+""}', [""]],
+          ]);
+        });
+
+        test("a form in double quotes that expands to nothing is one empty argument", async () => {
+          const quoted =
+            '"${U:-}" "${U-}" "${E:-}" "${E-x}" "${9:-}" "${U:+x}" "${U+x}" "${E:+x}" "${E+}" "${E=x}" "${E?x}" ' +
+            '"${SHELL_TEST_A:=}" "${SHELL_TEST_B=}" "${U#x}" "${U%%x}" "${10}" "${U:-$U}" "${U:-${U}}" "${U:-$(true)}" ' +
+            '"${U:-""}" ${U:-"$(true)"} "${U:-}"""';
+          await expectFields(quoted.split(" ").map(form => [form, [""]]));
+          // Without the quotes it is no argument.
+          const bare = "${U:-} ${E-x} ${U:+x} ${E+} ${E=x} ${E?x} ${U#x} ${10} ${U:-$U} ${U:-$(true)}";
+          await expectFields(bare.split(" ").map(form => [form, []]));
+        });
+
+        test("the value of a parameter is one argument", async () => {
+          await expectFields([
+            ["${S:-d}", ["a b"]],
+            ["${S:+$S}", ["a b"]],
+            ["${U:-$S}", ["a b"]],
+            ["${U:-x$S y}", ["xa b", "y"]],
+          ]);
+        });
+
+        test("a $(...), a $((...)) and a nested form", async () => {
+          await expectFields([
+            ["${U:-$(echo c d)}", ["c", "d"]],
+            ['"${U:-$(echo "c  d")}"', ["c  d"]],
+            ["${U:-`echo e`}", ["e"]],
+            ["pre${U:-$(echo q r)}post", ["preq", "rpost"]],
+            ["${U:- $(echo s) }post", ["s", "post"]],
+            ["${U:-$((1 + 2)) x}", ["3", "x"]],
+            ["${U:-${V:-z w}}", ["z", "w"]],
+            ["${U:-${V:-${W:-deep}}}", ["deep"]],
+            ["${U:-${E:+no}${V:-yes}}", ["yes"]],
+            ["${U:-${S%b}c}", ["a c"]],
+            ['"${U:-${V:-a  b}}"', ["a  b"]],
+          ]);
+        });
+
+        raw("S=1; echo ${S:-$(touch s1)} ${S:=$(touch s2)} ${S:?$(touch s3)} ${U:+$(touch u1)} ${U:-$(touch used)}.")
+          .ensureTempDir()
+          .stdout("1 1 1 .\n")
+          .doesNotExist("s1")
+          .doesNotExist("s2")
+          .doesNotExist("s3")
+          .doesNotExist("u1")
+          .fileEquals("used", "")
+          .runAsTest("a $(...) runs only when the word is used");
+
+        test("operators and braces are text, and the first } ends the form", async () => {
+          await expectFields([
+            ["${U:-a;b|c&d>e<f(g)#h}", ["a;b|c&d>e<f(g)#h"]],
+            ['"${U:-;}"', [";"]],
+            ["${U:-{a,b}}", ["{a,b}"]],
+            ["${U:-a}b}", ["ab}"]],
+            ['${U:-"}"}', ["}"]],
+            ["${U:-'}'}", ["}"]],
+            ["${U:-a\\}b}", ["a}b"]],
+            ['"${U:-a\\}b}"', ["a}b"]],
+            ['"${U:-"}"}"', ["}"]],
+            // In a form in double quotes a `'` is text.
+            ["\"${U:-'}'}\"", ["''}"]],
+            ["${U:-\\$S}", ["$S"]],
+            ["${U:-a\\\nb}", ["ab"]],
+          ]);
+        });
+
+        test("a tilde that starts the word is the home directory", async () => {
+          await expectFields([
+            ["${U:-~}", ["/home/user"]],
+            ["${U:-~/a}", ["/home/user/a"]],
+            ["a${U:-~}", ["a/home/user"]],
+            ["${S:+~/x}", ["/home/user/x"]],
+            ["${U:-~/bin ~/lib}", ["/home/user/bin", "~/lib"]],
+            ['"${U:-~/a}"', ["~/a"]],
+            ["${U:-a~}", ["a~"]],
+            ["${U:-~abc}", ["~abc"]],
+            ["${U:-~ b}", ["~", "b"]],
+            ['${U:-"~"}', ["~"]],
+            ["${U:-'~/a'}", ["~/a"]],
+            ["${SHELL_TEST_A:=~/x}", ["/home/user/x"]],
+            ["$SHELL_TEST_A", ["/home/user/x"]],
+            ["~/x${U:- ~/y}", ["/home/user/x", "~/y"]],
+            ["~/.cache${HOME:+ force}", ["/home/user/.cache", "force"]],
+          ]);
+        });
+
+        test("a * in a word is text, and a brace group in it is too", async () => {
+          using dir = tempDir("shell-word-glob", { "a.txt": "", "b.txt": "", "src/x.ts": "" });
+          await expectFields(
+            [
+              ["${U:-*.txt}", ["*.txt"]],
+              ['"${U:-*.txt}"', ["*.txt"]],
+              ["${U:-a.*}", ["a.*"]],
+              ["${U:-*}", ["*"]],
+              ["${U:-src/*.ts}", ["src/*.ts"]],
+              ["${U:-$(echo src)/*.ts}", ["src/*.ts"]],
+              ["${U:-*.none}", ["*.none"]],
+              ["${U:-{a,b}", ["{a,b"]],
+              ["${U:-a,b}", ["a,b"]],
+              // Outside the form, in the same argument, they are syntax.
+              ["${U:-a}.*", ["a.txt"]],
+              ["${U:-a b}.*", ["a", "b.txt"]],
+              ["b*${U:-.txt}", ["b.txt"]],
+              ["{a,${U:-b,c}}", ["a", "b,c"]],
+              ["${U:-x}{a,b}", ["xa", "xb"]],
+              ["{a,b}${U:-c}", ["ac", "bc"]],
+              ["${U:-c d}{a,b}", ["c", "da", "db"]],
+              // They expand only in the last argument that the word gives. sh expands them in each one.
+              ["{a,b}${U:-c }", ["{a,b}c"]],
+              ["*.txt${U:- x}", ["*.txt", "x"]],
+              ["*.txt${U:- x}{c,d}", ["*.txt", "xc", "xd"]],
+            ],
+            String(dir),
+          );
+        });
+      });
+
+      test("= and := assign", async () => {
+        await expectRows([
+          ['echo ${A:=one} ${A:=two} $A; B=; echo "[${B=no}]" "[${B:=yes}]" $B', "one one one\n[] [yes] yes\n"],
+          ["echo ${A:=${B:=inner}} $A $B; for i in 1 2; do echo ${C:=$i}; done", "inner inner inner\n1\n1\n"],
+          // The value is the expanded word, as one string.
+          ['S=1; true ${A:=$(echo a)  b$S ${S:+c}}; echo "$A"', "a  b1 c\n"],
+          [
+            'for i in ${A:=a  b} ${B:="c  d"} ${C:=*}; do echo "[$i]"; done; echo "[$A] [$B] [$C]"',
+            "[a  b]\n[c  d]\n[*]\n[a  b] [c  d] [*]\n",
+          ],
+          [
+            '(echo ${A:=sub}); echo $(echo ${B:=subst}) "[$A$B]"; echo ${C:=pipe} | cat; echo "[$C]"',
+            "sub\nsubst []\npipe\n[]\n",
+          ],
+          ["echo ${9:=x}; echo not reached", "", "bun: $9: cannot assign in this way\n", 1],
+        ]);
+      });
+
+      test("? and :? fail with a message", async () => {
+        await expectRows([
+          ["echo ${U?}", "", "bun: U: parameter not set\n", 1],
+          ["E=; echo ${E:?}", "", "bun: E: parameter null or not set\n", 1],
+          ["echo ${9:?}", "", "bun: 9: parameter null or not set\n", 1],
+          ["E=; echo ${U:?need $E U  here}", "", "bun: U: need  U  here\n", 1],
+          ['echo "${U:?need  $(echo that) U}"', "", "bun: U: need  that U\n", 1],
+          ["S=1; E=; echo ${S:?no} ${S?no} [${E?no}] ${U:-${S:?no}} ${S:+${U:-ok}}", "1 1 [] 1 ok\n"],
+        ]);
+      });
+    });
+
+    describe("a failed ${NAME:?word} or a bad substitution", () => {
+      const boom = "bun: U: boom\n";
+
+      test("ends the script", async () => {
+        await expectRows([
+          ["echo a; echo ${U:?boom}; echo b", "a\n", boom, 1],
+          ["echo a\necho ${U:?boom}\necho b", "a\n", boom, 1],
+          ["echo a && echo ${U:?boom} && echo b", "a\n", boom, 1],
+          ["echo ${U:?boom} || echo b; echo c", "", boom, 1],
+          ["true ${U:?boom} ${U:?not this one}", "", boom, 1],
+          ["if [[ ${U:?boom} == x ]]; then echo then; else echo else; fi; echo after", "", boom, 1],
+          ["if true; then echo ${U:?boom}; echo then; else echo else; fi; echo after", "", boom, 1],
+          ["if false; then echo then; else echo ${U:?boom}; echo else; fi; echo after", "", boom, 1],
+          ["while [[ ${U:?boom} == x ]]; do echo body; done; echo after", "", boom, 1],
+          ["until [[ ${U:?boom} == x ]]; do echo body; break; done; echo after", "", boom, 1],
+          ["for i in ${U:?boom} 2; do echo $i; done; echo after", "", boom, 1],
+          ["i=; while [[ $i != 111 ]]; do i=${i}1; echo $i; echo ${U:?boom}; done; echo after", "1\n", boom, 1],
+          ["i=; until [[ $i == 111 ]]; do i=${i}1; echo $i; echo ${U:?boom}; done; echo after", "1\n", boom, 1],
+          ["for i in 1 2 3; do echo $i; echo ${U:?boom}; done; echo after", "1\n", boom, 1],
+          [
+            "for i in 1 2; do for j in a b; do echo $i$j; echo ${U:?boom}; done; echo inner; done; echo after",
+            "1a\n",
+            boom,
+            1,
+          ],
+          ["D=${U:?boom}; echo rm -rf $D/*", "", boom, 1],
+          ["D=${U:?boom} echo cmd; echo after", "", boom, 1],
+          ["A=1 B=${U:?boom} C=2; echo $A-$C", "", boom, 1],
+          ["export D=${U:?boom}; echo after", "", boom, 1],
+          ["${U:?boom} arg; echo after", "", boom, 1],
+          ["echo ${U:-x${U:?boom}} after; echo after", "", boom, 1],
+          ["echo $(( ${U:?boom} + 1 )); echo after", "", boom, 1],
+          // Also when the message does not expand.
+          ["echo ${U:?$((1/0))}; echo after", "", 'bun: 1/0: division by 0 (error token is "0")\n', 1],
+          ['D=${U:?$((1/0))}; echo "[$D]" after', "", 'bun: 1/0: division by 0 (error token is "0")\n', 1],
+          ["echo a && echo ${X/a/b} || echo or; echo after", "a\n", "bun: ${X/a/b}: bad substitution\n", 1],
+          ["for i in 1 2; do echo $i ${X:1:2}; done; echo after", "", "bun: ${X:1:2}: bad substitution\n", 1],
+          ['V="${X^^}"; echo after', "", "bun: ${X^^}: bad substitution\n", 1],
+        ]);
+      });
+
+      raw("echo hi > ${U:?boom}.txt; echo after")
+        .ensureTempDir()
+        .exitCode(1)
+        .stderr(boom)
+        .doesNotExist(".txt")
+        .runAsTest("in a redirect target");
+
+      test("every form that Bun Shell does not have is a bad substitution", async () => {
+        const forms =
+          "${} ${X/a/b} ${X:1:2} ${X^^} ${X,,} ${!X} ${#} ${?} ${@} ${X[0]} ${X@Q} ${1x} ${X:} ${#X:-y} ${X:#a} ${X:%%a}";
+        await expectRows(
+          [...forms.split(" "), "${X/$(echo a)/b}"].map(form => [
+            `echo ${form}; echo not reached`,
+            "",
+            `bun: ${form}: bad substitution\n`,
+            1,
+          ]),
+        );
+      });
+
+      test("ends only its subshell, command substitution, pipeline member or job", async () => {
+        const x = "bun: U: x\n";
+        await expectRows([
+          ["echo a; (echo ${U:?x}; echo not); echo b", "a\nb\n", x],
+          ['X=$(echo ${U:?x}; echo not); echo "[$X]"', "[]\n", x],
+          ["echo ${U:?x} | cat; echo after", "after\n", x],
+          ["echo a | cat ${U:?x}; echo after", "after\n", x],
+          ["(echo in; echo ${U:?x}; echo not) | cat; echo after", "in\nafter\n", x],
+          ["for i in 1 2; do (echo ${U:?x}); echo $i; done", "1\n2\n", x + x],
+          ["if (echo ${U:?x}); then echo then; else echo else; fi", "else\n", x],
+          ["echo ${U:?x} & wait; echo after", "after\n", x],
+          ["echo $(echo ${X^^}; echo not) after", "after\n", "bun: ${X^^}: bad substitution\n"],
+          // Its status there is 1.
+          ["(echo ${U:?x})", "", x, 1],
+          ["true | echo ${U:?x}", "", x, 1],
+        ]);
+      });
+
+      test("is not read in a command that does not run", async () => {
+        await expectRows([
+          ["false && echo ${X^^}; echo after", "after\n"],
+          ["true || echo ${U:?x}; echo after", "after\n"],
+          ["if false; then echo ${U:?x}; fi; echo after", "after\n"],
+          ["S=1; echo ${S:-${U:?x}} ${U:+${X^^}} after", "1 after\n"],
+          // Nor in a command that fails at a word in front of it.
+          ["echo *.nomatch ${U:?x}; echo after", "after\n", "bun: no matches found: *.nomatch\n"],
+          // Nor in the pattern for a parameter that has nothing to take a part of.
+          ["E=; echo [${U#${V:?x}}] [${E%${X^^}}] [${U%$(echo x 1>&2)}]; echo after", "[] [] []\nafter\n"],
+        ]);
+      });
+
+      test("rejects with a ShellError, and a template that is not awaited runs nothing", async () => {
+        const guarded = { raw: "echo ${U:?boom}; echo b" };
+        const error = await $`echo a; ${guarded}`
+          .quiet()
+          .throws(true)
+          .catch(error => error);
+        expect(error).toBeInstanceOf($.ShellError);
+        expect({ exitCode: error.exitCode, stdout: error.stdout.toString(), stderr: error.stderr.toString() }).toEqual({
+          exitCode: 1,
+          stdout: "a\n",
+          stderr: boom,
+        });
+
+        using dir = tempDir("shell-param-not-awaited", {});
+        $`echo ran > ran.txt; ${guarded}`.cwd(String(dir));
+        // Another script has run to its end, and this one has not started.
+        await $`true`;
+        expect(await Bun.file(join(String(dir), "ran.txt")).exists()).toBe(false);
+      });
+    });
+
+    test("a ${ that no } ends is an error when the template is read, and nothing of the script runs", () => {
+      const scripts = ["echo ${U:-x", "echo ${U", "echo ${", 'echo "${U:-x"', "echo ${U:-'}'", "echo ${U:-\\}"];
+      scripts.push("echo ${#U", "echo ${U%x", "echo ${X/a/b", "echo ${U:-${V:-x}", "echo ran; true ${U:?");
+      for (const script of scripts) {
+        expect(() => void $`${{ raw: script }}`).toThrow("Unclosed parameter expansion");
+      }
+    });
+
+    test("forms nest to the depth of $(...)", async () => {
+      const repeat = (text: string, count: number) => Buffer.alloc(text.length * count, text).toString();
+      const nested = (depth: number) => ({ raw: repeat("${U:-", depth) + "x" + repeat("}", depth) });
+      // A form counts as one level of $(...).
+      const inSubst = (depth: number) => ({ raw: repeat("$(echo ", depth) + "${U:-x}" + repeat(")", depth) });
+      expect(await $`echo ${nested(128)} ${inSubst(127)}`.text()).toBe("x x\n");
+      expect(() => void $`echo ${nested(129)}`).toThrow(/depth ?exceeded/i);
+      expect(() => void $`echo ${inSubst(128)}`).toThrow(/depth ?exceeded/i);
+    });
+
+    test("a form in a script with text that is not ASCII", async () => {
+      await expectRows([
+        ['S=é; echo ${S:-ü} ${U:-ü ö} "${U:-ü ö}" é${U:+ü}é${S:+ü}é ${#S}', "é ü ö ü ö ééüé 1\n"],
+        ['for i in ${U:-ü ö} "${U:-ü  ö}" ${U:-"ü }"}é; do echo "[$i]"; done', "[ü]\n[ö]\n[ü  ö]\n[ü }é]\n"],
+        ['X=日本語.txt; echo ${X%.*} ${X#日} ${X##*本} "${X%語*}" ${#X}', "日本語 本語.txt 語.txt 日本 7\n"],
+        ['echo ${A:=é ü}; echo "[$A]"', "é ü\n[é ü]\n"],
+        ["echo é ${U:?ünset é}; echo after", "", "bun: U: ünset é\n", 1],
+        ["echo é ${X/é/ü}; echo after", "", "bun: ${X/é/ü}: bad substitution\n", 1],
+        // The form is the end of the script.
+        ["echo é ${X^^}", "", "bun: ${X^^}: bad substitution\n", 1],
+        ["echo ${é}", "", "bun: ${é}: bad substitution\n", 1],
+      ]);
+      expect(() => void $`${{ raw: "echo é ${U:-ü" }}`).toThrow("Unclosed parameter expansion");
+    });
+
+    test("a form reads an environment set with .env()", async () => {
+      const forms =
+        '${FOO} ${FOO:-none} ${BAR:-none} ${FOO:+set} ${#FOO} ${FOO%r} "[${A:-d}] [${A-d}] [${A:+s}] [${A+s}]"';
+      expect(await run("echo " + forms, { ...bunEnv, FOO: "bar", A: "" })).toEqual({
+        stdout: "bar bar none set 3 ba [d] [] [] [s]\n",
+        stderr: "",
+        exitCode: 0,
+      });
+      // A shell variable is read before the environment.
+      expect(await run("FOO=shell; echo ${FOO:-none} ${#FOO}", { ...bunEnv, FOO: "environment" })).toEqual({
+        stdout: "shell 5\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    // `$` reads the raw template, so an escaped `${` is text.
+    test("an escaped ${ in a template literal is text", async () => {
+      const { stdout, stderr, exitCode } =
+        await $`FOO=bar; echo \${FOO} \${FOO:-d} "\${NONE:?}" ${{ raw: "${FOO:-d} ${NONE:-d}" }}`.quiet();
+      expect(stderr.toString()).toBe("");
+      expect(stdout.toString()).toBe("${FOO} ${FOO:-d} ${NONE:?} bar d\n");
+      expect(exitCode).toBe(0);
     });
   });
 

@@ -79,6 +79,61 @@ describe("bun exec", () => {
     .stdout('hi "there bud"\n')
     .runAsTest("it works2");
 
+  // The scripts read NONE as not set.
+  const paramEnv = { ...bunEnv, NONE: undefined };
+
+  TestBuilder.command`${BUN} exec ${'FOO=bar.tar.gz; echo ${FOO} "${FOO}" ${FOO}baz ${#FOO} ${FOO%.*} ${FOO##*.}'}`
+    .env(paramEnv)
+    .stdout("bar.tar.gz bar.tar.gz bar.tar.gzbaz 10 bar.tar gz\n")
+    .runAsTest("expands ${NAME}, ${#NAME} and the trims");
+
+  TestBuilder.command`${BUN} exec ${'FOO=bar; echo ${FOO:-none} ${NONE:-"a  b"} ${FOO:+set}; echo ${NONE:=made} $NONE'}`
+    .env(paramEnv)
+    .stdout("bar a  b set\nmade made\n")
+    .runAsTest("expands ${NAME<op>word}");
+
+  TestBuilder.command`${BUN} exec ${'echo before; true "${NONE:?need NONE}" && echo RAN; echo after'}`
+    .env(paramEnv)
+    .stdout("before\n")
+    .stderr("bun: NONE: need NONE\n")
+    .exitCode(1)
+    .runAsTest("${NAME:?word} ends the script when NAME is not set");
+
+  TestBuilder.command`${BUN} exec ${"ENV=${NONE:?} echo cmd; echo after"}`
+    .env(paramEnv)
+    .stderr("bun: NONE: parameter null or not set\n")
+    .exitCode(1)
+    .runAsTest("${NAME:?} in an assignment before a command");
+
+  TestBuilder.command`${BUN} exec ${"echo before; echo ${FOO/a/b}; echo after"}`
+    .env(paramEnv)
+    .stdout("before\n")
+    .stderr("bun: ${FOO/a/b}: bad substitution\n")
+    .exitCode(1)
+    .runAsTest("a form that Bun's shell does not have is a bad substitution");
+
+  // The name of the script in the error is `[eval]` in the working directory.
+  TestBuilder.command`${BUN} exec ${"echo before; echo ${NONE:-a"}`
+    .env(paramEnv)
+    .stderr(stderr =>
+      expect(stderr).toMatch(/^error: Failed to run script .*\[eval\]: Unclosed parameter expansion\n$/),
+    )
+    .exitCode(1)
+    .runAsTest("nothing of a script with a ${ and no } runs");
+
+  TestBuilder.command`${BUN} script.sh`
+    .file("script.sh", "ENV=${NONE:?need NONE}\necho after\n")
+    .env(paramEnv)
+    .stderr("bun: NONE: need NONE\n")
+    .exitCode(1)
+    .runAsTest("${NAME:?word} in an assignment in a .sh file");
+
+  TestBuilder.command`${BUN} script.sh`
+    .file("script.sh", 'FOO=bär\necho ${FOO} "${FOO}" ${FOO}baz ${NONE:-é ${FOO:+ü}} ${#FOO} ${FOO%r} ${FOO#*ä}\n')
+    .env(paramEnv)
+    .stdout("bär bär bärbaz é ü 3 bä r\n")
+    .runAsTest("expands ${NAME} and ${NAME<op>word} in a .sh file");
+
   TestBuilder.command`${BUN} exec ${"cat filename"}`
     .file(
       "filename",
