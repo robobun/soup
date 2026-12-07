@@ -220,6 +220,17 @@ describe("yield", async () => {
       );
     });
 
+    // The word of a `${NAME<op>word}` expands only when it is used. S is set, so its word, which would throw
+    // another error, never runs. The word of `:-` goes on with the argument of its form, the word of `:=` is a
+    // string of its own.
+    for (const op of [":-", ":="]) {
+      test.concurrent(`in a $(...) in the word of a \${NAME${op}word}`, async () => {
+        const unused = '${{ raw: "${S:-$(" }}${bun} --version > ${new Response("r")}${{ raw: ";)}" }}';
+        const used = `\${{ raw: "\${SHELL_TEST_UNSET${op}a $(echo x > " }}\${new Blob(["x"])}\${{ raw: "; echo y) b}" }}`;
+        await expectRejection(`$\`S=1; echo ${unused} ${used}; echo no\`.quiet().nothrow()`, builtin);
+      });
+    }
+
     // This one always rejected (the error comes straight out of `.run()`), but
     // the interpreter was never finished and kept the event loop alive forever.
     test.concurrent("first command, and the process still exits", async () => {

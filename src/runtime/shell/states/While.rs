@@ -146,6 +146,14 @@ impl<'a> While<'a> {
             me.body_exit_code = exit_code;
         }
 
+        if let Some(LoopJump {
+            kind: LoopJumpKind::Stop(status),
+            ..
+        }) = interp.envs[me.base.shell].loop_jump
+        {
+            // Not for a loop: it stays, for what is around this one.
+            return Self::finish(interp, this, status);
+        }
         if let Some(LoopJump { kind, levels }) = interp.envs[me.base.shell].loop_jump.take() {
             // bash: a condition that ends the loop anyway uses the jump up, whichever it is.
             let cond_ends_loop = in_cond && (exit_code == 0) == me.node.until;
