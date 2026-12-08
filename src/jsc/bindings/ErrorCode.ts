@@ -398,5 +398,6 @@ const errors: ErrorCodeMapping = [
   ["ERR_REQUIRE_ASYNC_MODULE", TypeError],
   ["ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION", Error],
   ["ERR_SINGLE_EXECUTABLE_APPLICATION_ASSET_NOT_FOUND", Error],
+  ["ERR_INTEGRITY_CHECK_FAILED", TypeError],
 ];
 export default errors;
