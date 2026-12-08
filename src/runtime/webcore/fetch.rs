@@ -43,6 +43,9 @@ pub(crate) use self::fetch_session::FetchSession;
 pub(crate) mod request_init;
 use self::request_init::{HeadersInit, InitSources, flag};
 
+#[path = "fetch/sri.rs"]
+pub(crate) mod sri;
+
 #[path = "fetch/proxy_testing.rs"]
 pub(crate) mod proxy_testing;
 
@@ -151,8 +154,13 @@ fn s3_credentials_for_fetch(global_this: &JSGlobalObject) -> bun_s3_signing::S3C
 // dataURLResponse
 // ──────────────────────────────────────────────────────────────────────────
 
-/// `url` is the serialized URL without its fragment.
-fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<JSValue> {
+/// `url` is the serialized URL without its fragment. `refusal` gets the decoded body, and returns what rejects the
+/// fetch.
+fn data_url_response(
+    url: BunString,
+    global_this: &JSGlobalObject,
+    refusal: impl FnOnce(&[u8]) -> Option<JSValue>,
+) -> JsResult<JSValue> {
     let Some(FetchDataURL { mime_type, body }) = DataURL::process_for_fetch(url.to_utf8().slice())
     else {
         let err = global_this.to_type_error(
@@ -161,6 +169,9 @@ fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<J
         );
         return Ok(JSPromise::rejected_promise(global_this, err).to_js());
     };
+    if let Some(err) = refusal(&body) {
+        return Ok(JSPromise::rejected_promise(global_this, err).to_js());
+    }
 
     // Set `Content-Type` now. The lazy copy from the body's Blob is lost once the body is consumed.
     let headers = HeadersRef::create_empty();
@@ -193,9 +204,155 @@ fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<J
     ))
 }
 
+/// [`data_url_response`] for a fetch with `integrity`: the decoded body has to be what the metadata allows.
+#[cold]
+fn checked_data_url_response(
+    url: BunString,
+    global_this: &JSGlobalObject,
+    integrity: &sri::Metadata,
+) -> JsResult<JSValue> {
+    data_url_response(url, global_this, |body| {
+        let failure = integrity.check(body).err()?;
+        // Without the URL: it is the body that was refused.
+        Some(failure.to_js(global_this, &BunString::EMPTY))
+    })
+}
+
 /// `fetch()` rejects with a `TypeError` that keeps the system error's `code`, `syscall` and `path`.
 fn system_type_error(err: &bun_sys::Error, global_this: &JSGlobalObject) -> JSValue {
     jsc::SystemError::from(err.to_system_error()).to_type_error_instance(global_this)
+}
+
+/// The Response of a fetch of a `blob:` or `file:` URL.
+fn blob_response(global_this: &JSGlobalObject, blob: Blob, url: BunString) -> JSValue {
+    let response = RefPtr::new(Response::init(
+        response::Init {
+            status_code: 200,
+            ..Default::default()
+        },
+        Body::new(BodyValue::Blob(blob)),
+        url,
+        false,
+    ));
+    response.to_js(global_this)
+}
+
+/// The promise of a fetch of a `blob:` or `file:` URL with `integrity`. Bytes that are in memory are checked in the
+/// call. A file is read first, and the bytes that were checked become the body.
+fn checked_blob_response(
+    cx: &jsc::JsThread<'_>,
+    integrity: Box<sri::Metadata>,
+    blob: Blob,
+    url: BunString,
+    signal: Option<AbortSignalRef>,
+) -> JsResult<JSValue> {
+    let global_this = cx.global();
+    let rejected = |err: JSValue| Ok(JSPromise::rejected_promise(global_this, err).to_js());
+    let is_in_memory = !(blob.needs_to_read_file() || blob.is_s3());
+    if is_in_memory || !integrity.hashes_body() {
+        return match integrity.check(blob.shared_view()) {
+            Ok(()) => Ok(JSPromise::resolved_promise_value(
+                global_this,
+                blob_response(global_this, blob, url),
+            )),
+            Err(failure) => rejected(failure.to_js(global_this, &url)),
+        };
+    }
+    // A pipe and a device have no end to check at, and the download of an S3 object is not one that a signal
+    // stops: `fetch("s3://...")` is.
+    if !is_regular_file(&blob) {
+        return rejected(sri::Failure::Unsupported.to_js(global_this, &url));
+    }
+    if let Some(reason) = signal
+        .as_ref()
+        .and_then(|signal| abort_reason(signal, global_this))
+    {
+        return rejected(reason);
+    }
+
+    let promise = jsc::JSPromiseStrong::init(global_this);
+    let promise_value = promise.value();
+    let read = Box::new(CheckedBlobRead {
+        integrity,
+        promise,
+        global: jsc::GlobalRef::from(global_this),
+        url,
+        content_type: blob.content_type.get().clone(),
+        content_type_was_set: blob.content_type_was_set.get(),
+        signal,
+    });
+    blob.read_bytes_to_handler(read, cx)?;
+    Ok(promise_value)
+}
+
+/// What an aborted `signal` rejects with.
+fn abort_reason(signal: &AbortSignalRef, global_this: &JSGlobalObject) -> Option<JSValue> {
+    use jsc::AbortReason;
+    use jsc::{CommonAbortReason, CommonAbortReasonExt as _};
+    Some(match signal.reason_if_aborted(global_this)? {
+        AbortReason::Common(reason) => reason.to_js(global_this),
+        // The signal holds its reason weakly.
+        AbortReason::Js(reason) if reason.is_undefined() => {
+            CommonAbortReason::UserAbort.to_js(global_this)
+        }
+        AbortReason::Js(reason) => reason,
+    })
+}
+
+/// Whether `blob` is a file that a read comes to the end of.
+fn is_regular_file(blob: &Blob) -> bool {
+    let Some(blob::store::Data::File(file)) = blob.store().map(|store| &store.data) else {
+        return false;
+    };
+    // `stat`, not `open`: opening a FIFO blocks until it has a writer.
+    let stat = match &file.pathlike {
+        PathOrFileDescriptor::Fd(fd) => bun_sys::fstat(*fd),
+        PathOrFileDescriptor::Path(path) => {
+            bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))
+        }
+    };
+    match stat {
+        Ok(stat) => bun_sys::S::ISREG(stat.st_mode as u32),
+        // The read fails too, and it has the error to report.
+        Err(_) => true,
+    }
+}
+
+/// The read of [`checked_blob_response`].
+struct CheckedBlobRead {
+    integrity: Box<sri::Metadata>,
+    promise: jsc::JSPromiseStrong,
+    global: jsc::GlobalRef,
+    url: BunString,
+    content_type: BlobContentType,
+    content_type_was_set: bool,
+    signal: Option<AbortSignalRef>,
+}
+
+impl blob::ReadBytesHandler for CheckedBlobRead {
+    fn on_read_bytes(mut self: Box<Self>, result: blob::ReadBytesResult) -> JsResult<()> {
+        let global_this = &*self.global;
+        let aborted = (self.signal.as_ref()).and_then(|signal| abort_reason(signal, global_this));
+        if let Some(reason) = aborted {
+            return self.promise.reject(global_this, Ok(reason));
+        }
+        let bytes = match result {
+            blob::ReadBytesResult::Ok(bytes) => bytes,
+            blob::ReadBytesResult::Err(err) => {
+                let err = err.to_type_error_instance(global_this);
+                return self.promise.reject_with_async_stack(global_this, Ok(err));
+            }
+        };
+        if let Err(failure) = self.integrity.check(&bytes) {
+            let err = failure.to_js(global_this, &self.url);
+            return self.promise.reject_with_async_stack(global_this, Ok(err));
+        }
+        let body = Blob::init(bytes, global_this);
+        body.content_type.set(self.content_type);
+        body.content_type_was_set.set(self.content_type_was_set);
+        let response = blob_response(global_this, body, self.url);
+        self.promise.resolve(global_this, response)
+    }
 }
 
 /// A pipe or a socket that no `slice()` bounds. It can be slow to end, or never end.
@@ -355,6 +512,21 @@ pub(crate) fn session_fetch(
     )
 }
 
+/// What `fetch()` returns when an exit of `fetch_unchecked` did not take the metadata: `promise` if it is
+/// rejected, and a rejection in its place if it is not.
+#[cold]
+fn refuse_unchecked(global_this: &JSGlobalObject, promise: JSValue) -> JSValue {
+    let Some(unchecked) = promise.as_any_promise() else {
+        return promise;
+    };
+    if unchecked.status() == jsc::js_promise::Status::Rejected {
+        return promise;
+    }
+    unchecked.set_handled(global_this.vm());
+    let err = sri::Failure::Unsupported.to_js(global_this, &BunString::EMPTY);
+    JSPromise::rejected_promise(global_this, err).to_js()
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // URLType
 // ──────────────────────────────────────────────────────────────────────────
@@ -384,6 +556,38 @@ fn reject_before_send(
     Ok(JSPromise::rejected_promise(global_this, reason).to_js())
 }
 
+/// The `integrity` member, parsed. It is a DOMString: every value but undefined is a string, and "" asks for no
+/// check. A Request that is `input` gives what it stores, whatever its properties are: a getter of the program
+/// must not be what turns a check off.
+#[inline(never)]
+fn integrity_member(
+    global_this: &JSGlobalObject,
+    sources: &InitSources<'_>,
+) -> JsResult<Option<Box<sri::Metadata>>> {
+    let member = |object: JSValue| -> JsResult<Option<BunString>> {
+        let key = jsc::CommonString::FetchOptionIntegrity;
+        match object.get_common_string(global_this, key)? {
+            Some(value) => BunString::from_js(value, global_this).map(Some),
+            None => Ok(None),
+        }
+    };
+    if let Some(init) = sources.init
+        && let Some(metadata) = member(init)?
+    {
+        return Ok(sri::Metadata::from_string(&metadata));
+    }
+    if let Some(request) = sources.request {
+        return Ok(request.integrity().and_then(sri::Metadata::from_string));
+    }
+    let Some(object) = sources.object else {
+        return Ok(None);
+    };
+    Ok(match object.as_class_ref::<Request>() {
+        Some(request) => request.integrity().and_then(sri::Metadata::from_string),
+        None => member(object)?.and_then(|metadata| sri::Metadata::from_string(&metadata)),
+    })
+}
+
 /// Shared implementation of fetch
 fn fetch_impl(
     ctx: &JSGlobalObject,
@@ -391,6 +595,26 @@ fn fetch_impl(
     options: JSValue,
     // `session.fetch()`: the session, which a `session` in the init does not replace.
     bound_session: Option<JSValue>,
+) -> JsResult<JSValue> {
+    // The exit of `fetch_unchecked` that checks the body, or that hands the metadata to the tasklet, takes it. No
+    // other exit gives out a promise for a body that nothing checks.
+    let mut unchecked: Option<Box<sri::Metadata>> = None;
+    let promise = fetch_unchecked(ctx, first_arg, options, bound_session, &mut unchecked)?;
+    if unchecked.is_none() {
+        return Ok(promise);
+    }
+    Ok(refuse_unchecked(ctx, promise))
+}
+
+/// [`fetch_impl`] without its last step. Inline, so that the two are one frame.
+#[inline(always)]
+fn fetch_unchecked(
+    ctx: &JSGlobalObject,
+    first_arg: JSValue,
+    options: JSValue,
+    bound_session: Option<JSValue>,
+    // Set once, from the `integrity` member.
+    integrity: &mut Option<Box<sri::Metadata>>,
 ) -> JsResult<JSValue> {
     let context = ctx.bun_vm().context_of_caller();
     // What script of a disposed `Bun.ModuleGraph` starts does not start, and reports nothing: no
@@ -502,8 +726,24 @@ fn fetch_impl(
         return Ok(JSPromise::rejected_promise(global_this, err).to_js());
     }
 
+    let sources = InitSources {
+        init: options_object,
+        request,
+        object: request_init_object,
+    };
+
+    // "integrity" is read in front of the exit for `data:` URLs, which reads no other member.
+    if options_object.is_some() || request_init_object.is_some() {
+        *integrity = integrity_member(global_this, &sources)?;
+    } else if let Some(stored) = request.and_then(Request::integrity) {
+        *integrity = sri::Metadata::from_string(stored);
+    }
+
     if href.starts_with_ascii(b"data:") {
-        return data_url_response(href, global_this);
+        return match integrity.take() {
+            None => data_url_response(href, global_this, |_| None),
+            Some(integrity) => checked_data_url_response(href, global_this, &integrity),
+        };
     }
 
     // Move the href into `url_proxy_buffer` and re-parse `url` to borrow it.
@@ -520,12 +760,6 @@ fn fetch_impl(
     }
 
     // **Start with the harmless ones.**
-
-    let sources = InitSources {
-        init: options_object,
-        request,
-        object: request_init_object,
-    };
 
     // "method"
     let mut method: OwnedMethod = sources
@@ -1024,19 +1258,18 @@ fn fetch_impl(
             break 'blob file_blob;
         };
 
-        let response = RefPtr::new(Response::init(
-            response::Init {
-                status_code: 200,
-                ..Default::default()
-            },
-            Body::new(BodyValue::Blob(blob_to_use)),
-            url_string,
-            false,
-        ));
-
+        if let Some(integrity) = integrity.take() {
+            return checked_blob_response(
+                &global_this.js_thread(context),
+                integrity,
+                blob_to_use,
+                url_string,
+                signal,
+            );
+        }
         return Ok(JSPromise::resolved_promise_value(
             global_this,
-            response.to_js(global_this),
+            blob_response(global_this, blob_to_use, url_string),
         ));
     }
 
@@ -1072,6 +1305,13 @@ fn fetch_impl(
             let reason = sig.js_reason(global_this);
             return reject_before_send(global_this, &body, reason);
         }
+    }
+
+    // An upgraded connection is the body, and it has no end to check at.
+    if upgraded_connection && integrity.is_some() {
+        let url = BunString::clone_utf8(&url.href_without_userinfo());
+        let err = sri::Failure::Unsupported.to_js(global_this, &url);
+        return reject_before_send(global_this, &body, err);
     }
 
     if headers.is_none() && body.has_content_type_from_user() {
@@ -1348,6 +1588,12 @@ fn fetch_impl(
                 )
                 .to_js());
             }
+            // The Response of a stream upload is made here, not from the body of an HTTP response.
+            if integrity.is_some() {
+                let url = BunString::clone_utf8(&url.href_without_userinfo());
+                let err = sri::Failure::Unsupported.to_js(global_this, &url);
+                return reject_before_send(global_this, &body, err);
+            }
             let promise = jsc::JSPromiseStrong::init(global_this);
             let promise_value = promise.value();
 
@@ -1544,6 +1790,7 @@ fn fetch_impl(
         bypass_pool,
         fetch_session: session_hold,
         session_check_server_identity,
+        integrity: integrity.take(),
     };
 
     FetchTasklet::queue(

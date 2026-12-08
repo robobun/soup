@@ -49,7 +49,7 @@ export const Request = b.class({
     destination: getter,
     formData: body.formData,
     headers,
-    integrity: getter,
+    integrity: { ...getter, ...js },
     json: body.json,
     method: getter,
     mode: getter,

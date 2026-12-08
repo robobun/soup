@@ -398,3 +398,15 @@ if (typeof process !== "undefined") {
   const request: Request = new Request("https://example.com").clone();
   request.textStream();
 }
+
+// `integrity` is checked against the response body, and a Request keeps it
+{
+  const integrity = "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=";
+  fetch("data:text/plain,hello", { integrity });
+  Bun.fetch("data:text/plain,hello", { integrity, proxy: false });
+  const request = new Request("https://example.com", { integrity });
+  const kept: string = request.integrity;
+  fetch(request, { integrity: kept });
+  // @ts-expect-error a list of digests in one string
+  fetch("https://example.com", { integrity: [integrity] });
+}

@@ -16841,6 +16841,427 @@ Files: `src/shell_parser/parse.rs`, `src/shell_parser/pattern.rs` (new),
 `test/js/bun/shell/fixtures/positionals3.bun.sh`, `test/js/bun/shell/fixtures/positionals4.bun.sh`,
 `test/cli/run/run-shell.test.ts`.
 
+### 2026-12-08: `integrity` for `fetch()`, a response body that is checked against a digest before the promise resolves
+
+`fetch(url, { integrity: "sha384-..." })` is how a program pins what it downloads: a script from
+a CDN, a model file, an installer, a WebAssembly module. The Fetch standard and Subresource
+Integrity say that the promise rejects when the body does not have the digest, and Node.js does
+that. Bun read nothing: the option was never looked at, a body with another digest reached the
+caller, and `new Request(url, { integrity }).integrity` was `""`. A security option that does
+nothing and says nothing is worse than one that does not exist, because the code that passes it
+looks checked. oven-sh/bun#5650 reports it since September 2023. The docs of Bun had one line for
+it, "The `integrity` option is ignored", which this commit removes. Now:
+
+```ts
+// The promise resolves only when the whole body has the digest
+const response = await fetch("https://cdn.example.com/lib.js", {
+  integrity:
+    "sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC",
+});
+const code = await response.text(); // the bytes that were checked
+
+// Another body: no Response, and a TypeError with the digest that arrived
+try {
+  await fetch("https://cdn.example.com/lib.js", {
+    integrity: "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+  });
+} catch (error) {
+  error.code; // "ERR_INTEGRITY_CHECK_FAILED"
+  error.message; // Integrity check failed: the response body has the digest "sha256-...", which is not in the 'integrity' option
+}
+
+// A Request keeps it, and fetch() reads it from there
+const request = new Request("https://cdn.example.com/lib.js", {
+  integrity: "sha256-...",
+});
+request.integrity; // "sha256-..."
+await fetch(request);
+
+// The value for a file that you trust
+const integrity =
+  "sha384-" +
+  new Bun.CryptoHasher("sha384")
+    .update(await Bun.file("lib.js").bytes())
+    .digest("base64");
+```
+
+This bot has sent the feature to upstream twice (oven-sh/bun#32815 and oven-sh/bun#45561), and
+the getter once more in oven-sh/bun#30127. The sweep for stale pull requests closed all three
+and no person reviewed one. A maintainer did name them: the comment of oven-sh/bun#46528, which
+took hundreds of fetch pull requests in four days ago, lists #45561 and #30127 under "Left for a
+maintainer to decide". So this is not a refusal and not a yes. It is a decision that is open,
+and the three questions are at the end of this entry. #45561 passed CI on its base. It does not
+apply to `main` any more: `fetch_impl`, the
+`Request` constructor and the settle path of `FetchTasklet` were rewritten since, and 38 of its
+58 hunks fail. This commit has its parser (`fetch/sri.rs`), its test matrix and its copy of the
+Web Platform Test. The rest is written again on today's `main`, after a review of the design
+that looked at six places for the check and kept the layer of #45561. It changed four things,
+which are below: a file is read and checked and not refused, a long body is hashed off the JS
+thread, the error is a plain `TypeError` with a code, and a `Request` that is the input always
+gives what it stores.
+
+What it is:
+
+- `integrity` is a list of `sha256-`, `sha384-` and `sha512-` digests in base64 or base64url,
+  with or without padding, separated by ASCII whitespace. The name of the algorithm is read in
+  any letter case, and `?options` behind a digest are ignored. When the list names more than one
+  algorithm, only the digests of the strongest one count, and the body has to have one of them.
+  That is the grammar of the standard and of WebKit.
+- A value that names none of the three algorithms (`md5-...`, or no algorithm at all) checks no
+  digest, as the standard says. A value that names one and has no digest that can be one
+  (`sha256-!!!`, `sha256-`) matches no body: the caller asked for a check, and a typo must not
+  turn it off. Node.js does the same (undici, since CVE-2024-30261). Browsers and the parser
+  rows of the Web Platform Test skip such a token, so there Bun is stricter than a browser, and
+  the docs say so.
+- With a value that is not the empty string, `fetch()` does not settle when the head of the
+  response arrives. It takes the whole body, and resolves with a `Response` that has these bytes,
+  or rejects. No `Response` exists for a body that was not checked, so no `then` of the program
+  can see one.
+- The digest is of the bytes that the caller gets: decoded when the response has a
+  `Content-Encoding`, raw with `decompress: false`, and of the last response when a redirect is
+  followed.
+- A response without a body (a `HEAD` request, and the statuses 204, 205 and 304) rejects, as
+  the standard says: there is nothing that can have the digest. It rejects when the head
+  arrives, also when the server frames content that such a response must not have.
+- A failure after the head (a connection that closes in the middle, a gzip stream that does not
+  decode, an abort) rejects `fetch()` itself. Without `integrity` such a failure rejects the read
+  of the body, because the promise is resolved by then.
+- The error is a `TypeError` with the code `ERR_INTEGRITY_CHECK_FAILED` and the URL of the
+  response, without its user and password, in `path`. A `data:` URL is not in `path`: it is the
+  body that was refused. The error has no `errno`: the request did not fail. So the `node-fetch` that Bun has built in, which makes a `FetchError` of every error with
+  an `errno`, passes it on as it is.
+- Every route to a server has the check, because all of them end in the same tasklet: HTTP/1.1,
+  HTTP/2, HTTP/3, TLS with `checkServerIdentity`, a unix socket, a proxy, an `s3:` URL, a
+  `Bun.FetchSession`. So have `Bun.fetch`, and `undici`, `node-fetch`, `isomorphic-fetch` and
+  `@vercel/fetch`, which are this `fetch()` in Bun.
+- `data:` URLs and `blob:` URLs of a `Blob` in memory are checked in the call, and the promise
+  is settled when `fetch()` returns, as it is without `integrity`.
+- A `file:` URL, and a `blob:` URL of a `Bun.file()`, are read into memory and then checked. The
+  `Response` has the bytes that were checked, and not the file: what the file has a moment later
+  does not matter. #45561 refused these requests.
+- A request that cannot be checked rejects before anything is sent: one that upgrades the
+  connection (the connection is the body, and it has no end), an upload of a stream to `s3:`
+  (its `Response` is made by Bun and is not the body of an HTTP response), a `file:` URL of a
+  pipe or a device, and a `blob:` URL of an S3 file (its download is not one that a signal
+  stops, and the `s3:` URL of the same object is checked).
+- `Request.prototype.integrity` returns the string as it was given. `new Request(request)`,
+  `new Request(request, init)` and `clone()` keep it, and the `integrity` of an init replaces
+  it. `""` in an init takes the check away.
+- `fetch(request)` and `new Request(request)` take the `integrity` that the `Request` stores,
+  also for a subclass of `Request` and for a `Request` with properties of its own. A getter of
+  the program does not turn a security check off, and it is not called. An init is a
+  dictionary, and there a `Request` is read like every other object.
+
+How it is built:
+
+- `fetch_impl` (`src/runtime/webcore/fetch.rs`) reads the member once, right behind the URL and
+  in front of the exit for `data:` URLs, which reads no other member. `fetch/sri.rs` parses it
+  there: a `Box` with the strongest algorithm and its digests, or nothing for `""`.
+- `FetchOptions` carries the box to `FetchTasklet`, which puts the response body in the
+  "buffer all" mode from the start, the mode that `arrayBuffer()` uses. The HTTP thread decodes
+  and appends as it does for every fetch. Nothing under `src/http` is changed, and the HTTP
+  thread hashes nothing: one thread serves every request of the process.
+- The gate is in `FetchTasklet::deliver_progress`, the one place that decides when the promise
+  of a network fetch settles. For a tasklet with metadata it calls `check_integrity`, which is
+  `#[cold]`: wait while the body is open, reject for a failure, for an abort and for a response
+  without a body, and compare when the last byte is there. A match goes on into the code that
+  resolves every fetch, which is not changed, and the `Response` gets the buffer that was
+  hashed.
+- A body of more than 32 KiB is hashed by a `bun_jsc::Job` on the work pool (`IntegrityJob`).
+  The job takes the buffer and the metadata, and gives both back with the digest. The tasklet
+  then runs the same gate again, which now compares and does not hash. So there is one gate and
+  one way to settle, for a body of any length. The digest is kept with the addresses of the
+  buffer that was hashed, and the comparison uses it for that buffer only. An abort while the
+  job runs rejects with the reason of the signal.
+- The other exits of `fetch_impl` that make a `Response` have the check by hand, with the same
+  `Metadata::check`: `data:`, `blob:` and `file:`. Two exits refuse: the upgrade and the stream
+  upload to S3. The last step of `fetch_impl` looks at what is left: a promise that is not
+  rejected, from an exit that did not take the metadata, is replaced by a rejection. A new exit
+  that forgets the option fails closed.
+- A file is read with the `ReadBytesHandler` that `Bun.Archive` and `Bun.Image` use
+  (`checked_blob_response`). The bytes that match become a `Blob` in memory with
+  the type of the file, and that is the body. A file that is not a regular file is refused
+  before the read (`stat`, as for an upload).
+- `Request` has one more field, a `Box` of the string, which is `None` for almost every
+  request. The constructor reads the member with the common string that this commit adds
+  (`BunCommonStrings.h`), so the read allocates nothing.
+
+Tests:
+
+- `test/js/web/fetch/fetch-integrity.test.ts` is new, 204 tests, most of them rows of a table:
+  a fetch and what it comes to. The metadata (each algorithm, the strongest wins, whitespace,
+  letter case, base64url, padding, options, values that are no digest, values of a megabyte,
+  every kind of value that is not a string). The response (null body statuses, an empty body,
+  gzip, brotli, zstd and deflate, `decompress: false`, chunked and close-delimited bodies,
+  2 MiB bodies in more than one read, redirects followed and not followed, failures after the
+  head, a gzip stream that is cut, an abort while the body is open). The routes (HTTPS,
+  `checkServerIdentity`, a tunnel through a proxy, `s3:`, a unix socket, an upload of a stream,
+  HTTP/2, HTTP/3, `FetchSession`, and the four packages). The request (a `Request`, a clone, a copy, a subclass, a getter, an own property,
+  an object that is not a `Request`, the order and the number of the reads). `data:`, `blob:`
+  and `file:` URLs, a file that changes after the check, a device, a file that is not there.
+  What is refused, with a count of the requests that reached the servers. A child process for
+  the unhandled rejection and for promises that stay protected.
+- `test/js/web/fetch/wpt/integrity.sub.any.js` is the Web Platform Test, as it is upstream. 16
+  of its 18 subtests pass. The other two need `mode: "no-cors"` and an opaque response, which
+  Bun does not have, and are marked as todo.
+- `test/js/web/request/request.test.ts` has 7 more tests for `Request.integrity`, and
+  `test/js/web/fetch/fetch-args.test.ts` has `integrity` in its lists of members whose getter
+  throws, and two rows for an unhandled mismatch of a `data:` and a `blob:` URL.
+- Without the commit, on a debug build of the stack, 110 of the 204 tests fail (112 on the
+  released 1.4.3), 4 of the 16 of the Web Platform Test, the 7 new tests of `request.test.ts`
+  and 7 of `fetch-args.test.ts`. The 93 that pass are the rows in which the digest is right, and
+  the controls without `integrity`.
+- Against Node.js 26.3 on the same machine: 35 values of `integrity` (the rows of the table that
+  have single spaces and lower-case names) for one `data:` URL resolve and reject in Bun as they
+  do in Node.js.
+- For leaks, on the release build: a loop of 7,200 fetches (a match, a mismatch, a 204, 256 KiB
+  through the job with and without a match, a `data:` URL) grows the RSS by 11.9 MB. The same
+  loop without `integrity` grows it by 18.8 MB.
+
+A review of the finished commit, before the push. What it found that is in the commit now:
+
+- `new Request()` and `fetch()` read `integrity`, and the two lists of names that the
+  ahead-of-time compiler has for what native code reads of an init did not have the name
+  (`globals.builtins.ts`, `web-classes.builtins.ts`). A debug build cannot run the test that
+  holds the lists, `test/aot/builtins/differential.test.ts`, and on a release build `Host >
+Request/6` and `/7` failed. The name is in both lists.
+- The error of a `data:` URL had the whole URL in `path`: a URL of 2 MB was 2 MB on stderr.
+- A response without a body won over an abort that was already asked for, for a fetch whose
+  stream upload fails while a 204 arrives. The gate looks at the abort first now, as the code
+  for a fetch without `integrity` does.
+- The errors of the file route had no stack. They have the one of the function that awaits the
+  fetch, as on the network route.
+- A `blob:` URL of an S3 file was read and checked. The review waited 304 seconds for an
+  endpoint that does not answer, with a signal that had aborted long before, and a reason of the
+  signal that the collector took in that time rejected the promise with `undefined`. The route
+  is refused again, as #45561 refused it, and a signal without its reason rejects with an
+  `AbortError`.
+- Two claims of this text: that Chromium treats `sha256-!!!` as Bun does, and that no maintainer
+  had said anything about the earlier pull requests. Both were wrong and are right above.
+
+What it found that is not in the commit, and why:
+
+- The shape. For upstream the review would cut this into three: the gate with the `Request`
+  slot and the parser (about 520 lines of source), then the job on the work pool
+  (`IntegrityJob`, `on_body_hashed` and the digest in `Metadata`, about 80 lines), then the read
+  of a file (`CheckedBlobRead` and `is_regular_file`, about 80 lines). soup has one commit for a
+  feature, and the design review asked for both parts, so they are here, each in the functions
+  that are named, and each can be left out of a pick.
+- The order. oven-sh/bun#50241, opened the same day, rewrites `deliver_progress` and takes the
+  mutex and `from_raw_mut` away that `on_body_hashed` uses. The review merged the two on paper:
+  four conflicts, and a resolution that compiles and leaves the promise pending, because the
+  wait of the gate has to be above the new `self.promise.take()`. When #50241 lands, this patch
+  is placed again and not merged. #50241 also makes the struct 16 bytes smaller, so the `u32`
+  and the size assert can go then.
+- `FetchTasklet` on Windows. The review counts 904 bytes for a release build there, which is the
+  class of 1,024 bytes, for every fetch in flight. The assert is for linux x64 only and cannot
+  see it. That number is the review's and was not taken again here, and it is not fixed.
+- The job waits for a thread of the work pool, so a fetch whose every byte has arrived settles,
+  and hears its signal, only when one is free. No test holds the pool, and no test tells the
+  job from the hash on the JS thread.
+- `HEAD` and an aborted signal reject on the network route. On `data:` and `blob:` URLs the
+  method and a signal that was aborted before the call are ignored, with and without
+  `integrity`. That is older than this commit (the two checks are below both exits of
+  `fetch_impl`), and to move them is a change of its own.
+- A value that names no algorithm that Bun has (`sha1-...`, a name with a typo) still waits for
+  the whole body and gives it out unchecked, without a word. The standard says so. `bun install`
+  warns for the same case.
+- The three refusals before anything is sent have the code of a failed check and one sentence
+  for all of them. The refusals beside them in `fetch_impl` are `ERR_INVALID_ARG_VALUE` with a
+  sentence each.
+- The member is read in two places, `fetch.rs` and `Request.rs`, and not once in
+  `RequestInit.rs`.
+- The fail-closed step at the end of `fetch_impl` cannot be reached by a test. The review would
+  have a source lint for it.
+- No test has a subscriber of `node:diagnostics_channel` on a fetch with `integrity`, and on
+  Windows a named pipe behind a path is not found by `stat`.
+
+The three questions that #46528 left for a maintainer, as the review puts them: should
+`integrity` be enforced by default, with the whole body in memory; should the error have a code
+that only Bun has (`ERR_INTEGRITY_CHECK_FAILED`); and should a `Request` that is the input give
+its stored `integrity` whatever its properties say, which is one case of oven-sh/bun#37027.
+
+What a caller pays that never passes `integrity`. Two release builds of the stack in this
+container, without and with this commit (`--profile=release`, linux x64):
+
+- Property reads, counted with a `Proxy` as the init: `fetch(url, init)` 16 to 17,
+  `new Request(url, init)` 7 to 8, `fetch("data:,x", init)` 0 to 1, and `fetch(url)` 0 to 0. The
+  one more is the read of `integrity`.
+- Allocations: none. Counted with gdb at the entry points of mimalloc, inside the fifth call of
+  the host function, for eleven call shapes. With and without the commit: `fetch(url)` 3,
+  `fetch(url, {})` 4 and 1 free, `fetch(url, { method, headers })` 13 and 6, `fetch(request)` 3,
+  `fetch("data:,x")` 10 and 3, `new Request(url)` 2, `new Request(url, {})` 2,
+  `new Request(request)` 2, `request.clone()` 1.
+- Instructions of the JS thread for one call, counted and not timed (`perf_event_open`, user
+  space, the median of 41 single calls after 8 calls to warm up, DFG and FTL off so that the
+  JavaScript around the call is the same code in both builds; the JavaScript of the call is in
+  the numbers):
+
+  | The call                          | Without | With   |      |
+  | --------------------------------- | ------- | ------ | ---- |
+  | `fetch(url)`                      | 6,790   | 6,826  | +36  |
+  | `fetch(url, {})`                  | 10,156  | 10,425 | +269 |
+  | `fetch(url, { method })`          | 10,535  | 10,805 | +270 |
+  | `fetch(url, { method, headers })` | 13,946  | 14,217 | +271 |
+  | `fetch(request)`                  | 6,886   | 6,927  | +41  |
+  | `fetch("data:,x")`                | 4,017   | 4,055  | +38  |
+  | `fetch("data:,x", {})`            | 4,150   | 4,415  | +265 |
+  | `new Request(url)`                | 1,218   | 1,269  | +51  |
+  | `new Request(url, {})`            | 3,746   | 4,059  | +313 |
+  | `new Request(url, { method })`    | 4,116   | 4,429  | +313 |
+  | `new Request(request)`            | 788     | 805    | +17  |
+  | `request.clone()`                 | 781     | 801    | +20  |
+
+  A call with an init pays one property lookup more, which is about 230 instructions: the
+  lookup with the guard against prototype pollution that every option of `fetch` goes through.
+  A call without an init pays 36 to 51: the test for the member, the field, and the test in
+  `FetchTasklet::queue`. Of the 51 of `new Request(url)`, 36 are a call to `body::hive_alloc`
+  that the compiler had inline before.
+
+- The first build was not level, and a profile of every instruction of one call, function by
+  function (gdb, single steps), showed why. The read was a closure inside `fetch_impl` and
+  inside the constructor, and both functions had grown past what ThinLTO puts inline:
+  `fetch("data:,x")` cost 235 instructions more, because `Blob::init`, the lowercase copy of the
+  MIME type and the `Arc` of it were calls now, and `new Request(url)` cost 90 more, because
+  `Request::from_members` was one. A forwarder around `fetch_impl` for the fail-closed check was
+  a frame of its own, 26 instructions for every fetch, where the binding had jumped into
+  `fetch_impl` before. Now the two reads are functions of their own that only a call with an
+  init or an input object reaches (`integrity_member`), `data_url_response` is generic over the
+  check, so the fetch without `integrity` is compiled to the code that it was,
+  `fetch_unchecked` is `#[inline(always)]` in `fetch_impl`, so the check has no frame, and
+  `Request::from_members` is `#[inline(always)]`.
+- A whole fetch of 5 bytes from a server in another process (the call, the updates from the HTTP
+  thread, the `Response`, `arrayBuffer()`): the median of 201 fetches is 15,955 or 15,979
+  instructions of the JS thread without the commit and 15,986 or 16,010 with it, from run to
+  run. The 31 are the call. The settle path has one test of a field that is `None`.
+- Memory: `Request` is 120 bytes without and 128 with, which is one size class of mimalloc (a
+  `const` asserts it). `FetchTasklet` of a release build is 896 bytes without and with, which
+  is the size of its class, and the next class is 1,024 bytes. `url_len` is a `u32` now, which
+  makes the room for the pointer. A `const` asserts the size too, for a release build on linux
+  x64, where the number was taken.
+- The binary: `.text` is 160,574,332 bytes without and 160,594,300 with, 19,968 more. One more
+  common string (8 bytes for each global object) and one more row in `ErrorCode.ts`. No new host
+  function.
+- System calls: nothing under `src/http` is changed, and the path of a fetch without `integrity`
+  has no new call. A count could not show it: `strace` is not in this container and cannot be
+  installed (no network for `apt`), and under `qemu-x86_64 -strace` three runs of the same
+  binary differ by 14 % (32,281 to 36,855 calls for 200 fetches of 1 MiB: `futex`,
+  `clock_gettime` and the reads of `/proc/self/statm` follow the time that a run takes). The two
+  runs with the commit (35,947 and 40,417) are in and above that range, with 0.94 to 0.98
+  `sendto` and 0.98 to 0.99 `setsockopt` for a fetch in every run.
+
+The size and the instructions of a call are of the commit as it is pushed. The allocations, the
+system calls and the numbers below were taken one build earlier, before the changes that the
+review asked for. Those are in code that a fetch without `integrity` does not reach.
+
+What a caller pays that passes it:
+
+- The body is in memory before the promise settles, whole, as it is for `arrayBuffer()`. A
+  caller that wants to stream the body cannot have the check, in Bun as in the standard.
+- One SHA pass: 0.51 ms for each MiB with `sha256`, 1.19 ms with `sha384` and `sha512` (release
+  build, this machine). A body of up to 32 KiB is hashed where the gate is, on the JS thread:
+  16 µs for `sha256`, which is what the way to a thread of the work pool and back takes
+  (measured with a `Bun.zstdCompress` job of 8 KiB: 16.4 µs against 0.8 µs for the same work
+  inline).
+- A longer body does not hold the JS thread. A fetch of 64 MiB, ten processes for each case, the
+  median of the longest gap of a 1 ms timer: 1.25 ms without `integrity`, 1.42 ms with `sha256`
+  and 1.44 ms with `sha512`. The fetch itself takes 28 ms and 78 ms longer (50.9, 79.3 and
+  128.9 ms), which is the SHA pass.
+- Two allocations in the call (the metadata and its list of digests: 6 against 4 for
+  `fetch(url, {})`), and for a body of more than 32 KiB one job and one more task of the JS
+  thread. The HTTP thread calls back as often as it does for `arrayBuffer()` (35 times for
+  16 MiB on the debug build).
+
+Not done, and known:
+
+- What stops working: a program that passes a digest that is wrong or out of date got its
+  response until today and gets a `TypeError` now. The same holds for `integrity` with `HEAD`
+  and with a 204, 205 or 304. That is the option doing what it says, and it is a change.
+- The bytes of a `file:` URL and of a `blob:` URL of a file are hashed on the JS thread when the
+  read is done, whatever their length. Only the network route has the job. `data:` URLs and
+  `blob:` URLs of bytes in memory are hashed in the call.
+- An abort while a file is read is seen when the read ends. Node.js rejects at once.
+- `server.fetch(url, init)` of `Bun.serve` makes the `Request` of the handler without
+  `integrity`.
+- `fetch()` still reads nothing of `cache`, `credentials`, `duplex`, `mode`, `priority`,
+  `referrer`, `referrerPolicy` and `window`. The compatibility page says so now, where it said
+  "Fully implemented" and named `integrity`.
+- Bun has no `mode: "no-cors"` and no opaque response, so two subtests of the Web Platform Test
+  cannot pass. With `redirect: "manual"` the body of the 3xx response is what is checked, as in
+  Node.js. The standard has an opaque redirect there.
+- A subclass of `Request`, and a `Request` with properties of its own, give their stored
+  `integrity` to `fetch()` and to `new Request()`, and their `method`, `headers` and `body` as
+  properties, as before (oven-sh/bun#4718). The two rules differ on purpose: a getter must not
+  take a check away.
+- The grammar is the one of the standard and of WebKit. Node.js 26 splits the list at spaces
+  only and reads the name of the algorithm in lower case only.
+- `node-fetch`, `isomorphic-fetch` and `@vercel/fetch` check the body in Bun, because they are
+  `fetch()` here. The `node-fetch` of npm never reads `integrity`.
+- `bun install` has a parser of its own for the integrity of a package
+  (`src/install/integrity.rs`). It is not used here: it reads one digest, and it takes a value
+  for valid that the standard does not.
+- Open upstream: oven-sh/bun#50241 rewrites `deliver_progress` and `FetchTasklet::get`. When it
+  lands, the gate of this commit has to be placed again (9 hunks, by the count of the design
+  review). oven-sh/bun#49897 reads `redirect`, `cache` and `mode` with common strings, which
+  takes an allocation off every `fetch(url, init)`. #45561 had that change inside. It is not
+  here, because it is that pull request's.
+- Nothing ran on Windows or on macOS. `cargo check --workspace` passes for
+  `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, and that is all that those platforms saw.
+- The comparison of system calls is not a count (above). The instruction counts are from this
+  container's release builds, which are not CI's: the two binaries are 160 MB, and a build of CI
+  is smaller.
+
+Rebase notes. Upstream had 21 new commits. The larger ones: the uWS apps, requests, responses
+and WebSockets are owned and borrowed and no longer raw pointers (oven-sh/bun#50127, #50224),
+the BSS lists and the directory cache of the resolver lost theirs too (#50222), exports that C++
+calls take slices (#50223), the options of the CLI moved from statics to the VM (#50134), the
+Windows resource editor is Rust now (#50136), and `Bun.Image` has `maxBytes` for `jpeg()`
+(#50010). The stack is 96 patches and this one on top of oven-sh/bun 2afc4958677, which was
+`main` when the day started. One more commit landed upstream while the work ran, and the stack
+stays where it is. Nothing was dropped.
+
+- Six patches had conflicts. Response compression (2026-09-04): `HTMLBundle.rs`,
+  `RequestContext.rs` and `StaticRoute.rs`, where the pending response is a `StoredResponse`
+  and the request an `AnyRequest` now. Coverage ignore hints (2026-09-16): one `use` line.
+  BLAKE3 (2026-11-18): the entry for `rescle.cpp` in `flags.ts` is gone upstream, and
+  `Bun__CryptoHasherExtern__getByName` is the free function `get_by_name` that takes a slice.
+  The `dataurl` and `base64` loaders (2026-11-30): `places_of_form` in `aot/module_keys.rs`.
+  Custom reporters (2026-12-02): one `use` list. `server.writeEarlyHints()` (2026-12-03):
+  `write_interim` is written again for the new shape of `uws_sys` (`&self`, `Http1Response`,
+  `withRes` in `libuwsockets.cpp`), with the C signature that it had.
+- Two patches compiled no more without a conflict. `module.findPackageJSON()` (2026-11-28) asked
+  the directory cache through `dir_cache_mut()`, which #50222 removed. It asks
+  `self.dir_cache.get_or_put(dir).value()` now, as the resolver does. `writeEarlyHints` called
+  the `dispatch!` macro of `AnyRequestContext` in a form that it lost.
+- After the rebase, on the debug build: the tests of these seven patches pass
+  (`bun-serve-compress`, `coverage`, `bun-cryptohasher`, the loaders, `bun-test`, `serve`,
+  `serve-http2`, `serve-http3`, `node-module-module`). Then the 159 test files that the stack
+  touches, one process for each file. The ones that fail are the ones of the day before, for
+  the reasons that the entry of 2026-12-06 gives: three files that do not load for a missing
+  package (`semver`, `pixelmatch`, `change-case`), ten tests of `sql.test.ts`, three of
+  `sql-debug.test.ts`, one of `test-aot.test.ts`, one of `plugins.test.ts`, the low port of
+  `serve.test.ts` and the version of Node.js in `process.test.js`. Eight tests of
+  `bun-build-api.test.ts`, `bundler/cli.test.ts` and `bun-lock.test.ts` ran out of time while
+  the design review used the machine. Alone the three files pass.
+- With this commit: the four test files of the feature on the debug build (204, 18, 109 and 139
+  tests), the source lints with the released binary (247), the type tests of `bun-types` (30,
+  one of them with `AOT_ENGINE_DIRECTORY` set as CI sets it), and `cargo fmt`.
+  Then every test file of `test/js/web/fetch` and `test/js/web/request`, the tests of
+  `node-fetch` and `undici`, the fetch tests of `test/js/bun/http` and `s3.test.ts`: 91 files
+  and 14,641 tests on the debug build. One test fails, "trusts a self-issued certificate
+  without keyCertSign" of `fetch.tls.test.ts`, and it fails in the same way without the commit.
+
+Files: `src/runtime/webcore/fetch/sri.rs` (new), `src/runtime/webcore/fetch.rs`,
+`src/runtime/webcore/fetch/FetchTasklet.rs`, `src/runtime/webcore/Request.rs`,
+`src/runtime/webcore/response.bind.ts`, `src/jsc/CommonStrings.rs`,
+`src/jsc/bindings/BunCommonStrings.h`, `src/jsc/bindings/BunCommonStrings.cpp`,
+`src/jsc/bindings/ErrorCode.ts`, `src/codegen/builtins/host/globals.builtins.ts`,
+`src/codegen/builtins/host/web-classes.builtins.ts`, `docs/runtime/networking/fetch.mdx`,
+`docs/runtime/nodejs-compat.mdx`, `test/js/web/fetch/fetch-integrity.test.ts` (new),
+`test/js/web/fetch/wpt/integrity.sub.any.js` (new),
+`test/js/web/fetch/wpt/integrity-wpt.test.ts` (new), `test/js/web/fetch/fetch-args.test.ts`,
+`test/js/web/request/request.test.ts`, `test/integration/bun-types/fixture/fetch.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

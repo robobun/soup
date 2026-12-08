@@ -48,6 +48,7 @@ pub enum CommonStringsForRust {
     FetchBasic = 33,
     S3OptionIfMatch = 34,
     S3OptionIfNoneMatch = 35,
+    FetchOptionIntegrity = 36,
 }
 
 unsafe extern "C" {

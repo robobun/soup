@@ -81,7 +81,12 @@ pub(crate) struct Request {
     pub(crate) flags: Flags,
     // We must report a consistent value for this
     reported_estimated_size: Cell<usize>,
+    /// The `integrity` member of the init, if it isn't the empty string. Boxed: few requests have one.
+    integrity: Option<Box<BunString>>,
 }
+
+// `Bun.serve` allocates one for every request. 128 bytes is a size class of mimalloc, and the next is 160.
+const _: () = assert!(size_of::<Request>() <= 128);
 
 // A `#[repr(C)]` 4-byte struct for direct
 // field access — `Request` is only ever passed to C++ by **pointer**, so the absolute size is
@@ -287,6 +292,7 @@ impl Request {
     pub(crate) fn memory_cost(&self) -> usize {
         self.request_context.get().memory_cost()
             + self.url.get().byte_slice().len()
+            + self.size_of_integrity()
             + self.body_value().memory_cost()
     }
 }
@@ -311,6 +317,7 @@ impl Request {
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
             reported_estimated_size: Cell::new(0),
+            integrity: None,
         }
     }
 
@@ -319,8 +326,9 @@ impl Request {
     }
 
     pub(crate) fn calculate_estimated_byte_size(&self) {
-        self.reported_estimated_size
-            .set(self.body_value().estimated_size() + self.size_of_url());
+        self.reported_estimated_size.set(
+            self.body_value().estimated_size() + self.size_of_url() + self.size_of_integrity(),
+        );
     }
 }
 
@@ -494,8 +502,22 @@ impl Request {
         JSValue::js_empty_string(cx.global())
     }
 
-    pub(crate) fn get_integrity(&self, cx: &mut JsScope<'_>) -> JSValue {
-        JSValue::js_empty_string(cx.global())
+    pub(crate) fn get_integrity(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        match self.integrity() {
+            Some(integrity) => integrity.to_js(cx.global()),
+            None => Ok(JSValue::js_empty_string(cx.global())),
+        }
+    }
+
+    /// What `fetch()` checks the response body against. `None`: no check.
+    pub(crate) fn integrity(&self) -> Option<&BunString> {
+        self.integrity.as_deref()
+    }
+
+    fn size_of_integrity(&self) -> usize {
+        self.integrity().map_or(0, |integrity| {
+            size_of::<BunString>() + integrity.byte_slice().len()
+        })
     }
 
     /// The `AbortSignal` this request was constructed with or lazily created
@@ -767,6 +789,7 @@ impl Request {
     }
 
     /// A Request that script made.
+    #[inline(always)]
     fn from_members(
         url: BunString,
         method: OwnedMethod,
@@ -787,7 +810,33 @@ impl Request {
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
             reported_estimated_size: Cell::new(0),
+            integrity: None,
         }
+    }
+
+    /// The `integrity` member of `new Request(input, init)`. It is a DOMString: every value but undefined is a
+    /// string. A Request that is `input` gives what it stores, whatever its properties are: a getter of the
+    /// program must not be what turns a check off.
+    #[inline(never)]
+    fn integrity_member(
+        global: &JSGlobalObject,
+        sources: &InitSources<'_>,
+        input: Option<JSValue>,
+    ) -> JsResult<Option<Box<BunString>>> {
+        let member = sources.object_member(|object| {
+            if Some(object) == input
+                && let Some(request) = object.as_class_ref::<Request>()
+            {
+                return Ok(Some(request.integrity.clone()));
+            }
+            let key = bun_jsc::CommonString::FetchOptionIntegrity;
+            let Some(value) = object.get_common_string(global, key)? else {
+                return Ok(None);
+            };
+            let integrity = BunString::from_js(value, global)?;
+            Ok(Some((!integrity.is_empty()).then(|| Box::new(integrity))))
+        })?;
+        Ok(member.flatten())
     }
 
     fn construct_into(
@@ -932,6 +981,11 @@ impl Request {
             flags.mode = mode;
         }
 
+        let integrity = match (init, input) {
+            (None, None) => None,
+            _ => Self::integrity_member(global, &sources, input)?,
+        };
+
         if url.is_empty() {
             return Err(global.throw_type_error(format_args!(
                 "Failed to construct 'Request': url is required."
@@ -951,7 +1005,7 @@ impl Request {
             body.put_content_type_default(headers, global)?;
         }
 
-        let req = Self::from_members(
+        let mut req = Self::from_members(
             href,
             method.unwrap_or_else(|| Method::GET.into()),
             headers,
@@ -959,6 +1013,7 @@ impl Request {
             body,
             flags,
         );
+        req.integrity = integrity;
         req.calculate_estimated_byte_size();
         Ok(req)
     }
@@ -995,14 +1050,16 @@ impl Request {
         let _ = self.ensure_url();
         let body = self.clone_body_value_via_cached_stream(cx)?;
         let headers = self.clone_headers();
-        Ok(Self::from_members(
+        let mut copy = Self::from_members(
             url.unwrap_or_else(|| self.url.get().clone()),
             self.method.clone(),
             headers,
             self.signal.get().clone(),
             body,
             self.flags,
-        ))
+        );
+        copy.integrity.clone_from(&self.integrity);
+        Ok(copy)
     }
 
     pub(crate) fn clone(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<Request> {
@@ -1033,6 +1090,7 @@ impl Request {
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
             reported_estimated_size: Cell::new(0),
+            integrity: None,
         }
     }
 }

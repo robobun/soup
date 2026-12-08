@@ -78,6 +78,7 @@ const requestOptionNames = [
   "body",
   "cache",
   "headers",
+  "integrity",
   "keepalive",
   "method",
   "mode",

@@ -234,6 +234,35 @@ const response = await fetch("http://example.com", {
 controller.abort();
 ```
 
+### Subresource integrity
+
+To make `fetch` check the response body against a digest, use the `integrity` option:
+
+```ts
+const response = await fetch("data:text/plain,hello", {
+  integrity: "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=",
+});
+
+console.log(await response.text()); // "hello"
+```
+
+The value is a list of `sha256-`, `sha384-` or `sha512-` digests in base64 or base64url, separated by whitespace. When the list names more than one algorithm, only the digests of the strongest algorithm count, and the body must match one of them. A value that names none of these algorithms checks no digest. A value that names one of them with something that is not a digest, such as `sha256-` or `sha256-oops`, matches no body. Node.js does the same, and browsers ignore such a value.
+
+To make the value for a file that you trust:
+
+```ts
+const bytes = await Bun.file("./vendor/lib.js").bytes();
+const integrity = "sha384-" + new Bun.CryptoHasher("sha384").update(bytes).digest("base64");
+```
+
+With a non-empty `integrity`, `fetch` reads the whole body into memory before the promise settles:
+
+- If the body does not match, the promise rejects with a `TypeError` and no `Response` is created. The error has the code `ERR_INTEGRITY_CHECK_FAILED`, and its message has the digest of the body that arrived.
+- A response without a body (a `HEAD` request, or status `204`, `205` or `304`) also rejects.
+- The digest is calculated from the bytes that the `Response` gives you. These are the decoded bytes, or the raw bytes with `decompress: false`.
+
+The option also applies to `data:`, `blob:` and `file:` URLs, and to a `Request` that was created with `integrity`. A file is read into memory and checked, and the bytes that were checked are the body. `fetch` rejects a request that it cannot check: a request that upgrades the connection, an S3 upload with a stream body, a `file:` URL of a pipe or a device, and a `blob:` URL of an S3 file (fetch the `s3://` URL, which is checked).
+
 ### Unix domain sockets
 
 To fetch a URL using a Unix domain socket, use the `unix: string` option:
@@ -418,6 +447,7 @@ Bun's fetch implementation includes several specific error cases:
 - Using a request body with GET/HEAD methods throws an error (which is expected for the fetch API)
 - Using the `proxy` and `unix` options together throws an error
 - Connection failures reject with a `TypeError` whose `code` is the socket error (`ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `ENOTFOUND`, ...). The message starts with the code.
+- A response body that does not match the `integrity` option rejects with a `TypeError` whose `code` is `ERR_INTEGRITY_CHECK_FAILED`
 - TLS certificate validation failures when `rejectUnauthorized` is true (or undefined)
 - S3 operations may throw specific errors related to authentication or permissions
 
