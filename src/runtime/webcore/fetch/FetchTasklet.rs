@@ -1,4 +1,5 @@
 use core::cell::{Cell, OnceCell, RefCell, UnsafeCell};
+use core::ops::ControlFlow;
 use core::sync::atomic::Ordering;
 
 use bun_boringssl as boringssl;
@@ -33,6 +34,7 @@ use crate::webcore::blob::{Any as AnyBlob, Blob, SizeType as BlobSizeType, Store
 use crate::webcore::body::{self, Body, Value as BodyValue, ValueError as BodyValueError};
 use crate::webcore::fetch::fetch_request_body_sink::FetchRequestBodySink;
 use crate::webcore::fetch::fetch_trace::{self, FetchTrace};
+use crate::webcore::fetch::sri;
 use crate::webcore::readable_stream::{NativeRef, ReadableStream, Strong as ReadableStreamStrong};
 use crate::webcore::response::HeadersRef;
 use crate::webcore::sink::ReadableSinkController;
@@ -184,6 +186,29 @@ impl Taskable for FetchTasklet {
     }
 }
 
+/// The SHA pass of a fetch with `integrity` whose body is long, on a thread of the work pool.
+struct IntegrityJob {
+    integrity: Box<sri::Metadata>,
+    body: Vec<u8>,
+}
+
+/// The tasklet whose promise waits for an [`IntegrityJob`].
+struct AwaitsIntegrity(RefPtr<FetchTasklet>);
+
+impl jsc::JobContext for IntegrityJob {
+    type OffThread = Self;
+    type Js = AwaitsIntegrity;
+
+    fn run(this: &mut Self, done: jsc::Completion<Self>) -> Option<jsc::Completion<Self>> {
+        this.integrity.hash(&this.body);
+        Some(done)
+    }
+
+    fn then(this: Self, tasklet: AwaitsIntegrity, cx: &jsc::JsThread<'_>) -> JsResult<()> {
+        tasklet.0.on_body_hashed(this, cx.vm())
+    }
+}
+
 bun_output::declare_scope!(FetchTasklet, visible);
 
 /// Upper bound on the Content-Length-driven `reserve_exact` in `on_progress()`.
@@ -262,6 +287,8 @@ pub struct FetchTasklet {
     pub(crate) fetch_session: Option<super::fetch_session::SessionHold>,
     /// The session has the callback, and holds it; `fetch_session` holds the session.
     pub(crate) session_check_server_identity: bool,
+    /// The request's `integrity`, until `check_integrity` has the whole body to check against it.
+    integrity: Cell<Option<Box<sri::Metadata>>>,
     pub(crate) reject_unauthorized: bool,
     /// True for upgraded connections, HTTP/2 (DATA frames) and `Content-Length` framing.
     skip_chunked_framing: Cell<bool>,
@@ -1060,7 +1087,21 @@ impl FetchTasklet {
         // WHATWG fetch: once the response head is available the promise
         // resolves; post-head failures (body decompression etc.) surface on
         // the body reader regardless of whether head+body arrived in one read.
-        let success = progress.result.is_success() || progress.metadata.is_some();
+        let mut success = progress.result.is_success() || progress.metadata.is_some();
+        // With `integrity` the promise waits for the whole body, and a Response is made of what matches.
+        let mut mismatch = None;
+        if let Some(integrity) = self.integrity.take() {
+            match self.check_integrity(integrity, progress, vm) {
+                ControlFlow::Break(()) => {
+                    self.promise.replace(strong_promise);
+                    return Ok(());
+                }
+                ControlFlow::Continue(rejection) => {
+                    success = rejection.is_none();
+                    mismatch = rejection;
+                }
+            }
+        }
 
         // Paired with the microtask drain after
         // startRequestStream above: the request-body sink may have set `abort_reason`
@@ -1100,7 +1141,7 @@ impl FetchTasklet {
             StrongOptional::create(resolved, &global_this)
         } else {
             // in this case we wanna a jsc.Strong.Optional so we just convert it
-            let mut value = self.on_reject(progress);
+            let mut value = mismatch.unwrap_or_else(|| self.on_reject(progress));
             let err_js = value.to_js(&global_this);
             self.cancel_request_body_sink(err_js);
             // `to_js` leaves `value` in the `JSValue(Strong)` state. Move
@@ -1130,6 +1171,80 @@ impl FetchTasklet {
 
         dispatch_cleanup();
         Ok(())
+    }
+
+    /// The gate of a fetch with `integrity`, for an update that has the head or a failure. `Break`: the promise
+    /// waits, for the rest of the body or for its digest. `Continue(Some(_))` rejects it. `Continue(None)`: the
+    /// whole body is in `scheduled_response_buffer`, and it is what the metadata allows.
+    #[cold]
+    fn check_integrity(
+        self: &RefPtr<Self>,
+        integrity: Box<sri::Metadata>,
+        progress: &mut Progress,
+        vm: &VirtualMachine,
+    ) -> ControlFlow<(), Option<BodyValueError>> {
+        if progress.result.fail.is_some() {
+            // A failure after the head arrives with the head here. No Response has the body that it ends.
+            return ControlFlow::Continue(Some(self.on_reject(progress)));
+        }
+        // As for a fetch without `integrity`: an abort that the HTTP thread has not answered yet rejects now.
+        if self.abort_reason.has() {
+            progress.scheduled_response_buffer = MutableString::default();
+            return ControlFlow::Continue(self.get_abort_error(progress));
+        }
+        let Some(head) = &progress.metadata else {
+            self.integrity.set(Some(integrity));
+            return ControlFlow::Break(());
+        };
+        let failure = if self.response_body_is_null(head.status_code() as u16) {
+            sri::Failure::NullBody
+        } else if progress.result.has_more {
+            self.integrity.set(Some(integrity));
+            return ControlFlow::Break(());
+        } else {
+            let body = &mut progress.scheduled_response_buffer.list;
+            if integrity.is_long_to_hash(body.len()) {
+                bun_output::scoped_log!(
+                    FetchTasklet,
+                    "checkIntegrity: {} bytes to hash",
+                    body.len()
+                );
+                let job = IntegrityJob {
+                    integrity,
+                    body: core::mem::take(body),
+                };
+                let cx = self.global_this.js_thread(vm.context_of(self.context));
+                jsc::Job::<IntegrityJob>::schedule(&cx, job, AwaitsIntegrity(self.clone()));
+                return ControlFlow::Break(());
+            }
+            match integrity.check(body) {
+                Ok(()) => return ControlFlow::Continue(None),
+                Err(failure) => failure,
+            }
+        };
+        let global_this = self.global_this;
+        let url = BunString::clone_utf8(&ZigURL::parse(head.url()).href_without_userinfo());
+        let err = failure.to_js(&global_this, &url);
+        progress.scheduled_response_buffer = MutableString::default();
+        // Content that a response without a body frames anyway is not awaited.
+        if progress.result.has_more {
+            if let Some(trace) = self.trace.get() {
+                trace.events.push(TraceEvent::ResponseEnd);
+            }
+            self.abandon_response_body();
+        }
+        ControlFlow::Continue(Some(BodyValueError::JSValue(StrongOptional::create(
+            err,
+            &global_this,
+        ))))
+    }
+
+    /// The body is back from the [`IntegrityJob`] with its digest, for `check_integrity` to compare.
+    fn on_body_hashed(self: &RefPtr<Self>, job: IntegrityJob, vm: &VirtualMachine) -> JsResult<()> {
+        let mut progress = self.progress.lock();
+        progress.scheduled_response_buffer.list = job.body;
+        self.integrity.set(Some(job.integrity));
+        self.deliver_progress(&mut progress, vm, &mut 0)
     }
 
     /// `Ok` when the callback approved the certificate; `Err(Some(error))`
@@ -1979,6 +2094,7 @@ impl FetchTasklet {
             check_server_identity: fetch_options.check_server_identity,
             fetch_session: fetch_options.fetch_session,
             session_check_server_identity: fetch_options.session_check_server_identity,
+            integrity: Cell::new(fetch_options.integrity),
             reject_unauthorized: fetch_options.reject_unauthorized,
             skip_chunked_framing: fetch_options.upgraded_connection.into(),
             unix_socket_path: fetch_options.unix_socket_path,
@@ -1988,6 +2104,11 @@ impl FetchTasklet {
             trace: Default::default(),
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
         });
+
+        if fetch_tasklet.integrity.get_mut().is_some() {
+            // The check takes the whole body, so the transport never pauses for a consumer.
+            fetch_tasklet.signal_store.receive_all();
+        }
 
         fetch_tasklet.tracker.did_schedule(cx.global());
 
@@ -2714,6 +2835,8 @@ pub(crate) struct FetchOptions {
     pub(crate) fetch_session: Option<super::fetch_session::SessionHold>,
     /// The session has the callback, and holds it; `fetch_session` holds the session.
     pub(crate) session_check_server_identity: bool,
+    /// The `integrity` option, parsed. `None`: the request asks for no check.
+    pub(crate) integrity: Option<Box<sri::Metadata>>,
 }
 
 /// Where a request's proxy comes from.

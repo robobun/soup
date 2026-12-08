@@ -574,6 +574,7 @@ const requestOptionNames = [
   "body",
   "signal",
   "redirect",
+  "integrity",
   "keepalive",
   "timeout",
   "decompress",
