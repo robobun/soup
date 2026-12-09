@@ -4654,6 +4654,45 @@ declare module "bun" {
      */
     alias?: Record<string, string>;
     /**
+     * Import these files into every module of the bundle.
+     *
+     * Bun binds a name that a module uses and does not declare to the export of that name from
+     * one of the files, as if the module had imported it. Use it for a polyfill or a shim of a
+     * global that the target does not have, such as `process` or `Buffer` in a browser.
+     *
+     * - Bun resolves a path like an entry point: from the working directory.
+     * - A name that a module declares or imports itself stays the module's.
+     * - The names are those of the `export` statements of the file. `export default`, the names
+     *   of an `export * from` and what a CommonJS file assigns to `exports` give no name:
+     *   re-export them by name from an ES module.
+     * - `require`, `module` and `exports` cannot be injected. `__dirname` and `__filename` can.
+     * - An export with dots in its name, such as `export { cwd as "process.cwd" }`, replaces
+     *   that property access.
+     * - The bundle has the files even when no module uses an export, unless they are in a
+     *   package with `"sideEffects": false`.
+     * - `define` and `drop` win over `inject` for the same name.
+     * - An assignment to an injected name fails the build.
+     * - Only JavaScript and TypeScript files can be injected.
+     * - The build fails with `compile: { aot: true }` (`TS100050`).
+     *
+     * Equivalent CLI flag: `--inject` (repeatable)
+     *
+     * @example
+     * ```ts
+     * // process-shim.js
+     * export const process = { env: {}, cwd: () => "/" };
+     *
+     * // build.ts
+     * await Bun.build({
+     *   entrypoints: ["./src/index.ts"],
+     *   outdir: "./dist",
+     *   target: "browser",
+     *   inject: ["./process-shim.js"],
+     * });
+     * ```
+     */
+    inject?: string[];
+    /**
      * Control whether dynamic `import()`, `require()`, or `require.resolve()` specifiers (non-literal
      * arguments like `` `./locales/${lang}.json` ``) are allowed to pass through
      * to runtime without being bundled.

@@ -167,6 +167,8 @@ pub struct BundlerOptions {
     pub allow_unresolved: Option<Vec<Box<[u8]>>>,
     /// `--alias <name>=<substitute>`
     pub alias: crate::PackageAliases,
+    /// `--inject <path>`
+    pub inject: Vec<Box<[u8]>>,
 }
 
 impl Default for BundlerOptions {
@@ -235,6 +237,7 @@ impl Default for BundlerOptions {
             windows: bundle_enums::WindowsOptions::default(),
             allow_unresolved: None,
             alias: crate::PackageAliases::default(),
+            inject: Vec::new(),
         }
     }
 }

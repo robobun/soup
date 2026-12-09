@@ -272,6 +272,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) dirname_ref: Ref,
     pub(crate) import_meta_ref: Ref,
     pub(crate) hmr_api_ref: Ref,
+    /// The index of the symbol of the first name of `options.inject`: see `declare_injected_files`.
+    pub(crate) injected_first: js_ast::base::RefInt,
 
     /// Used to track the `feature` function from `import { feature } from "bun:bundle"`.
     /// When visiting e_call, if the target ref matches this, we replace the call with
@@ -1793,6 +1795,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Subtract out all import paths
         for record in self.import_records.items() {
+            // The path of a file of `inject` is not in the text of this module, and it is
+            // another one on every machine.
+            if record
+                .flags
+                .contains(bun_ast::ImportRecordFlags::IS_INJECTED)
+            {
+                continue;
+            }
             freq.scan(record.path.text, -1);
         }
 
@@ -2123,13 +2133,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && used_as.is_assigned_or_deleted()
             && self.symbols[ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Import
         {
-            let r = js_lexer::range_of_identifier(self.source, loc);
-            let original = self.symbols[ref_.inner_index() as usize].original_name;
-            self.log().add_range_error_fmt(
-                Some(self.source),
-                r,
-                format_args!("Cannot assign to import \"{}\"", bstr::BStr::new(original)),
-            );
+            if !self.report_assignment_to_injected(ref_, loc) {
+                let r = js_lexer::range_of_identifier(self.source, loc);
+                let original = self.symbols[ref_.inner_index() as usize].original_name;
+                self.log().add_range_error_fmt(
+                    Some(self.source),
+                    r,
+                    format_args!("Cannot assign to import \"{}\"", bstr::BStr::new(original)),
+                );
+            }
         }
 
         // Substitute an EImportIdentifier now if this has a namespace alias
@@ -2364,7 +2376,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn generate_import_stmt(
         &mut self,
         import_path: &'a [u8],
-        imports: &[(&'static [u8], Ref)],
+        imports: &[(&'a [u8], Ref)],
         parts: &mut ListManaged<'a, js_ast::Part>,
         additional_stmt: Option<Stmt>,
         prefix: &'static [u8],
@@ -2503,6 +2515,336 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ..Default::default()
         });
         Ok(())
+    }
+
+    /// `inject`: gives the module a symbol for each export of the injected files. Runs between
+    /// hoisting and the visit, so every lookup of the visit finds the names, in any order of
+    /// use. `import_injected_files` writes the imports when the visit has counted the uses.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn declare_injected_files(&mut self, inject: &'a crate::InjectedFiles<'a>) {
+        debug_assert!(self.is_in_module_scope());
+        self.injected_first = self.symbols.len() as js_ast::base::RefInt;
+        // One symbol for each name, also for a name that the module declares: the index of a
+        // symbol says which export it is (`injected_ref`, `report_assignment_to_injected`).
+        for export in inject.exports() {
+            let _ = self.new_symbol(js_ast::symbol::Kind::Import, &export.name);
+        }
+        for (index, export) in inject.exports().enumerate() {
+            let injected = self.injected_ref(index as js_ast::base::RefInt);
+            if self.declare_injected_name(&export.name, export.member_hash, injected) {
+                self.is_import_item.insert(injected, ());
+            }
+        }
+    }
+
+    /// The import of each file of `inject`, with the names that the module uses. A file that
+    /// gives the module no name is imported too: it can do something when it loads. `at`: the
+    /// place of the first import in `parts`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn import_injected_files(
+        &mut self,
+        inject: &'a crate::InjectedFiles<'a>,
+        parts: &mut ListManaged<'a, js_ast::Part>,
+        at: usize,
+    ) -> Result<(), crate::Error> {
+        // False for a module that is one expression (`lazy_export_ast`): it has no names.
+        let has_names = self.injected_first != js_ast::base::RefInt::MAX;
+        let mut index: js_ast::base::RefInt = 0;
+        let mut imports = BumpVec::<(&'a [u8], Ref)>::new_in(self.arena);
+        let mut imported = BumpVec::<js_ast::Part>::new_in(self.arena);
+        for file in inject.files() {
+            imports.clear();
+            if has_names {
+                for export in file.exports.iter() {
+                    let injected = self.injected_ref(index);
+                    index += 1;
+                    if self.symbols[injected.inner_index() as usize].use_count_estimate > 0 {
+                        imports.push((&export.name, injected));
+                    }
+                }
+            }
+            let record = self.import_records.items().len();
+            self.generate_import_stmt(
+                file.source.path.text,
+                &imports,
+                &mut imported,
+                None,
+                b"import_",
+                false,
+                bun_ast::PartTag::None,
+            )?;
+            // The bundler takes the module from `source_index` and asks no resolver. The path
+            // is the module's own, with the namespace that a plugin gave it.
+            let import_record = &mut self.import_records.items_mut()[record];
+            import_record
+                .flags
+                .insert(bun_ast::ImportRecordFlags::IS_INJECTED);
+            import_record.source_index = file.source.index;
+            import_record.path = file.source.path;
+        }
+        for (place, part) in imported.into_iter().enumerate() {
+            parts.insert(at + place, part);
+        }
+        Ok(())
+    }
+
+    /// The symbol of the `index`th name of `options.inject`.
+    fn injected_ref(&self, index: js_ast::base::RefInt) -> Ref {
+        Ref::new(
+            self.injected_first + index,
+            self.source.index.0 as js_ast::base::RefInt,
+            js_ast::base::RefTag::Symbol,
+        )
+    }
+
+    /// False when the name is the module's own, and the import of the file leaves it out.
+    fn declare_injected_name(&mut self, name: &'a [u8], hash: u32, injected: Ref) -> bool {
+        let declared = self
+            .module_scope()
+            .get_member_with_hash(name, hash)
+            .map(|member| member.ref_);
+        if let Some(declared) = declared
+            && !self.is_free_name(declared)
+        {
+            return false;
+        }
+
+        // `define` wins, and so does `drop`, which is a define without a value: without a
+        // member in the scope the name stays unbound, and an unbound name is what they
+        // replace. The value of a define can still be this export
+        // (`define_value_as_injected`).
+        if self.define.for_identifier(name).is_some_and(|define| {
+            !define.valueless() || define.method_call_must_be_replaced_with_undefined()
+        }) {
+            VecExt::append(&mut self.module_scope_mut().generated, injected);
+            return true;
+        }
+
+        // An unbound symbol that the name has here is `__dirname` or `__filename`, which have no
+        // use before the visit, or the parser made it for a type that the metadata of a
+        // decorator names, and `injected_type_name` gives that read this export.
+        *self
+            .module_scope_mut()
+            .members
+            .get_or_put_hashed(hash, name)
+            .value_ptr = js_ast::scope::Member {
+            ref_: injected,
+            loc: bun_ast::Loc::EMPTY,
+        };
+        true
+    }
+
+    /// True for the symbol of a name that the module does not declare and that `inject` can
+    /// bind. `require` is unbound too, and a call to it is the bundler's to resolve.
+    fn is_free_name(&self, declared: Ref) -> bool {
+        self.symbols[declared.inner_index() as usize].kind == js_ast::symbol::Kind::Unbound
+            && !declared.eql(self.require_ref)
+            && !declared.eql(self.hmr_api_ref)
+    }
+
+    /// A type that the metadata of a decorator names was looked up while the file was parsed,
+    /// before `declare_injected_files`. For a name that the module does not declare that made
+    /// the symbol of a global. The export of `inject` that the name means now, or `found`.
+    fn injected_type_name(&self, found: Ref) -> Ref {
+        if self.options.inject.is_none()
+            || self.symbols[found.inner_index() as usize].kind != js_ast::symbol::Kind::Unbound
+        {
+            return found;
+        }
+        let name = self.symbols[found.inner_index() as usize].original_name;
+        match self
+            .module_scope()
+            .get_member_with_hash(name, Scope::get_member_hash(name))
+        {
+            Some(member) if self.is_injected(member.ref_) => member.ref_,
+            _ => found,
+        }
+    }
+
+    /// True for a symbol of `declare_injected_files`.
+    #[inline]
+    pub(crate) fn is_injected(&self, ref_: Ref) -> bool {
+        match self.options.inject {
+            Some(inject) => {
+                let index = ref_.inner_index();
+                index >= self.injected_first && index - self.injected_first < inject.names_len()
+            }
+            None => false,
+        }
+    }
+
+    /// The value of a define is `name`. When `inject` has an export of that name and the module
+    /// does not declare it, the expression for that export. When `name` is a property access,
+    /// `config.api`, and its first name is such an export, the access on that export.
+    #[cold]
+    #[inline(never)]
+    fn define_value_as_injected(
+        &mut self,
+        inject: &'a crate::InjectedFiles<'a>,
+        loc: bun_ast::Loc,
+        name: &'a [u8],
+        used_as: UsedAs,
+    ) -> Option<Expr> {
+        if let Some(injected) = self.injected_named(inject, name) {
+            self.record_usage(injected);
+            // An identifier, so that the caller takes it for the target and reports nothing more.
+            if used_as.is_assigned_or_deleted() {
+                self.report_assignment_to_injected(injected, loc);
+                return Some(self.new_expr(E::Identifier::init(injected), loc));
+            }
+            return Some(self.handle_identifier(
+                loc,
+                E::Identifier::init(injected),
+                None,
+                used_as,
+                true,
+            ));
+        }
+
+        // The caller does not put a property access where something is assigned.
+        if used_as.is_assigned() {
+            return None;
+        }
+        let (first, rest) = strings::split_once_char(name, b'.')?;
+        let injected = self.injected_named(inject, first)?;
+        self.record_usage(injected);
+        let object = self.handle_identifier(
+            loc,
+            E::Identifier::init(injected).with_can_be_removed_if_unused(true),
+            None,
+            UsedAs::Object,
+            true,
+        );
+        let mut parts = BumpVec::<&'a [u8]>::new_in(self.arena);
+        parts.extend(strings::split(rest, b"."));
+        Some(self.member_expression(loc, object, &parts))
+    }
+
+    /// The symbol of the export `name` of `inject`, when that is what `name` means where the
+    /// parser is: the symbol in the scope, or the one that `declare_injected_name` kept out of
+    /// the scope because `name` has a define too.
+    fn injected_named(&self, inject: &crate::InjectedFiles<'_>, name: &[u8]) -> Option<Ref> {
+        match self.scope_member(name).ok()? {
+            Some(declared) if self.is_injected(declared) => Some(declared),
+            Some(declared) if !self.is_free_name(declared) => None,
+            _ => Some(self.injected_ref(inject.index_of_name(name)?)),
+        }
+    }
+
+    /// The symbol that `name` has where the parser is, as `find_symbol` reads the scopes, but
+    /// without a new symbol for a name that no scope has. `Err`: a `with` statement or a
+    /// TypeScript namespace says what the name is.
+    fn scope_member(&self, name: &[u8]) -> Result<Option<Ref>, ()> {
+        let hash = Scope::get_member_hash(name);
+        for scope in self.open_scopes() {
+            let in_namespace = scope.ts_namespace.is_some_and(|namespace| {
+                let exported: &js_ast::TSNamespaceMemberMap = &namespace.exported_members;
+                exported.get(name).is_some()
+            });
+            if in_namespace || scope.kind == js_ast::scope::Kind::With {
+                return Err(());
+            }
+            if let Some(member) = scope.get_member_with_hash(name, hash) {
+                return Ok(Some(member.ref_));
+            }
+        }
+        Ok(None)
+    }
+
+    /// False for a symbol that is no export of `inject`: the caller reports the assignment.
+    #[cold]
+    #[inline(never)]
+    fn report_assignment_to_injected(&mut self, ref_: Ref, loc: bun_ast::Loc) -> bool {
+        if !self.is_injected(ref_) {
+            return false;
+        }
+        let Some(inject) = self.options.inject else {
+            return false;
+        };
+        let Some((file, export)) = inject.name_at(ref_.inner_index() - self.injected_first) else {
+            return false;
+        };
+        let notes: Box<[bun_ast::Data]> = Box::new([bun_ast::range_data(
+            Some(&file.source),
+            bun_ast::Range {
+                loc: export.loc,
+                len: export.name.len() as i32,
+            },
+            format!(
+                "The symbol \"{}\" was exported from \"{}\" here:",
+                bstr::BStr::new(&export.name),
+                bstr::BStr::new(file.source.path.pretty),
+            )
+            .into_bytes(),
+        )]);
+        self.log().add_range_error_fmt_with_notes(
+            Some(self.source),
+            js_lexer::range_of_identifier(self.source, loc),
+            notes,
+            format_args!(
+                "Cannot assign to \"{}\" because it's an import from an injected file",
+                bstr::BStr::new(&export.name),
+            ),
+        );
+        true
+    }
+
+    /// An assignment to a property access that a define stands for is left as it is written.
+    /// When the define stands for an export of `inject`, that is an assignment to an import.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn check_assignment_to_injected_path(
+        &mut self,
+        inject: &'a crate::InjectedFiles<'a>,
+        define: &DefineData,
+        loc: bun_ast::Loc,
+    ) {
+        let Some(name) = define.original_name() else {
+            return;
+        };
+        if !matches!(define.value, js_ast::ExprData::EIdentifier(_))
+            || !strings::contains_char(name, b'.')
+        {
+            return;
+        }
+        if let Some(index) = inject.index_of_name(name) {
+            self.report_assignment_to_injected(self.injected_ref(index), loc);
+        }
+    }
+
+    /// The global `name`, for code that the parser writes itself (`Object` in the metadata of a
+    /// decorator, `TypeError`). An export of `inject` with that name does not stand in for it.
+    pub(crate) fn find_global(&mut self, loc: bun_ast::Loc, name: &'a [u8]) -> Ref {
+        let found = self.find_symbol(loc, name).expect("unreachable").r#ref;
+        if self.is_injected(found) {
+            return self.global_behind_injected(found, name);
+        }
+        found
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn global_behind_injected(&mut self, injected: Ref, name: &'a [u8]) -> Ref {
+        self.ignore_usage(injected);
+        let existing = self
+            .module_scope()
+            .generated
+            .slice()
+            .iter()
+            .copied()
+            .find(|generated| {
+                let symbol = &self.symbols[generated.inner_index() as usize];
+                symbol.kind == js_ast::symbol::Kind::Unbound && symbol.original_name == name
+            });
+        let global = existing.unwrap_or_else(|| {
+            let global = self.new_symbol(js_ast::symbol::Kind::Unbound, name);
+            VecExt::append(&mut self.module_scope_mut().generated, global);
+            global
+        });
+        self.record_usage(global);
+        global
     }
 
     pub(crate) fn generate_react_refresh_import(
@@ -5175,8 +5517,62 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .iter()
                 .map(|b| -> &'a [u8] { arena.alloc_slice_copy(b) }),
         );
+        if let Some(inject) = self.options.inject
+            && let Some(injected) = self.jsx_member_as_injected(inject, loc, parts)
+        {
+            return injected;
+        }
         self.jsx_strings_to_member_expression(loc, parts)
             .expect("unreachable")
+    }
+
+    /// `React.createElement` of classic JSX, when `inject` has an export with that name,
+    /// `export { h as "React.createElement" }`: the export. As for a property access that
+    /// somebody wrote, the first name has to be free in the module, and a define of the same
+    /// path wins. (A define is not applied to the factory, so the factory is then as written.)
+    #[cold]
+    #[inline(never)]
+    fn jsx_member_as_injected(
+        &mut self,
+        inject: &'a crate::InjectedFiles<'a>,
+        loc: bun_ast::Loc,
+        parts: &[&'a [u8]],
+    ) -> Option<Expr> {
+        if parts.len() < 2 || !inject.has_dotted_names() {
+            return None;
+        }
+        let index = inject.index_of_path(parts)?;
+        let (_, export) = inject.name_at(index)?;
+        let is_free = match self.scope_member(parts[0]) {
+            Ok(Some(declared)) => self.is_injected(declared) || self.is_free_name(declared),
+            Ok(None) => true,
+            Err(()) => false,
+        };
+        if !is_free {
+            return None;
+        }
+        // `InjectedFiles::define_with_dotted_names` made the row of this path, unless `define`
+        // has a value for it.
+        let defines = self.define;
+        let defined = defines
+            .dots_for(parts[parts.len() - 1])?
+            .iter()
+            .find(|row| {
+                row.parts.len() == parts.len()
+                    && row.parts.iter().zip(parts).all(|(a, b)| **a == **b)
+            })?;
+        if defined.data.original_name() != Some(&*export.name) {
+            return None;
+        }
+        let injected = self.injected_ref(index);
+        self.record_usage(injected);
+        Some(self.handle_identifier(
+            loc,
+            E::Identifier::init(injected),
+            None,
+            UsedAs::Value,
+            true,
+        ))
     }
 
     fn member_expression(
@@ -6854,6 +7250,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let original_name = define_data
                     .original_name()
                     .expect("identifier define must have original_name");
+                if let Some(inject) = self.options.inject
+                    && let Some(injected) =
+                        self.define_value_as_injected(inject, loc, original_name, used_as)
+                {
+                    return injected;
+                }
                 return self.handle_identifier(loc, id, Some(original_name), used_as, true);
             }
             js_ast::ExprData::EString(str_) => {
@@ -6930,9 +7332,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     // when there's actually no symbol by that name, we return Ref.None
                     // If a symbol had already existed by that name, we return .unbound
+                    // `define` wins over `inject`, so a name of `inject` is as good a root as a global.
                     return result.r#ref.is_empty()
                         || self.symbols[result.r#ref.inner_index() as usize].kind
-                            == js_ast::symbol::Kind::Unbound;
+                            == js_ast::symbol::Kind::Unbound
+                        || self.is_injected(result.r#ref);
                 }
             }
             _ => {}
@@ -7563,13 +7967,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         ts_metadata: bun_ast::ts::Metadata,
     ) -> Result<Expr, crate::Error> {
         use bun_ast::ts::Metadata as M;
-        // Local: `find_symbol` for a builtin name as an E::Identifier expr.
+        // Local: `find_global` for a builtin name as an E::Identifier expr.
         macro_rules! ident {
             ($name:expr) => {{
-                let r = self
-                    .find_symbol(bun_ast::Loc::EMPTY, $name)
-                    .expect("unreachable")
-                    .r#ref;
+                let r = self.find_global(bun_ast::Loc::EMPTY, $name);
                 self.new_expr(E::Identifier::init(r), bun_ast::Loc::EMPTY)
             }};
         }
@@ -7593,6 +7994,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             M::MPromise => ident!(b"Promise"),
             M::MIdentifier(ref_) => {
+                let ref_ = self.injected_type_name(ref_);
                 self.record_usage(ref_);
                 let e = if self.is_import_item.contains_key(&ref_) {
                     self.note_import_use(ref_, UsedAs::Value);
@@ -7659,17 +8061,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     i -= 1;
                 }
 
-                if self.is_import_item.contains_key(&refs[0]) {
+                let first = self.injected_type_name(refs[0]);
+                if !first.eql(refs[0]) {
+                    self.record_usage(first);
+                }
+                if self.is_import_item.contains_key(&first) {
                     *current_expr = self.new_expr(
                         E::ImportIdentifier {
-                            ref_: refs[0],
+                            ref_: first,
                             ..Default::default()
                         },
                         bun_ast::Loc::EMPTY,
                     );
                 } else {
-                    *current_expr =
-                        self.new_expr(E::Identifier::init(refs[0]), bun_ast::Loc::EMPTY);
+                    *current_expr = self.new_expr(E::Identifier::init(first), bun_ast::Loc::EMPTY);
                 }
 
                 let dot_identifier = *current_expr;
@@ -9314,6 +9719,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             dirname_ref: Ref::NONE,
             import_meta_ref: Ref::NONE,
             hmr_api_ref: Ref::NONE,
+            injected_first: js_ast::base::RefInt::MAX,
             bundler_feature_flag_ref: Ref::NONE,
             in_branch_condition: false,
             has_classic_runtime_warned: false,

@@ -124,6 +124,9 @@ pub struct BundleV2<'a> {
     /// `clean`: see `write_output_files_to_disk`.
     pub clean: Option<Box<crate::options::CleanOutputs>>,
 
+    /// `inject`: `None` for a bundle without the option.
+    pub(crate) inject: Option<Box<Injected<'a>>>,
+
     /// Barrel optimization: tracks which exports have been requested from each
     /// module encountered during barrel BFS. Keys are source indices. Values
     /// track requested export names for deduplication and cycle detection.
@@ -135,6 +138,26 @@ pub struct BundleV2<'a> {
     /// dense and this is probed once per import in `on_parse_task_complete`
     /// (the main-thread parse-phase throughput limiter).
     pub(crate) requested_exports: Vec<Option<RequestedExports>>,
+}
+
+/// `inject`: what a bundle with the option holds. See `BundleV2::parse_injected_files`.
+#[derive(Default)]
+pub(crate) struct Injected<'a> {
+    /// The modules of the files in the graph of the bundle's target, by their place in the
+    /// option. `None`: the path gave no module.
+    pub(crate) sources: Vec<Option<IndexInt>>,
+    /// The parse results of those modules, held until the last one is in.
+    #[expect(
+        clippy::vec_box,
+        reason = "each is the Box that its parse thread made, and goes on as that"
+    )]
+    pub(crate) parked: Vec<Box<crate::parse_task::Result<'a>>>,
+    /// What every other module is parsed with. `None` until the files are parsed, and not
+    /// written after that: the parse threads read it.
+    pub(crate) files: Option<Box<bun_js_parser::InjectedFiles<'a>>>,
+    /// A module was made as an entry point. The first one has
+    /// `ParseTask::reads_target_from_hashbang`: module 1 is a file of the option here.
+    pub(crate) has_entry_point: bool,
 }
 
 /// For the files whose target is not the one of `BundleV2::transpiler`.
@@ -257,6 +280,12 @@ impl<'a> BundleV2<'a> {
     #[inline]
     pub(crate) fn client_transpiler_ref(&self) -> Option<&Transpiler<'a>> {
         self.target_transpilers.client()
+    }
+
+    /// `inject`: what a module that is not a file of the option is parsed with.
+    #[inline]
+    pub(crate) fn injected_files(&self) -> Option<&bun_js_parser::InjectedFiles<'a>> {
+        self.inject.as_deref()?.files.as_deref()
     }
 
     /// Safe projection of the `plugins` backref (opaque C++ `BunPlugin`).
@@ -2615,6 +2644,7 @@ pub mod bv2_impl {
             self.enqueue_entry_item_impl(
                 result,
                 is_entry_point,
+                EntryRole::EntryPoint,
                 target,
                 loader,
                 EntryPathSource::Resolver,
@@ -2625,6 +2655,7 @@ pub mod bv2_impl {
             &mut self,
             result: &_resolver::Result<'_>,
             is_entry_point: bool,
+            role: EntryRole,
             target: options::Target,
             loader: Option<Loader>,
             path_source: EntryPathSource,
@@ -2637,11 +2668,18 @@ pub mod bv2_impl {
                     err: Error::ModuleNotFound,
                     entry_point: path.text,
                 };
-                self.transpiler.log().add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!("{failure}"),
-                );
+                match role {
+                    EntryRole::EntryPoint => self.transpiler.log().add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!("{failure}"),
+                    ),
+                    EntryRole::Injected => self.transpiler.log().add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!("{}", failure.of_injected_file()),
+                    ),
+                }
                 return Ok(None);
             }
 
@@ -2687,6 +2725,13 @@ pub mod bv2_impl {
             let mut task = Box::new(ParseTask::init(result, task_path, source_index, self));
             task.loader = Some(loader);
             task.is_entry_point = is_entry_point;
+            task.is_injected_file = role == EntryRole::Injected;
+            if is_entry_point
+                && let Some(inject) = self.inject.as_deref_mut()
+                && !core::mem::replace(&mut inject.has_entry_point, true)
+            {
+                task.reads_target_from_hashbang = true;
+            }
             task.known_target = target;
             task.jsx.development = self
                 .transpiler_for_target(target)
@@ -2709,9 +2754,11 @@ pub mod bv2_impl {
                 self.graph.pool().schedule(task);
             }
 
-            self.graph
-                .entry_points
-                .push(bun_ast::Index::init(source_index.get()));
+            if role != EntryRole::Injected {
+                self.graph
+                    .entry_points
+                    .push(bun_ast::Index::init(source_index.get()));
+            }
 
             Ok(Some(source_index.get()))
         }
@@ -2784,6 +2831,7 @@ pub mod bv2_impl {
                 asynchronous: false,
                 has_any_top_level_await_modules: false,
                 clean: None,
+                inject: None,
                 requested_exports: Vec::new(),
             });
             if let Some(bo) = bake_options {
@@ -2981,6 +3029,16 @@ pub mod bv2_impl {
             // (variant != .dev_server)
             self.reserve_source_indexes_for_bake()?;
 
+            // The files of `inject` are parsed first, so that their exports are listed for the
+            // parse of every other module. What they import is resolved behind the entry
+            // points, as esbuild does it: a module that is an entry point and that a file of
+            // the option imports is then made as an entry point.
+            let injected = if self.transpiler.options.inject.is_some() {
+                self.parse_injected_files()?
+            } else {
+                Vec::new()
+            };
+
             // Setup entry points
             let num_entry_points = data.len();
             self.graph.entry_points.reserve(num_entry_points);
@@ -3001,9 +3059,284 @@ pub mod bv2_impl {
                     continue;
                 }
 
-                let _ = self.enqueue_unmatched_entry_point(entry_point)?;
+                if let EntryPointModule::Existing(index) =
+                    self.enqueue_unmatched_entry_point(entry_point)?
+                {
+                    self.add_injected_file_as_entry_point(index);
+                }
+            }
+
+            for result in injected {
+                self.increment_scan_counter();
+                Self::on_parse_task_complete(result, self);
             }
             Ok(())
+        }
+
+        /// `inject`: parses the files of the option in front of every other module, and lists
+        /// what they export for the parse of the others. Returns their parse results. The
+        /// caller handles them when the entry points are made: their imports are resolved
+        /// then, with the list in place, so a module that they import can name the exports.
+        #[cold]
+        #[inline(never)]
+        #[expect(
+            clippy::vec_box,
+            reason = "each is the Box that its parse thread made, and goes on as that"
+        )]
+        fn parse_injected_files(&mut self) -> Result<Vec<Box<parse_task::Result<'a>>>, Error> {
+            let paths = self.transpiler.options.inject.clone().unwrap_or_default();
+            if paths.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.inject = Some(Box::new(super::Injected {
+                sources: vec![None; paths.len()],
+                ..Default::default()
+            }));
+
+            for (position, path) in paths.iter().enumerate() {
+                if !self.dispatch_injected_path_to_plugins(path, position) {
+                    self.enqueue_unmatched_injected_file(path, position)?;
+                }
+            }
+
+            // `on_parse_task_complete` holds the results of this pass.
+            self.wait_for_parse();
+
+            self.list_injected_files();
+
+            Ok(match self.inject.as_deref_mut() {
+                Some(inject) => core::mem::take(&mut inject.parked),
+                None => Vec::new(),
+            })
+        }
+
+        /// True when the onResolve plugins have the path. `on_resolve` takes it from there.
+        fn dispatch_injected_path_to_plugins(&mut self, path: &[u8], position: usize) -> bool {
+            let Some(plugins) = self.plugins_ref() else {
+                return false;
+            };
+            let mut as_file = Fs::Path::init(path);
+            as_file.namespace = b"file";
+            if !plugins.has_any_matches(&as_file, false) {
+                return false;
+            }
+            self.increment_scan_counter();
+            self.dispatch_resolve(jsc_api::JSBundler::MiniImportRecord {
+                kind: ImportKind::EntryPointBuild,
+                source_file: b"",
+                namespace: b"file",
+                specifier: self.arena().alloc_slice_copy(path),
+                importer_source_index: INJECTED_PATH,
+                import_record_index: position as u32,
+                range: bun_ast::Range::NONE,
+                original_target: self.transpiler.options.target,
+                loader: None,
+            });
+            true
+        }
+
+        /// A path of `inject` that no onResolve plugin resolves: a file in memory, or what the
+        /// resolver finds for an entry point with that path.
+        fn enqueue_unmatched_injected_file(
+            &mut self,
+            path: &[u8],
+            position: usize,
+        ) -> Result<(), Error> {
+            if let Some(file_map) = self.file_map
+                && let Some(in_memory) =
+                    file_map.resolve(self.arena(), b"", path, ImportKind::EntryPointBuild)
+            {
+                return self.enqueue_injected_file(
+                    &in_memory,
+                    path,
+                    position,
+                    EntryPathSource::Resolver,
+                );
+            }
+
+            let dot_slash = OnceCell::new();
+            match self.transpiler.resolve_injected_file(path, &dot_slash) {
+                Ok(resolved) => {
+                    self.enqueue_injected_file(&resolved, path, position, EntryPathSource::Resolver)
+                }
+                // It is in the log.
+                Err(_) => Ok(()),
+            }
+        }
+
+        /// Makes the module of a file of `inject`, in the graph of the bundle's target.
+        /// `typed`: the path as the option has it.
+        fn enqueue_injected_file(
+            &mut self,
+            resolved: &_resolver::Result<'_>,
+            typed: &[u8],
+            position: usize,
+            path_source: EntryPathSource,
+        ) -> Result<(), Error> {
+            let Some(path) = resolved.path_const() else {
+                return Ok(());
+            };
+            // A stylesheet and a page are parsed in ways of their own. Any other loader is
+            // checked when the file is parsed: an onLoad plugin can make JavaScript of it.
+            let loader = self.requested_file_loader(path, None);
+            if matches!(loader, Loader::Css | Loader::Html) {
+                self.log_not_injectable(typed, loader);
+                return Ok(());
+            }
+
+            let target = self.transpiler.options.target;
+            // The same file twice in the option is one module: `None`.
+            let source_index = self.enqueue_entry_item_impl(
+                resolved,
+                false,
+                EntryRole::Injected,
+                target,
+                None,
+                path_source,
+            )?;
+            if let (Some(source_index), Some(inject)) = (source_index, self.inject.as_deref_mut()) {
+                inject.sources[position] = Some(source_index);
+            }
+            Ok(())
+        }
+
+        fn log_not_injectable(&self, path: &[u8], loader: Loader) {
+            self.transpiler.log().add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "Cannot inject {}: its loader is \"{}\", and only JavaScript and TypeScript can be injected",
+                    bun_core::fmt::quote(path),
+                    <&'static str>::from(loader),
+                ),
+            );
+        }
+
+        /// Makes `Injected::files` from the parse results that `on_parse_task_complete` held.
+        fn list_injected_files(&mut self) {
+            let Some(inject) = self.inject.as_deref() else {
+                return;
+            };
+            let mut files = Vec::with_capacity(inject.sources.len());
+            for &source_index in inject.sources.iter().flatten() {
+                let mut exports = Vec::new();
+                // Only the message that shows where a name is exported reads the text. It is
+                // borrowed: the text of a module lives as long as the bundle.
+                let mut contents = std::borrow::Cow::Borrowed(b"".as_slice());
+                let parsed = inject.parked.iter().find_map(|result| match &result.value {
+                    parse_task::ResultValue::Success(success)
+                        if success.source.index.0 == source_index =>
+                    {
+                        Some(success)
+                    }
+                    _ => None,
+                });
+                if let Some(parsed) = parsed
+                    && !parsed.loader.is_javascript_like()
+                {
+                    self.log_not_injectable(parsed.source.path.pretty, parsed.loader);
+                } else if let Some(parsed) = parsed
+                    // The names of `export` statements. What a CommonJS module assigns to
+                    // `exports` is known only in part, so such a file is imported and gives no name.
+                    && matches!(
+                        parsed.ast.exports_kind,
+                        ExportsKind::Esm | ExportsKind::EsmWithDynamicFallback
+                    )
+                {
+                    contents.clone_from(&parsed.source.contents);
+                    for (name, export) in parsed.ast.named_exports.iter() {
+                        let name: &[u8] = name;
+                        // `default` is not a name that code can write.
+                        if name == b"default" {
+                            continue;
+                        }
+                        exports.push(bun_js_parser::InjectedExport::new(name, export.alias_loc));
+                    }
+                }
+                files.push(bun_js_parser::InjectedFile {
+                    source: bun_ast::Source {
+                        path: self.graph.input_files.items_source()[source_index as usize].path,
+                        contents,
+                        index: bun_ast::Index(source_index),
+                        ..Default::default()
+                    },
+                    exports: exports.into_boxed_slice(),
+                });
+            }
+            let files = Box::new(bun_js_parser::InjectedFiles::new(files.into_boxed_slice()));
+            if let Some(inject) = self.inject.as_deref_mut() {
+                inject.files = Some(files);
+            }
+        }
+
+        /// An entry point whose module a path of `inject` made first is an entry point too, with
+        /// every export that the file has.
+        fn add_injected_file_as_entry_point(&mut self, index: IndexInt) {
+            let is_injected = self
+                .inject
+                .as_deref()
+                .is_some_and(|inject| inject.sources.contains(&Some(index)));
+            if is_injected
+                && !self
+                    .graph
+                    .entry_points
+                    .iter()
+                    .any(|entry_point| entry_point.get() == index)
+            {
+                let slot = self.graph.entry_points.len() as u32;
+                self.set_existing_entry_point(slot, index);
+            }
+        }
+
+        /// The module that an import of a file of `inject` is for, when the importer has
+        /// another target than the bundle. The parser wrote `main`, the module in the bundle's
+        /// own graph. A target that the bundle's own transpiler builds, the one that a `#!`
+        /// line names, has that module too. The graph of a transpiler of its own, the scripts
+        /// of a page in a build for a server, gets a module of the same file, made here for
+        /// its first importer.
+        #[cold]
+        #[inline(never)]
+        fn injected_module_in_graph(&mut self, main: Index, target: options::Target) -> Index {
+            let is_main = self
+                .inject
+                .as_deref()
+                .is_some_and(|inject| inject.sources.contains(&Some(main.get())));
+            if !is_main {
+                return main;
+            }
+            let path = self.graph.input_files.items_source()[main.get() as usize].path;
+            if let Some(existing) = self.path_to_source_index_map(target).get_path(&path) {
+                return Index::init(existing);
+            }
+            let main_transpiler: *const Transpiler<'a> = &raw const *self.transpiler;
+            if core::ptr::eq(self.transpiler_for_target(target), main_transpiler) {
+                self.path_to_source_index_map(target)
+                    .put_path(&path, main.get())
+                    .expect("oom");
+                return main;
+            }
+            let loader = self.graph.input_files.items_loader()[main.get() as usize];
+            let resolved = _resolver::Result {
+                path_pair: _resolver::PathPair {
+                    primary: path,
+                    secondary: None,
+                },
+                primary_side_effects_data: self.graph.input_files.items_side_effects()
+                    [main.get() as usize],
+                jsx: self.transpiler_for_target(target).options.jsx.clone(),
+                ..Default::default()
+            };
+            match self.enqueue_entry_item_impl(
+                &resolved,
+                false,
+                EntryRole::Injected,
+                target,
+                Some(loader),
+                EntryPathSource::OnResolvePlugin,
+            ) {
+                Ok(Some(source_index)) => Index::init(source_index),
+                _ => main,
+            }
         }
 
         /// An entry point that no onResolve plugin resolves.
@@ -3131,6 +3464,7 @@ pub mod bv2_impl {
             let source_index = match self.enqueue_entry_item_impl(
                 answer,
                 true,
+                EntryRole::EntryPoint,
                 target,
                 loader,
                 EntryPathSource::OnResolvePlugin,
@@ -4622,6 +4956,13 @@ pub mod bv2_impl {
                     // The file could be on disk.
                     if resolve.import_record.namespace == b"file" {
                         if resolve.import_record.kind == ImportKind::EntryPointBuild {
+                            if resolve.import_record.importer_source_index == INJECTED_PATH {
+                                let _ = this.enqueue_unmatched_injected_file(
+                                    resolve.import_record.specifier,
+                                    resolve.import_record.import_record_index as usize,
+                                );
+                                return;
+                            }
                             if this.framework.is_none() {
                                 // `Bun.build` and `bun build`: the entry point goes on as if no plugin matched it.
                                 let slot = resolve.import_record.import_record_index;
@@ -4743,7 +5084,13 @@ pub mod bv2_impl {
                                 None,
                                 bun_ast::Loc::EMPTY,
                                 format_args!(
-                                    "The entry point {} cannot be marked as external",
+                                    "The {} {} cannot be marked as external",
+                                    if resolve.import_record.importer_source_index == INJECTED_PATH
+                                    {
+                                        "injected path"
+                                    } else {
+                                        "entry point"
+                                    },
                                     bun_core::fmt::quote(resolve.import_record.specifier),
                                 ),
                             );
@@ -4772,7 +5119,14 @@ pub mod bv2_impl {
                         jsx: this.transpiler_for_target(target).options.jsx.clone(),
                         ..Default::default()
                     };
-                    if is_entry_point {
+                    if resolve.import_record.importer_source_index == INJECTED_PATH {
+                        let _ = this.enqueue_injected_file(
+                            &answer,
+                            resolve.import_record.specifier,
+                            resolve.import_record.import_record_index as usize,
+                            EntryPathSource::OnResolvePlugin,
+                        );
+                    } else if is_entry_point {
                         this.enqueue_answered_entry_point(&resolve.import_record, &answer);
                     } else {
                         let scheduled = this.resolve_records_of_parsed_file(
@@ -5709,6 +6063,20 @@ pub mod bv2_impl {
 
     const DEV_SERVER_HTML_IMPORT_ERROR: &str = "Browser builds cannot import HTML files.";
 
+    /// What `enqueue_entry_item_impl` makes of a module.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum EntryRole {
+        /// The module goes on `graph.entry_points`.
+        EntryPoint,
+        /// A file of `inject`: a root of the bundle that is parsed as it is written. It is an
+        /// entry point too when the build names it as one (`add_injected_file_as_entry_point`).
+        Injected,
+    }
+
+    /// `MiniImportRecord::importer_source_index` of a path of `inject` at the onResolve plugins.
+    /// `import_record_index` is then the place of the path in the option.
+    const INJECTED_PATH: u32 = u32::MAX - 1;
+
     /// Who named the path of an entry point.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum EntryPathSource {
@@ -5775,12 +6143,20 @@ pub mod bv2_impl {
                 !self.transpiler.options.alias.is_empty() && source.index.0 != Index::RUNTIME.get();
             let mut estimated_resolve_queue_count: usize = 0;
             for import_record in ctx.import_records.iter_mut() {
-                if import_record
-                    .flags
-                    .contains(bun_ast::ImportRecordFlags::IS_INTERNAL)
-                {
-                    import_record.tag = bun_ast::ImportRecordTag::Runtime;
-                    import_record.source_index = Index::RUNTIME;
+                if import_record.flags.intersects(
+                    bun_ast::ImportRecordFlags::IS_INTERNAL
+                        | bun_ast::ImportRecordFlags::IS_INJECTED,
+                ) {
+                    if import_record
+                        .flags
+                        .contains(bun_ast::ImportRecordFlags::IS_INTERNAL)
+                    {
+                        import_record.tag = bun_ast::ImportRecordTag::Runtime;
+                        import_record.source_index = Index::RUNTIME;
+                    } else if ctx.target != self.transpiler.options.target {
+                        import_record.source_index =
+                            self.injected_module_in_graph(import_record.source_index, ctx.target);
+                    }
                 }
 
                 // For non-dev-server builds, barrel-deferred records need their
@@ -6720,7 +7096,8 @@ pub mod bv2_impl {
                     path_to_source_index_map.get_keyed(&record.path, key_loader)
                     && !record.flags.intersects(
                         bun_ast::ImportRecordFlags::AT_ON_RESOLVE_PLUGINS
-                            | bun_ast::ImportRecordFlags::IS_EXTERNAL,
+                            | bun_ast::ImportRecordFlags::IS_EXTERNAL
+                            | bun_ast::ImportRecordFlags::IS_INJECTED,
                     )
                 {
                     if save_import_record_source_index
@@ -7087,6 +7464,19 @@ pub mod bv2_impl {
             this: &mut BundleV2<'a>,
         ) {
             bun_removable_features::removable_definition!(Bundler, Self::on_parse_task_complete);
+            // `inject`: the results of the files of the option wait for the last of them. Only
+            // the runtime is parsed with them. Once the list is made the parse threads read
+            // it, so nothing borrows `inject` mutably from then on.
+            if let Some(inject) = this.inject.as_deref()
+                && inject.files.is_none()
+                && parse_result.value.source_index() != Index::RUNTIME.get()
+            {
+                if let Some(inject) = this.inject.as_deref_mut() {
+                    inject.parked.push(parse_result);
+                }
+                this.decrement_scan_counter();
+                return;
+            }
             let _trace = crate::perf::trace("Bundler.onParseTaskComplete");
             // Borrowck rejects holding a `&this.graph` alias
             // across the `this.*` method calls below (each takes

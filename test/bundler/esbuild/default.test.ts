@@ -4086,19 +4086,20 @@ describe.concurrent("bundler", () => {
     files: {
       "/entry.js": ``,
     },
-    inject: ["/inject.js"],
+    inject: ["./inject.js"],
     bundleErrors: {
-      "/entry.js": ['Could not resolve "/inject.js"'],
+      "<bun>": ['Could not find the injected file "./inject.js"'],
     },
   });
+  // esbuild bundles the file once: its own snapshot of TestInjectDuplicate has no error.
   itBundled("default/InjectDuplicate", {
     files: {
       "/entry.js": ``,
       "/inject.js": `console.log('injected')`,
     },
     inject: ["/inject.js", "/inject.js"],
-    bundleErrors: {
-      "/entry.js": ['Duplicate injected file "/inject.js"'],
+    run: {
+      stdout: "injected",
     },
   });
   // TODO: runtime checks for these next two. i think esbuild is doing this one wrong.
@@ -4269,6 +4270,9 @@ describe.concurrent("bundler", () => {
       `,
     },
   });
+  // In esbuild a define replaces the factory of classic JSX, so "React.createElement": "el" puts
+  // the injected function there. Bun does not apply define to that factory, with or without
+  // inject. An export named 'React.createElement' is read: default/InjectJSXDotNames.
   // itBundled("default/InjectJSX", {
   //   files: {
   //     "/entry.jsx": `console.log(<><div/></>)`,
@@ -4283,109 +4287,137 @@ describe.concurrent("bundler", () => {
   //   },
   //   inject: ["/inject.js"],
   // });
-  // itBundled("default/InjectJSXDotNames", {
-  //   // GENERATED
-  //   files: {
-  //     "/entry.jsx": `console.log(<><div/></>)`,
-  //     "/inject.js": /* js */ `
-  //       function el() {}
-  //       function frag() {}
-  //       export {
-  //         el as 'React.createElement',
-  //         frag as 'React.Fragment',
-  //       }
-  //     `,
-  //   },
-  // });
-  // itBundled("default/InjectImportTS", {
-  //   // GENERATED
-  //   files: {
-  //     "/entry.ts": `console.log('here')`,
-  //     "/inject.js": /* js */ `
-  //       // Unused imports are automatically removed in TypeScript files (this
-  //       // is a mis-feature of the TypeScript language). However, injected
-  //       // imports are an esbuild feature so we get to decide what the
-  //       // semantics are. We do not want injected imports to disappear unless
-  //       // they have been explicitly marked as having no side effects.
-  //       console.log('must be present')
-  //     `,
-  //   },
-  //   format: "esm",
-  // });
-  // itBundled("default/InjectImportOrder", {
-  //   // GENERATED
-  //   files: {
-  //     "/entry.ts": /* ts */ `
-  //       import 'third'
-  //       console.log('third')
-  //     `,
-  //     "/inject-1.js": /* js */ `
-  //       import 'first'
-  //       console.log('first')
-  //     `,
-  //     "/inject-2.js": /* js */ `
-  //       import 'second'
-  //       console.log('second')
-  //     `,
-  //   },
-  //   inject: ["/inject-1.js", "/inject-2.js"],
-  // });
-  // itBundled("default/InjectAssign", {
-  //   // GENERATED
-  //   files: {
-  //     "/entry.js": /* js */ `
-  //       test = true
-  //       foo.bar = true
-  //       defined = true
-  //     `,
-  //     "/inject.js": /* js */ `
-  //       export let test = 0
-  //       let fooBar = 1
-  //       let someDefine = 2
-  //       export { fooBar as 'foo.bar' }
-  //       export { someDefine as 'some.define' }
-  //     `,
-  //   },
-  //   inject: ["/inject.js"],
-  //   define: {
-  //     defined: "some.define",
-  //   },
-  // });
-  // itBundled("default/InjectWithDefine", {
-  //   files: {
-  //     "/entry.js": /* js */ `
-  //       console.log(
-  //         // define wins over inject
-  //         both === 'define',
-  //         bo.th === 'defi.ne',
-  //         // define forwards to inject
-  //         first === 'success (identifier)',
-  //         fir.st === 'success (dot name)',
-  //       )
-  //     `,
-  //     "/inject.js": /* js */ `
-  //       export let both = 'inject'
-  //       export let first = 'TEST FAILED!'
-  //       export let second = 'success (identifier)'
+  itBundled("default/InjectJSXDotNames", {
+    files: {
+      "/entry.jsx": `console.log(<><div/></>)`,
+      "/inject.js": /* js */ `
+        function el() {}
+        function frag() {}
+        export {
+          el as 'React.createElement',
+          frag as 'React.Fragment',
+        }
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "jsx": "react" } }`,
+    },
+    inject: ["/inject.js"],
+    onAfterBundle(api) {
+      api
+        .expectFile("/out.js")
+        .toContain(`console.log(/* @__PURE__ */ el(frag, null, /* @__PURE__ */ el("div", null)));`);
+    },
+    run: {
+      stdout: "undefined",
+    },
+  });
+  itBundled("default/InjectImportTS", {
+    files: {
+      "/entry.ts": `console.log('here')`,
+      "/inject.js": /* js */ `
+        // Unused imports are automatically removed in TypeScript files (this
+        // is a mis-feature of the TypeScript language). However, injected
+        // imports are an esbuild feature so we get to decide what the
+        // semantics are. We do not want injected imports to disappear unless
+        // they have been explicitly marked as having no side effects.
+        console.log('must be present')
+      `,
+    },
+    format: "esm",
+    inject: ["/inject.js"],
+    run: {
+      stdout: "must be present\nhere",
+    },
+  });
+  itBundled("default/InjectImportOrder", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import 'third'
+        console.log('third')
+      `,
+      "/inject-1.js": /* js */ `
+        import 'first'
+        console.log('first')
+      `,
+      "/inject-2.js": /* js */ `
+        import 'second'
+        console.log('second')
+      `,
+      "/node_modules/first/index.js": `console.log('first package')`,
+      "/node_modules/second/index.js": `console.log('second package')`,
+      "/node_modules/third/index.js": `console.log('third package')`,
+    },
+    inject: ["/inject-1.js", "/inject-2.js"],
+    // The package "first" imports both injected files too. The first is already being loaded, so
+    // the second one runs in front of it. esbuild prints the same order.
+    run: {
+      stdout: "second package\nsecond\nfirst package\nfirst\nthird package\nthird",
+    },
+  });
+  itBundled("default/InjectAssign", {
+    files: {
+      "/entry.js": /* js */ `
+        test = true
+        foo.bar = true
+        defined = true
+      `,
+      "/inject.js": /* js */ `
+        export let test = 0
+        let fooBar = 1
+        let someDefine = 2
+        export { fooBar as 'foo.bar' }
+        export { someDefine as 'some.define' }
+      `,
+    },
+    inject: ["/inject.js"],
+    define: {
+      defined: "some.define",
+    },
+    bundleErrors: {
+      "/entry.js": [
+        `Cannot assign to "test" because it's an import from an injected file`,
+        `Cannot assign to "foo.bar" because it's an import from an injected file`,
+        `Cannot assign to "some.define" because it's an import from an injected file`,
+      ],
+    },
+  });
+  itBundled("default/InjectWithDefine", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log(
+          // define wins over inject
+          both === 'define',
+          bo.th === 'defi.ne',
+          // define forwards to inject
+          first === 'success (identifier)',
+          fir.st === 'success (dot name)',
+        )
+      `,
+      "/inject.js": /* js */ `
+        export let both = 'inject'
+        export let first = 'TEST FAILED!'
+        export let second = 'success (identifier)'
 
-  //       let both2 = 'inject'
-  //       let first2 = 'TEST FAILED!'
-  //       let second2 = 'success (dot name)'
-  //       export {
-  //         both2 as 'bo.th',
-  //         first2 as 'fir.st',
-  //         second2 as 'seco.nd',
-  //       }
-  //     `,
-  //   },
-  //   inject: ["/inject.js"],
-  //   define: {
-  //     "both": '"define"',
-  //     "bo.th": '"defi.ne"',
-  //     "first": "second",
-  //     "fir.st": "seco.nd",
-  //   },
-  // });
+        let both2 = 'inject'
+        let first2 = 'TEST FAILED!'
+        let second2 = 'success (dot name)'
+        export {
+          both2 as 'bo.th',
+          first2 as 'fir.st',
+          second2 as 'seco.nd',
+        }
+      `,
+    },
+    inject: ["/inject.js"],
+    define: {
+      "both": '"define"',
+      "bo.th": '"defi.ne"',
+      "first": "second",
+      "fir.st": "seco.nd",
+    },
+    run: {
+      stdout: "true true true true",
+    },
+  });
   itBundled("default/Outbase", {
     files: {
       "/a/b/c.js": `console.log('c')`,
@@ -4491,35 +4523,38 @@ describe.concurrent("bundler", () => {
       api.expectFile("/out/dead-code.js").toBe("");
     },
   });
-  // itBundled("default/InjectImportMeta", {
-  //   // GENERATED
-  //   files: {
-  //     "/entry.js": /* js */ `
-  //       console.log(
-  //         // These should be fully substituted
-  //         import.meta,
-  //         import.meta.foo,
-  //         import.meta.foo.bar,
+  itBundled("default/InjectImportMeta", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log(
+          // These should be fully substituted
+          import.meta,
+          import.meta.foo,
+          import.meta.foo.bar,
 
-  //         // Should just substitute "import.meta.foo"
-  //         import.meta.foo.baz,
+          // Should just substitute "import.meta.foo"
+          import.meta.foo.baz,
 
-  //         // This should not be substituted
-  //         import.meta.bar,
-  //       )
-  //     `,
-  //     "/inject.js": /* js */ `
-  //       let foo = 1
-  //       let bar = 2
-  //       let baz = 3
-  //       export {
-  //         foo as 'import.meta',
-  //         bar as 'import.meta.foo',
-  //         baz as 'import.meta.foo.bar',
-  //       }
-  //     `,
-  //   },
-  // });
+          // This should not be substituted
+          import.meta.bar,
+        )
+      `,
+      "/inject.js": /* js */ `
+        let foo = 1
+        let bar = 2
+        let baz = 3
+        export {
+          foo as 'import.meta',
+          bar as 'import.meta.foo',
+          baz as 'import.meta.foo.bar',
+        }
+      `,
+    },
+    inject: ["/inject.js"],
+    run: {
+      stdout: "1 2 3 undefined undefined",
+    },
+  });
   itBundled("default/DefineThis", {
     todo: true,
     files: {

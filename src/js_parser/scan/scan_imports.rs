@@ -278,11 +278,12 @@ impl<'a> ImportScanner<'a> {
                         {
                             // internal imports are presumed to be always used
                             // require statements cannot be stripped
-                            if !record!().flags.contains(import_record::Flags::IS_INTERNAL)
-                                && !record!()
-                                    .flags
-                                    .contains(import_record::Flags::WAS_ORIGINALLY_REQUIRE)
-                            {
+                            // a file of `inject` is imported for its side effects too
+                            if !record!().flags.intersects(
+                                import_record::Flags::IS_INTERNAL
+                                    | import_record::Flags::WAS_ORIGINALLY_REQUIRE
+                                    | import_record::Flags::IS_INJECTED,
+                            ) {
                                 record!().flags.insert(import_record::Flags::IS_UNUSED);
                                 continue;
                             }

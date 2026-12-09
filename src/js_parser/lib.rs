@@ -611,6 +611,9 @@ pub mod defines {
 }
 pub use defines::{Define, DefineData};
 
+pub mod inject;
+pub use inject::{InjectedExport, InjectedFile, InjectedFiles};
+
 // ─── from bun_js_printer::renamer ────────────────────────────────────────────
 // Only the slot-assignment helpers the parser calls (`P.rs:6658`) live here;
 // the full `NumberRenamer`/`MinifyRenamer` machinery stays in `bun_js_printer`

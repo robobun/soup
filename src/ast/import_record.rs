@@ -116,6 +116,11 @@ bitflags::bitflags! {
         /// `require()` of an ES module that has an export named "module.exports":
         /// the call returns that export and not the namespace.
         const RETURNS_MODULE_EXPORTS = 1 << 22;
+
+        /// The parser made this import of a file of `inject`. `source_index` is the module of that
+        /// file, which the bundle made first: the bundler asks no plugin and no resolver about
+        /// the import, and does not look `path` up.
+        const IS_INJECTED = 1 << 23;
     }
 }
 

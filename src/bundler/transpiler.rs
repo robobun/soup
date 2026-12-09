@@ -227,8 +227,26 @@ impl<'a> Transpiler<'a> {
         entry_point: &'e [u8],
         dot_slash: &'e OnceCell<Vec<u8>>,
     ) -> crate::Result<resolver::Result<'e>> {
+        self.resolve_input(entry_point, dot_slash, InputKind::EntryPoint)
+    }
+
+    /// A path of `inject` is looked up as an entry point is. Its messages name it differently.
+    pub fn resolve_injected_file<'e>(
+        &mut self,
+        path: &'e [u8],
+        dot_slash: &'e OnceCell<Vec<u8>>,
+    ) -> crate::Result<resolver::Result<'e>> {
+        self.resolve_input(path, dot_slash, InputKind::Injected)
+    }
+
+    fn resolve_input<'e>(
+        &mut self,
+        entry_point: &'e [u8],
+        dot_slash: &'e OnceCell<Vec<u8>>,
+        kind: InputKind,
+    ) -> crate::Result<resolver::Result<'e>> {
         match self._resolve_entry_point(entry_point, dot_slash) {
-            Ok(r) => self.reject_unbundleable_entry_point(r, entry_point),
+            Ok(r) => self.reject_unbundleable_entry_point(r, entry_point, kind),
             Err(err) => {
                 // Bust directory cache and try again
                 let top_level_dir = Fs::FileSystem::get().top_level_dir();
@@ -247,17 +265,25 @@ impl<'a> Transpiler<'a> {
                 // Only re-query if we previously had something cached.
                 if busted {
                     if let Ok(result) = self._resolve_entry_point(entry_point, dot_slash) {
-                        return self.reject_unbundleable_entry_point(result, entry_point);
+                        return self.reject_unbundleable_entry_point(result, entry_point, kind);
                     }
                     // ignore this error, we will print the original error
                 }
 
-                self.log().add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!("{}", EntryPointFailure { err, entry_point }),
-                );
-                Err(err)
+                let failure = EntryPointFailure { err, entry_point };
+                match kind {
+                    InputKind::EntryPoint => self.log().add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!("{failure}"),
+                    ),
+                    InputKind::Injected => self.log().add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!("{}", failure.of_injected_file()),
+                    ),
+                }
+                Err(failure.err)
             }
         }
     }
@@ -268,6 +294,7 @@ impl<'a> Transpiler<'a> {
         &self,
         resolved: resolver::Result<'e>,
         entry_point: &[u8],
+        kind: InputKind,
     ) -> crate::Result<resolver::Result<'e>> {
         let is_builtin = if resolved.flags.is_external() {
             true
@@ -278,12 +305,20 @@ impl<'a> Transpiler<'a> {
             resolved.path_pair.primary.namespace == b"node"
         };
 
+        let what = match kind {
+            InputKind::EntryPoint => "use",
+            InputKind::Injected => "inject",
+        };
+        let as_what = match kind {
+            InputKind::EntryPoint => " as an entry point",
+            InputKind::Injected => "",
+        };
         if is_builtin {
             self.log().add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "Cannot use \"{}\" as an entry point: it resolves to a builtin module",
+                    "Cannot {what} \"{}\"{as_what}: it resolves to a builtin module",
                     bstr::BStr::new(entry_point)
                 ),
             );
@@ -292,7 +327,7 @@ impl<'a> Transpiler<'a> {
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it",
+                    "Cannot {what} \"{}\"{as_what}: the \"browser\" field in package.json disables it",
                     bstr::BStr::new(entry_point)
                 ),
             );
@@ -389,6 +424,14 @@ impl<'a> Transpiler<'a> {
 
 use bun_resolver::tsconfig_json::TSConfigJSON;
 
+/// Whose path `Transpiler::resolve_input` looks up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    EntryPoint,
+    /// A path of `inject`.
+    Injected,
+}
+
 /// What a failed [`Transpiler::resolve_entry_point`] logs: `Could not find the entry point "x"`,
 /// or for another error, `Could not resolve the entry point "x": <error>`.
 pub struct EntryPointFailure<'a> {
@@ -398,17 +441,34 @@ pub struct EntryPointFailure<'a> {
 
 impl core::fmt::Display for EntryPointFailure<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.write_for(f, "entry point")
+    }
+}
+
+impl<'a> EntryPointFailure<'a> {
+    /// The same messages for a path of `inject`: `Could not find the injected file "x"`.
+    pub fn of_injected_file(&self) -> InjectedFileFailure<'_, 'a> {
+        InjectedFileFailure(self)
+    }
+
+    fn write_for(&self, f: &mut core::fmt::Formatter<'_>, what: &str) -> core::fmt::Result {
         let entry_point = bstr::BStr::new(self.entry_point);
         let name = self.err.name();
         if name == "ModuleNotFound" {
-            write!(f, "Could not find the entry point \"{entry_point}\"")
+            write!(f, "Could not find the {what} \"{entry_point}\"")
         } else {
             let why = bun_core::coreutils_error_map::Described(name);
-            write!(
-                f,
-                "Could not resolve the entry point \"{entry_point}\": {why}"
-            )
+            write!(f, "Could not resolve the {what} \"{entry_point}\": {why}")
         }
+    }
+}
+
+/// See [`EntryPointFailure::of_injected_file`].
+pub struct InjectedFileFailure<'f, 'a>(&'f EntryPointFailure<'a>);
+
+impl core::fmt::Display for InjectedFileFailure<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.write_for(f, "injected file")
     }
 }
 
@@ -1153,6 +1213,7 @@ impl<'a> Transpiler<'a> {
                     repl_mode: self.options.repl_mode,
                     lower_toml_datetimes: false,
                     is_entry_point: false,
+                    inject: None,
                 };
 
                 opts.features.emit_decorator_metadata = this_parse.emit_decorator_metadata;

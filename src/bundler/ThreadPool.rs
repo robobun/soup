@@ -278,6 +278,9 @@ pub struct Worker {
     /// `'static` stands for the borrow of `heap`.
     pub(crate) transpiler: Transpiler<'static>,
     other_transpiler: Option<Box<Transpiler<'static>>>,
+    /// `define` of `transpiler` and of `other_transpiler`, each with the rows for the names
+    /// of `inject` that have dots. Made for the first module that reads one.
+    defines_with_injected_names: [Option<Box<bun_js_parser::Define>>; 2],
 
     pub(crate) temporary_arena: bun_alloc::Arena,
     pub(crate) stmt_list: StmtList,
@@ -367,6 +370,7 @@ impl Worker {
             ctx,
             transpiler: Transpiler::for_worker(ctx.transpiler(), arena, log),
             other_transpiler: None,
+            defines_with_injected_names: [None, None],
             temporary_arena: bun_alloc::Arena::new(),
             stmt_list: StmtList::init(),
             // Shares `heap` with the parser: mimalloc caches only the last heap a thread touched.
@@ -395,5 +399,20 @@ impl Worker {
         }
 
         &mut self.transpiler
+    }
+
+    /// `transpiler`: one of this worker's two, as `transpiler_for_target` returned it.
+    pub(crate) fn define_with_injected_names(
+        &mut self,
+        transpiler: *const Transpiler<'static>,
+        inject: &bun_js_parser::InjectedFiles<'_>,
+    ) -> &'static bun_js_parser::Define {
+        let is_other = !core::ptr::eq(transpiler, &raw const self.transpiler);
+        let define = self.defines_with_injected_names[usize::from(is_other)].get_or_insert_with(
+            // SAFETY: the caller's pointer is to a transpiler that this worker owns.
+            || inject.define_with_dotted_names(unsafe { &(*transpiler).options.define }),
+        );
+        // SAFETY: boxed, and kept until the worker drops, after its last parse.
+        unsafe { bun_collections::detach_ref(&**define) }
     }
 }

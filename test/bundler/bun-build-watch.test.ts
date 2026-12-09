@@ -296,6 +296,23 @@ describe("Bun.build({ watch: true })", () => {
     await until(watcher, contains(`"one"`));
   });
 
+  test("rebuilds when a file of inject that did not exist is created, and when it changes", async () => {
+    using dir = tempDir("build-watch-missing-inject", { "index.ts": `console.log(answer);` });
+    await using watcher = Bun.build({
+      entrypoints: [join(String(dir), "index.ts")],
+      inject: [join(String(dir), "shim.ts")],
+      watch: true,
+    });
+    const first = await watcher.next();
+    expect(first.value!.success).toBe(false);
+
+    writeFileSync(join(String(dir), "shim.ts"), `export const answer = "one";`);
+    await until(watcher, contains(`"one"`));
+
+    writeFileSync(join(String(dir), "shim.ts"), `export const answer = "two";`);
+    await until(watcher, contains(`"two"`));
+  });
+
   test("goes on when the directory of the entry point is removed, and builds when it is back", async () => {
     using dir = tempDir("build-watch-entry-dir", { "src/index.ts": `console.log("one");` });
     await using watcher = Bun.build({ entrypoints: [join(String(dir), "src", "index.ts")], watch: true });

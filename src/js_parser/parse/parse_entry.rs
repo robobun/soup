@@ -177,6 +177,9 @@ pub struct Options<'a> {
     /// A bundle entry point: its own output is needed, so a `module.exports = require(...)`-only file stays a real
     /// module rather than becoming a redirect to what it re-exports.
     pub is_entry_point: bool,
+
+    /// `inject`: the exports that this module can name without an import. Only the bundler sets it.
+    pub inject: Option<&'a crate::InjectedFiles<'a>>,
 }
 
 impl<'a> Options<'a> {
@@ -196,6 +199,7 @@ impl<'a> Options<'a> {
     ///   user statements to rewrite.
     /// - `features.bundler_feature_flags` — `import { feature } from
     ///   "bun:bundle"` cannot appear in a synthetic single-expr AST.
+    /// - `inject` — a synthetic single-expr AST has no free name to bind.
     pub fn clone_for_lazy_export(&self) -> Options<'a> {
         let f = &self.features;
         Options {
@@ -271,6 +275,7 @@ impl<'a> Options<'a> {
             repl_mode: self.repl_mode,
             lower_toml_datetimes: self.lower_toml_datetimes,
             is_entry_point: self.is_entry_point,
+            inject: None,
         }
     }
 
@@ -351,6 +356,7 @@ impl<'a> Options<'a> {
             repl_mode: false,
             lower_toml_datetimes: loader == options::Loader::Toml,
             is_entry_point: false,
+            inject: None,
         };
         opts.jsx.parse = loader.is_jsx();
         opts
@@ -737,6 +743,11 @@ impl<'a> JavaScriptParser<'a, '_> {
         let mut parts = BumpVec::with_capacity_in(2, p.arena);
         parts.push(ns_export_part);
         parts.push(part);
+        // `inject`: an empty module has no name to bind, and it still imports the files, for
+        // what they do when they load. The linker reads the expression from `parts[1]`.
+        if let Some(inject) = p.options.inject {
+            p.import_injected_files(inject, &mut parts, 2)?;
+        }
 
         let exports_kind: js_ast::ExportsKind = 'brk: {
             if matches!(expr.data, js_ast::ExprData::EUndefined(_)) {
@@ -1071,6 +1082,10 @@ impl<'a, 'log> Parser<'a, 'log> {
             // The bundler requires a part for generated module wrappers. This
             // part must be at the start as it is referred to by index.
             before.push(js_ast::Part::default());
+
+            if let Some(inject) = p.options.inject {
+                p.declare_injected_files(inject);
+            }
         }
 
         // --inspect-brk
@@ -2548,6 +2563,13 @@ impl<'a, 'log> Parser<'a, 'log> {
         );
 
         if !before.is_empty() || !after.is_empty() {
+            // `inject`: like every import that the parser writes, behind the analysis of the
+            // module's format, which counts the imports that the module has itself. A bundle
+            // always has `before[0]`, the part that the bundler keeps for the module's
+            // wrapper, and the imports go behind it, in front of everything else.
+            if let Some(inject) = p.options.inject {
+                p.import_injected_files(inject, &mut before, 1)?;
+            }
             // Single up-front reserve; the inner
             // reserve() calls in prepend_from / append become no-ops.
             parts.reserve(before.len() + after.len());

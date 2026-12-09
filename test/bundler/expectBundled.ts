@@ -677,8 +677,8 @@ function expectBundled(
   if (!ESBUILD && mainFields) {
     throw new UnsupportedOptionError("mainFields not implemented in bun build");
   }
-  if (!ESBUILD && inject) {
-    throw new UnsupportedOptionError("inject not implemented in bun build");
+  if (!ESBUILD && inject && bundling === false) {
+    throw new UnsupportedOptionError("inject is not supported with --no-bundle in bun build");
   }
   if (!ESBUILD && loader) {
     const loaderValues = [...new Set(Object.values(loader))];
@@ -773,6 +773,8 @@ function expectBundled(
         Object.entries(alias).map(([name, to]) => [name, to.startsWith("/") ? path.join(root, to) : to]),
       );
     }
+    // The same for `inject`. Any other path is passed as it is, and looked up from the root.
+    const injectPaths = inject?.map(file => (file.startsWith("/") ? path.join(root, file) : file));
 
     if (generateOutput === false) outputPaths = [];
 
@@ -945,7 +947,7 @@ function expectBundled(
               ignoreDCEAnnotations && `--ignore-dce-annotations`,
               emitDCEAnnotations && `--emit-dce-annotations`,
               deprecatedNamespaceObjectSetters === false && `--no-deprecated-namespace-object-setters`,
-              // inject && inject.map(x => ["--inject", path.join(root, x)]),
+              injectPaths && injectPaths.map(file => ["--inject", file]),
               // jsx.preserve && "--jsx=preserve",
               // treeShaking === false && `--no-tree-shaking`, // ??
               keepNames && `--keep-names`,
@@ -970,7 +972,7 @@ function expectBundled(
               alias && Object.entries(alias).map(([name, to]) => `--alias:${name}=${to}`),
               packages && ["--packages", packages],
               conditions && `--conditions=${conditions.join(",")}`,
-              inject && inject.map(x => `--inject:${path.join(root, x)}`),
+              injectPaths && injectPaths.map(file => `--inject:${file}`),
               define && Object.entries(define).map(([k, v]) => `--define:${k}=${v}`),
               `--jsx=${jsx.runtime === "classic" ? "transform" : "automatic"}`,
               // jsx.preserve && "--jsx=preserve",
@@ -1285,6 +1287,7 @@ function expectBundled(
           entrypoints: [...entryPaths, ...(entryPointsRaw ?? [])],
           external,
           alias,
+          inject: injectPaths,
           allowUnresolved,
           banner,
           format,

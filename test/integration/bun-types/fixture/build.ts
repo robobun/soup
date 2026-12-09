@@ -36,6 +36,17 @@ Bun.build({
   alias: ["react=preact/compat"],
 });
 
+Bun.build({
+  entrypoints: ["hey"],
+  inject: ["./process-shim.js", "./buffer-shim.js"],
+});
+
+Bun.build({
+  entrypoints: ["hey"],
+  // @ts-expect-error
+  inject: "./process-shim.js",
+});
+
 // Build.CompileTarget should accept SIMD variants (issue #26247)
 expectAssignable<Bun.Build.CompileTarget>("bun-linux-x64-modern");
 expectAssignable<Bun.Build.CompileTarget>("bun-linux-x64-baseline");

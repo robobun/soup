@@ -1191,6 +1191,88 @@ error: Could not resolve: "preact/compat" (originally "react")
 note: "react" was replaced with "preact/compat" by the "alias" option. An alias is resolved from the current working directory, not from the importing file.
 ```
 
+### inject
+
+Imports files into every module of the bundle. Bun binds a name that a module uses and does not declare to the export of that name from one of the files. Defaults to `[]`.
+
+Use `inject` for a global that the target does not have, such as `process` or `Buffer` in a browser, or for a polyfill that has to run before the rest of the bundle.
+
+```ts title="process-shim.js" icon="/icons/javascript.svg"
+export const process = { platform: "browser", env: {}, cwd: () => "/" };
+```
+
+<Tabs>
+  <Tab title="JavaScript">
+    ```ts title="build.ts" icon="/icons/typescript.svg"
+    await Bun.build({
+      entrypoints: ['./index.tsx'],
+      outdir: './out',
+      target: 'browser',
+      inject: ['./process-shim.js'],
+    })
+    ```
+  </Tab>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun build ./index.tsx --outdir ./out --target browser --inject ./process-shim.js
+    ```
+  </Tab>
+</Tabs>
+
+Bun builds every module of the bundle, a dependency in `node_modules` too, as if the module began with `import { process } from "./process-shim.js"`:
+
+<CodeGroup>
+
+```ts title="index.tsx" icon="/icons/typescript.svg"
+console.log(process.cwd());
+```
+
+```js title="out/index.js" icon="/icons/javascript.svg"
+// process-shim.js
+var process = { platform: "browser", env: {}, cwd: () => "/" };
+
+// index.tsx
+console.log(process.cwd());
+```
+
+</CodeGroup>
+
+Bun follows the rules of esbuild's `inject`:
+
+- Bun looks up each path like an entry point: from the working directory. The path can be a file of a package, or one of the in-memory [`files`](#files). Bun asks [plugins](/bundler/plugins) about each path once, with the kind `"entry-point-build"`.
+- A plugin sets the option in `setup()` with `build.config.inject`. `build.initialOptions` is a copy of the options: an assignment to `initialOptions.inject`, which plugins for esbuild make, changes nothing.
+- A name that a module declares or imports itself stays the module's, in every scope. Bun binds only a name that would be a global.
+- The names come from the `export` statements of the file. Bun does not know the names of an `export * from` when it parses the file, so re-export them by name. `export default` gives no name. Bun imports a CommonJS file too, and that file gives no name.
+- Bun imports the files in the order of the option, in front of the imports that a module has itself, so the files run first. Bun also imports a file without exports: use one for a polyfill that only has to run.
+- The bundle has the files also when no module uses an export, because a file can do something when it loads. The bundle has a file of a package with `"sideEffects": false` only when a module uses one of its exports. Bun removes an export that no module uses, like any other.
+- Bun builds the injected files as you wrote them: one injected file does not get the exports of another. The modules that the injected files import do.
+- An assignment to an injected name fails the build, as an assignment to an import does. So does `delete` of the name.
+- `require`, `module` and `exports` belong to the bundler: an export with one of these names binds nothing. `__dirname` and `__filename` can be injected. Without a shim they are the path of the source file on the machine that builds, also inside an injected file.
+- Bun injects only JavaScript and TypeScript files.
+- The name of a Node.js module, such as `"buffer"`, fails the build for `target: "bun"` and `"node"`. For a browser the name is the polyfill that Bun bundles, and every export of the polyfill is a name: `Buffer`, and also `btoa` and `Blob`. Inject a file that exports the names that you want, `export { Buffer } from "buffer"`.
+- An injected file can use a top-level `await` when every module of the bundle is an ES module. A CommonJS module cannot wait for the file, and the output then fails to load.
+
+An export with dots in its name stands for that property access:
+
+```ts title="cwd-shim.js" icon="/icons/javascript.svg"
+const cwd = () => "/";
+export { cwd as "process.cwd" };
+```
+
+With this file, Bun replaces `process.cwd()` in a module with a call to the function, and leaves `process.platform` as you wrote it. Bun does not read the name through an optional chain: `process?.cwd?.()` stays as you wrote it. With the classic JSX runtime, an export named `"React.createElement"` is the function that Bun calls for an element.
+
+[`define`](#define) wins over `inject` for the same name. So does [`drop`](#drop): Bun removes the calls, and the name stays the global. The value of a define can be an injected name: with `define: { "import.meta.url": "importMetaUrl" }` and a file that exports `importMetaUrl`, every `import.meta.url` becomes that export. The value can also be a property of an injected name: `define: { API_URL: "config.api" }` with a file that exports `config`.
+
+`inject` is an option of `bun build` and `Bun.build`. The dev server, the HTML routes of `Bun.serve` and `bun ./index.html` do not read it, and `[serve.static]` in `bunfig.toml` has no such key. In a build for a server that imports an HTML file, Bun injects the files into the modules of the server and into the scripts of the page. A shim for both keeps the real global where there is one: `export const process = globalThis.process ?? { env: {} }`.
+
+`inject` needs a bundle. `bun build --no-bundle` stops with `--inject is not supported with --no-bundle`, and `bun build --app` with the same message for `--app`. [`bun compile`](/compiler/aot) and `bun build --compile --aot` stop with `TS100050: --aot does not support inject`. Build with `--no-aot`.
+
+If Bun cannot find a path, the build fails:
+
+```txt
+error: Could not find the injected file "./process-shim.js"
+```
+
 ### packages
 
 Controls whether package dependencies are included in the bundle. Possible values: `bundle` (default), `external`. Bun treats any import whose path does not start with `.`, `..`, or `/` as a package.
@@ -2298,6 +2380,7 @@ interface BuildConfig {
   plugins?: BunPlugin[];
   external?: string[];
   alias?: Record<string, string>; // bundle another package or a file in place of a package
+  inject?: string[]; // files that every module imports: a name that a module does not declare is their export
   packages?: "bundle" | "external";
   publicPath?: string;
   define?: Record<string, string>;

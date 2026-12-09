@@ -1007,6 +1007,8 @@ impl JSBundleCompletionTask {
             None => options::AllowUnresolved::All,
         };
         transpiler.options.alias = config.alias.clone();
+        transpiler.options.inject =
+            (!config.inject.is_empty()).then(|| config.inject.clone().into_boxed_slice());
         transpiler.options.code_splitting = config.code_splitting;
         transpiler.options.split_require = config.split_require;
         transpiler.options.emit_dce_annotations = config
@@ -1193,7 +1195,6 @@ impl JSBundleCompletionTask {
             } else {
                 None
             },
-            inject: Vec::new(),
             external: config.external.keys().to_vec(),
             loaders: config.loaders.clone(),
             main_fields: Vec::new(),

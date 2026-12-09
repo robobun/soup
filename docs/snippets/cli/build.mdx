@@ -142,6 +142,11 @@ bun build <entry points>
   Bundle another package or a file in place of a package, as <code>name=substitute</code>. Can be repeated
 </ParamField>
 
+<ParamField path="--inject" type="string">
+  Import a file into every module of the bundle. A name that a module does not declare is the file's export of that
+  name. Can be repeated
+</ParamField>
+
 <ParamField path="--allow-unresolved" type="string" default="*">
   Allow unresolved dynamic import()/require() specifiers matching these glob patterns. Pass <code>''</code> to allow
   opaque specifiers

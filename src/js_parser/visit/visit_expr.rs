@@ -1378,6 +1378,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         {
                             p.method_call_must_be_replaced_with_undefined = true;
                         }
+                    } else if let Some(inject) = p.options.inject {
+                        p.check_assignment_to_injected_path(inject, &define.data, expr.loc);
                     }
 
                     // Copy the side effect flags over in case this expression is unused

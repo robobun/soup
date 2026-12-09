@@ -172,9 +172,9 @@ impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, 
     fn global_ref(&mut self, name: &[u8]) -> js_ast::Ref {
         let p = &mut *self.p;
         let name = p.arena.alloc_slice_copy(name);
-        // current_scope is the component's FunctionBody here; find_symbol walks
+        // current_scope is the component's FunctionBody here; find_global walks
         // up to module scope.
-        p.find_symbol(bun_ast::Loc::EMPTY, name).expect("oom").r#ref
+        p.find_global(bun_ast::Loc::EMPTY, name)
     }
 
     fn record_usage(&mut self, ref_: js_ast::Ref) {

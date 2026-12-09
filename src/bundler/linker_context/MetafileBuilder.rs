@@ -346,8 +346,12 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
                 import.extend_from_slice(record.kind.label());
                 import.extend_from_slice(b"\"");
 
-                // Add "original" field if different from path
-                if !record.original_path.is_empty() && record.original_path != import_path {
+                // Add "original" field if different from path. Nobody wrote the import of a
+                // file of `inject`: what stands there is the path of the file on this machine.
+                if !record.original_path.is_empty()
+                    && record.original_path != import_path
+                    && !record.flags.contains(ImportRecordFlags::IS_INJECTED)
+                {
                     import.extend_from_slice(b",\n          \"original\": ");
                     write_json_string(&mut import, record.original_path)?;
                 }

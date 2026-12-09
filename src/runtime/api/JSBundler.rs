@@ -126,6 +126,8 @@ pub(crate) mod js_bundler {
         pub(crate) names: Names,
         pub(crate) external: StringSet,
         pub(crate) alias: options::PackageAliases,
+        /// `inject`, as written: the bundler resolves the paths as it does entry points.
+        pub(crate) inject: Vec<Box<[u8]>>,
         pub(crate) allow_unresolved: Option<StringSet>,
         pub(crate) source_map: options::SourceMapOption,
         pub(crate) public_path: OwnedString,
@@ -207,6 +209,7 @@ pub(crate) mod js_bundler {
                 names: Names::default(),
                 external: StringSet::default(),
                 alias: options::PackageAliases::default(),
+                inject: Vec::new(),
                 allow_unresolved: None,
                 source_map: options::SourceMapOption::None,
                 public_path: OwnedString::default(),
@@ -1455,6 +1458,19 @@ pub(crate) mod js_bundler {
                     let slice = entry_point.to_utf8(global_this)?;
                     this.external.insert(slice.slice())?;
                     drop(slice);
+                }
+            }
+
+            if let Some(inject) = config.get_own_array(global_this, "inject")? {
+                let mut iter = inject.array_iterator(global_this)?;
+                while let Some(path) = iter.next()? {
+                    if !path.is_string() {
+                        return Err(global_this.throw_invalid_arguments(format_args!(
+                            "inject must be an array of strings"
+                        )));
+                    }
+                    let path = path.to_utf8(global_this)?;
+                    this.inject.push(Box::from(path.slice()));
                 }
             }
 

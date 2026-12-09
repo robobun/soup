@@ -1819,3 +1819,106 @@ describe.concurrent("--clean", () => {
     expect(new Set(chunks).size).toBe(2);
   });
 });
+
+describe("--inject", () => {
+  async function build(cwd: string, ...args: string[]) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", ...args],
+      env: bunEnv,
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test("takes a path, more than once, and the path is no entry point", async () => {
+    using dir = tempDir("inject-flag", {
+      "in.js": `console.log(first, second);\n`,
+      "first.js": `export const first = "first";\n`,
+      "second.js": `export const second = "second";\n`,
+    });
+    const { stdout, stderr, exitCode } = await build(
+      String(dir),
+      "in.js",
+      "--inject",
+      "./first.js",
+      "--inject=second.js",
+    );
+    expect(stderr).toBe("");
+    // One output file on stdout: with a second entry point the build asks for --outdir.
+    expect(stdout).toBe(
+      `// first.js\nvar first = "first";\n\n// second.js\nvar second = "second";\n\n// in.js\nconsole.log(first, second);\n`,
+    );
+    expect(exitCode).toBe(0);
+  });
+
+  test("a path that does not resolve is an error", async () => {
+    using dir = tempDir("inject-missing", { "in.js": `console.log(1);\n` });
+    const { stdout, stderr, exitCode } = await build(String(dir), "in.js", "--inject", "./not-there.js");
+    expect({ stdout, stderr }).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining('error: Could not find the injected file "./not-there.js"'),
+    });
+    expect(exitCode).toBe(1);
+  });
+
+  test("an assignment to an injected name is an error that shows the export", async () => {
+    using dir = tempDir("inject-assign", {
+      "in.js": `counter = counter + 1;\n`,
+      "shim.js": `export const first = 1;\n\nexport let counter = 0;\n`,
+    });
+    const { stdout, stderr, exitCode } = await build(String(dir), "in.js", "--inject", "./shim.js");
+    expect(stdout).toBe("");
+    expect(stderr).toContain(`error: Cannot assign to "counter" because it's an import from an injected file`);
+    // The place of the export is worked out for this message, from the text of the shim.
+    expect(stderr).toContain(
+      `3 | export let counter = 0;\n               ^\nnote: The symbol "counter" was exported from "shim.js" here:`,
+    );
+    expect(stderr).toContain(join(String(dir), "shim.js") + ":3:12");
+    expect(exitCode).toBe(1);
+  });
+
+  test("the minified output and its hash do not depend on the directory of the files", async () => {
+    const files = {
+      "in.js": `import { helper } from "./helper.js";\nconsole.log(answer, helper(answer));\n`,
+      "helper.js": `export function helper(value) {\n  const doubled = value * 2;\n  return doubled + answer;\n}\n`,
+      "shim.js": `export const answer = 42;\n`,
+    };
+    async function outputs(prefix: string) {
+      using dir = tempDir(prefix, files);
+      const { stderr, exitCode } = await build(
+        String(dir),
+        "in.js",
+        "--inject",
+        "./shim.js",
+        "--minify",
+        "--outdir=out",
+        "--entry-naming=[name]-[hash].[ext]",
+      );
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+      const names = fs.readdirSync(join(String(dir), "out"));
+      return names.map(name => [name, fs.readFileSync(join(String(dir), "out", name), "utf8")]);
+    }
+    // The two directories have names of another length and with other letters.
+    const short = await outputs("inject-a");
+    expect(short).toHaveLength(1);
+    expect(await outputs("inject-in-a-directory-with-a-much-longer-name-zzzqqqxxxjjj")).toEqual(short);
+  });
+
+  test.each([
+    [["--inject", "./shim.js", "--no-bundle"], "--inject is not supported with --no-bundle"],
+    [["--inject", "./shim.js", "--app"], "--inject is not supported with --app"],
+    [["--inject", "./shim.js", "--compile", "--aot", "--outfile=app"], "TS100050: --aot does not support inject"],
+  ])("%j is an error", async (args, message) => {
+    using dir = tempDir("inject-error", {
+      "in.js": `console.log(answer);\n`,
+      "shim.js": `export const answer = 42;\n`,
+    });
+    const { stdout, stderr, exitCode } = await build(String(dir), "in.js", ...args);
+    expect({ stdout, stderr }).toEqual({ stdout: "", stderr: expect.stringContaining(message) });
+    expect(exitCode).toBe(1);
+  });
+});

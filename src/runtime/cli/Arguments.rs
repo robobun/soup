@@ -854,6 +854,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--alias <STR>...                 Bundle another package or a file in place of a package. ex: --alias react=preact/compat"
         ),
         parse_param!(
+            "--inject <STR>...                Import a file into every module of the bundle: a name that a module does not declare is the file's export of that name. ex: --inject ./process-shim.js"
+        ),
+        parse_param!(
             "--allow-unresolved <STR>...      Allow unresolved dynamic import()/require() specifiers matching these glob patterns. Use '\\<empty\\>' for opaque specifiers. Default is '*' (allow all)."
         ),
         parse_param!(
@@ -1463,8 +1466,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     });
 
     opts.main_fields = slice_to_owned(args.options(b"--main-fields"));
-    // we never actually supported inject.
-    // opts.inject = args.options(b"--inject");
     opts.env_files = slice_to_owned(args.options(b"--env-file"));
     opts.extension_order = slice_to_owned(args.options(b"--extension-order"));
 
@@ -2846,6 +2847,23 @@ fn parse_build_command_options(
         };
         if let Some(flag) = without {
             bun_core::pretty_errorln!("<r><red>error<r>: --alias is not supported with {}", flag);
+            Global::crash();
+        }
+    }
+
+    ctx.bundler_options.inject = slice_to_owned(args.options(b"--inject"));
+    if !ctx.bundler_options.inject.is_empty() {
+        // --no-bundle prints each file by itself, so it has no place for another file's code.
+        // --app parses its files as the dev server does, without a pass for the injected files.
+        let without = if ctx.bundler_options.transform_only {
+            Some("--no-bundle")
+        } else if ctx.bundler_options.bake {
+            Some("--app")
+        } else {
+            None
+        };
+        if let Some(flag) = without {
+            bun_core::pretty_errorln!("<r><red>error<r>: --inject is not supported with {}", flag);
             Global::crash();
         }
     }

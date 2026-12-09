@@ -17262,6 +17262,517 @@ Files: `src/runtime/webcore/fetch/sri.rs` (new), `src/runtime/webcore/fetch.rs`,
 `test/js/web/fetch/wpt/integrity-wpt.test.ts` (new), `test/js/web/fetch/fetch-args.test.ts`,
 `test/js/web/request/request.test.ts`, `test/integration/bun-types/fixture/fetch.ts`.
 
+### 2026-12-09: `inject` for `Bun.build` and `bun build --inject`, a file whose exports stand in for the globals that a bundle does not have
+
+A bundle for a browser has no `process` and no `Buffer`, and a dependency that reads one of them
+fails there with a `ReferenceError`. esbuild has `inject` for this: a file that every module of
+the bundle imports, so that a name that a module does not declare is the export of that name.
+The `--shims` of `tsup` (9.0.0) and the esbuild shim of `node-stdlib-browser` (1.3.1) are built
+on it: both packages were read for this entry. Bun did not have it. `docs/bundler/esbuild.mdx`
+said "Not supported" for `--inject` and for `inject`, the eleven tests that were ported from
+esbuild for it did not run (the harness marked five as todo, six were comments),
+`Bun.build({ inject: 42 })` was accepted and did nothing, and
+`bun build --inject ./shim.js entry.js` read `./shim.js` as a second entry point. A search of the
+titles of the issues and pull requests of oven-sh/bun for "inject" finds none for this option:
+nobody asked for it there. It is for a build script that comes from esbuild. Now:
+
+```ts
+// process-shim.js
+export const process = { platform: "browser", env: {}, cwd: () => "/" };
+
+// build.ts
+await Bun.build({
+  entrypoints: ["./src/index.ts"],
+  outdir: "./dist",
+  target: "browser",
+  inject: ["./process-shim.js"],
+});
+```
+
+```sh
+bun build ./src/index.ts --outdir ./dist --target browser --inject ./process-shim.js
+```
+
+```js
+// src/index.ts
+console.log(process.cwd());
+
+// dist/index.js
+// process-shim.js
+var process = { platform: "browser", env: {}, cwd: () => "/" };
+
+// src/index.ts
+console.log(process.cwd());
+```
+
+What it is, which is what esbuild does. The 0.18.6 of the test dependencies ran beside it:
+
+- Every module of the bundle is built as if it began with an import of the exports of every file
+  of `inject`, in the order of the option and in front of its own imports. So the files run
+  first.
+- A name that a module declares or imports itself stays the module's, in every scope. A name
+  that two files export is the export of the first.
+- The names are those of the `export` statements of the file, also `export { a as b } from`.
+  The names of an `export *` are not known when the file is parsed, and `default` is not a name
+  that code can write. A CommonJS file is imported and gives no name.
+- A file of `inject` is built as it is written: it does not get the exports of the other files.
+  The modules that it imports do.
+- The files are in the bundle also when no module uses an export, and a file without exports is
+  a polyfill that runs in front of everything. A file in a package with `"sideEffects": false`
+  is there only when an export is used. An export that nothing uses is removed like any other.
+- An export with dots in its name, `export { cwd as "process.cwd" }`, stands for that property
+  access, and `"import.meta.url"` works too. With classic JSX, the export
+  `"React.createElement"` is the function that an element calls, which is the recipe that
+  esbuild documents. The name is not read through `?.`: `process?.cwd?.()` stays, as it does
+  for a path of `define`. esbuild replaces that one.
+- `define` wins over `inject`, for a name and for a property access whose first name is
+  injected, whichever use comes first in the file. So does `drop`: `--drop=console` removes the
+  calls of an injected `console`, and the name stays the global. The value of a define can be
+  an injected name: `define: { "import.meta.url": "importMetaUrl" }` with a file
+  that exports `importMetaUrl`, which is what the esm shim of `tsup --shims` does. It can be a
+  property of one too: `define: { API_URL: "config.api" }` with a file that exports `config`.
+- An assignment to an injected name is the build error of esbuild, with the place of the export:
+  `Cannot assign to "counter" because it's an import from an injected file`. `delete` of the
+  name is the same error, as it is for an import in Bun. esbuild prints the `delete` when the
+  format is not `esm`.
+- A type that the metadata of a decorator names (`emitDecoratorMetadata`) is a name like any
+  other: `@column data: Widget` has the injected `Widget` as its `design:type`.
+- `__dirname` and `__filename` can be injected. Without a shim a bundle of Bun has the path on
+  the machine that built it there. `require`, `module` and `exports` cannot: the bundler gives
+  them their meaning.
+- A path is looked up like an entry point: from the working directory, as a file of a package,
+  or as one of the in-memory `files`. The onResolve plugins are asked about each path once, with
+  the kind `"entry-point-build"`, and a plugin can load the file, also under a namespace of its
+  own. A plugin can set the option in `setup()` with `build.config.inject`. A path that is in
+  the list twice is bundled once.
+- A file of the option can be an entry point too, and it can import one. Both are written as
+  entry points, with every export.
+- An empty file stays what it is without the option, a module whose default export is `{}`,
+  and it imports the files.
+- The code that the parser writes itself means the global: `Object` in the metadata of a
+  decorator is not an injected `Object`.
+- Errors: `Could not find the injected file "./shim.js"`,
+  `The injected path "x" cannot be marked as external`,
+  `Cannot inject "node:fs": it resolves to a builtin module`, and for a file that is no
+  JavaScript or TypeScript, `Cannot inject "./a.css": its loader is "css"`, with the reason
+  behind it. `inject: 42` and `inject: [42]` are a `TypeError`.
+- `bun build --no-bundle` and `--app` refuse the flag. `bun compile` and `--compile --aot` stop
+  with `TS100050: --aot does not support inject`, the message that was there.
+
+How it is built. A design review before the code looked at six places for it, and chose the one
+of esbuild:
+
+- The parser declares the exports. `P::declare_injected_files` (`src/js_parser/p.rs`) runs once
+  for a module, between the hoisting of its declarations and the visit, inside the
+  `if p.options.bundle` that was there. It makes one import symbol for each export and puts it
+  in the module scope unless the module has the name. So every lookup of the visit finds the
+  names, in any order of use, and `find_symbol` is not changed. The review refused the shorter
+  way, a hook where an unbound name is made, as the globals of `bun:test` have one: it is in the
+  lookup that every `bun run` parse runs, it binds at the first use, so `process.env.NODE_ENV`
+  was no longer replaced behind a `typeof process`, and it saw 4 of the 14 places that look a
+  free name up.
+- The imports are written when the parts of the module are put together
+  (`P::import_injected_files`): one import statement for each file, with the names that the
+  module uses and no other, in front of the module's own imports. That is behind the analysis
+  of the module's format, like every other import that the parser writes, so the format and
+  the check for a module that only is `module.exports = require()` count the imports that the
+  module has itself. The first version wrote the imports before the visit with every name, as
+  esbuild does. A shim with 500 exports, of which the 2,000 modules of a graph used 3, then
+  took 4.3 billion instructions and 908 MiB, because each name that a module did not use went
+  through its named imports and the linker.
+- A name that `define` has with a value, or that `drop` names, stays out of the scope, so it
+  stays unbound and the define replaces it. The symbols of a module are in the order of the
+  list, so the index of a symbol says which export it is. That is how the few places that ask
+  "is this injected" do it, without a new kind of symbol: the first name of a property access
+  that `define` replaces (`is_dot_define_match`), the message for an assignment, the value of a
+  define that names an export or a property of one (`value_for_define`,
+  `define_value_as_injected`), a type in the metadata of a decorator (`injected_type_name`),
+  the factory of classic JSX (`jsx_member_as_injected`), and the lookup of a global for code
+  that the parser writes (`find_global`, five callers).
+- The names with dots are rows of the `define` table, which the visit of a property access
+  reads already. Each parse thread copies the table of its transpiler once and adds the rows
+  (`InjectedFiles::define_with_dotted_names`, `Worker::define_with_injected_names`). So a
+  property access costs a build without `inject` nothing, which a map of its own would not.
+- The bundler parses the files first. `BundleV2::parse_injected_files`
+  (`src/bundler/bundle_v2.rs`) runs behind the task for the runtime and in front of the entry
+  points. It resolves each path as an entry point is resolved, makes a `ParseTask` with
+  `is_injected_file` for it, and waits. `on_parse_task_complete` holds the results of this
+  pass. When the last one is in, `list_injected_files` makes the list from their
+  `named_exports`. Then the entry points are made, and only then the held results are handled,
+  which is the order of esbuild: the imports of the files are resolved with the list in place,
+  and a module that is an entry point and that a file imports is made as an entry point.
+- The list is a `Box` on the `BundleV2` that nothing writes after that. A task reads it through
+  the bundle when it starts to parse (`ParserOptions::inject`, one pointer). For each export it
+  has the name, the hash of the name and the offset in the file. The line and the column are
+  worked out from the text of the file when a message shows them (`InjectedFile::source`,
+  which borrows the text that the bundle holds).
+- The import that the parser writes has the module of the file in it, the path of that module
+  with its namespace, and the new flag `IS_INJECTED`. `resolve_import_records` asks no plugin
+  and no resolver about it, and `patch_import_record_source_indices` does not look the path up.
+  When the importer has another target than the bundle, `injected_module_in_graph` says which
+  module the import is for. A target that the bundle's own transpiler builds, the one of a
+  `#!` line, has the same module. The scripts of a page in a build for a server have a
+  transpiler of their own, and they get a module of the same file in their graph.
+- The target that a `#!/usr/bin/env bun` line names was read from module 1. With `inject`
+  module 1 is a file of the option, so the first module that is made as an entry point has a
+  flag on its `ParseTask` (`reads_target_from_hashbang`), which the bundle thread writes before
+  the task is scheduled. Without `inject` the rule is module 1, as it was.
+- An empty JavaScript or TypeScript file is not parsed: it is the one expression `{}` that it
+  was (`lazy_export_ast`), and gets an import of each file behind that expression. A file of
+  `inject` is parsed as an entry point is, so a file that is only `module.exports = require()`
+  stays a module of its own.
+- `Bun.build({ watch: true })` waits for a file of `inject` that is not there, as it does for an
+  entry point. The metafile has the import of every module, without the `original` of an import
+  that somebody wrote. The count of characters for minified names leaves the path of an
+  injected file out: it is not in the text of the module.
+
+Tests:
+
+- `test/bundler/esbuild/default.test.ts`: ten tests that were ported from esbuild run now.
+  `default/Inject`, the matrix of `define`, names with dots, own declarations,
+  `"sideEffects": false` and re-exports of an external package, passes as it was ported.
+  `InjectMissing`, `InjectImportTS`, `InjectImportOrder`, `InjectAssign`, `InjectWithDefine`,
+  `InjectJSXDotNames`, `InjectImportMeta` and `UseStrictDirectiveBundleESBuildIssue1837` too.
+  `InjectDuplicate` expected an error that esbuild no longer has. It expects one module now.
+  `InjectNoBundle` stays off. `InjectJSX` stays a comment: in esbuild a define replaces the
+  factory of classic JSX, and Bun does not apply `define` there, with or without `inject`.
+- `test/bundler/bundler_edgecase.test.ts`: 37 tests. The modules that an injected file imports,
+  the first file wins, `export *`, a `React` for classic JSX, `__dirname` and not `require`,
+  CommonJS on both sides, `define` in any order and a define that names itself, a define whose
+  value is a property of an export, a type in the metadata of a decorator, the global in
+  generated code, `"sideEffects": false`, code splitting, `cjs` and `iife` with minify, an
+  entry point that is injected, the `#!` line with a shim that imports and an entry point that
+  has a dependency, an empty module and an empty entry point, an entry point that a shim
+  imports, a file that only re-exports and a CommonJS file that stands for another one as
+  injected entry points, a module that stands for another one in the bundle, `drop`, a name
+  with dots behind `?.`, the page scripts of a server build with a name and with a name with
+  dots, TypeScript, names that a module does not use, the metafile, the React Compiler,
+  `--bytecode`, `--compile`, the four loaders that are refused, a builtin module, and one test
+  with both backends.
+- `test/bundler/bun-build-api.test.ts` (7), `test/bundler/cli.test.ts` (7) and
+  `test/bundler/bun-build-watch.test.ts` (1): in-memory files, a plugin that sets the option,
+  what the onResolve plugins are asked, a plugin that gives the file a namespace, the errors,
+  the values that are refused, both spellings of the flag, the message for an assignment with
+  the export on the third line of the shim, the same minified output and `[hash]` from two
+  directories, and the rebuild for a file that appears.
+- With the released 1.4.3, 61 of these 62 tests fail. The one that passes is the control for
+  an empty list.
+
+A review of the finished commit, before the last push. It took five hours. It kept the option,
+the API and the binder in the module scope, and it asked for this same commit to be amended,
+because with `inject` some builds came out wrong that are right without it. It had 44 findings:
+36 to fix and 8 to think about. The commit was pushed once before these changes, as 6ca393c0ca8
+with the findings listed as open, so that the work of the day was not only on one machine. This
+commit replaces it.
+
+Changed for the review. Every case was run here after the change. The cases of the first three
+points, without the file that only re-exports, and the sizes of the fourth were also run here
+before it:
+
+- A `#!/usr/bin/env bun` entry point lost its target when an injected file had an import:
+  `Browser build cannot import Bun builtin: "bun"`. With a dependency and no `--target`, the
+  entry point and the dependency had a copy of the shim each. The results of the injected
+  files were handled before the entry points were made, so module numbers that the code read
+  the `#!` from were those of the files' imports. Now the entry points are made first, the
+  right to the `#!` line is a flag on the task, and a target that the bundle's own transpiler
+  builds has no second module of a file.
+- An entry point that an injected file imports was not written, with exit code 0. The review
+  found the same kind of loss for an injected file that only re-exports, in a package without
+  side effects, when it is an entry point too: its output exported names that it did not
+  have. Both are the order again, and the second one also `set_existing_entry_point`, which
+  asks for every export.
+- `import d from "./empty.js"` of an empty file stopped the build:
+  `No matching export in "empty.js" for import "default"`. The empty file was parsed, because
+  it has imports with the option, and a parsed empty file is an ES module. It is the
+  expression `{}` again.
+- A module that only is `module.exports = require("react")` was no longer skipped, because the
+  import that the parser wrote counted as an import of the module: 855 bytes became 7,743 in
+  the review's case. The import is written behind that check now, and it is 855 again.
+- The export `"React.createElement"` did not reach the factory of classic JSX.
+- The minified names and the `[hash]` of an output depended on the directory of the checkout.
+  The count of characters took the path of the injected file off, which is not in the module.
+- A plugin that gives an injected file a namespace got the module of the plain file: the
+  import had the path without the namespace, and the bundler looked the path up again.
+- `--drop=console` kept the calls of an injected `console`, and `--drop=console.log` removed
+  them. `drop` wins for the name now, as a define with a value does: the calls go, and the name
+  stays the global. esbuild makes a use that is no call the export. An arm for that in the
+  visit of an identifier was built and measured: it cost the parse of a 9.1 MB file 313,000
+  instructions with or without `inject`, so it is not in the commit.
+- The place of each export was worked out when the list was made, with a scan of the file from
+  its first byte for each name. A shim with 20,000 exports took 5.65 s to build and
+  takes 31 ms now. The list has the offset, and the message for an assignment works
+  the line and the column out.
+- A define whose value is a property access, `config.api`, was the global of that spelling also
+  when `inject` exports `config`.
+- The metadata of a decorator had the global for a type that `inject` exports, which in a
+  browser is `Object`.
+- A path that is not found said `Could not resolve "x"`. It says
+  `Could not find the injected file "x"`, in the words that an entry point has since
+  oven-sh/bun#49985.
+- `--inject` was not in `completions/bun.bash`, which a test of upstream checks against
+  `bun build --help`.
+- The section of the docs names who does what in each sentence, says where the option stops
+  (the dev server, the HTML routes of `Bun.serve`, `[serve.static]`), and what `__filename` is
+  inside an injected file. The JSDoc of `inject` has the limits.
+- `default/InjectJSXDotNames` and `default/InjectImportMeta` were comments and run. New tests:
+  the React Compiler, `--bytecode`, a name with dots in a script of a page, `?.`.
+
+Not changed, with the reason:
+
+- A symbol kind of its own for an injected name, beside `Unbound`, as esbuild has one. The
+  review proposes it as a second design for the binder: every injected symbol in the scope, and
+  one test of the kind where `define` and `drop` look. The `drop` case that it would have
+  fixed is fixed where the names are declared. The rest is a rewrite of how the parser knows an
+  injected symbol, and it was not built or measured.
+- The path of `inject` at the onResolve plugins is marked by a value of
+  `importer_source_index` that no module has. The review wants an enum. The field has such a
+  value for entry points already, from upstream, and one enum for one of the two is a third
+  way.
+- The module that the scripts of a page get for an injected file is not resolved again for the
+  browser. For a package with a `browser` condition as the path, in a build for a server that
+  imports a page, the page gets the file of the server. It needs to know who resolved each
+  path, and it is in the list below.
+- An injected file with a top-level `await` and a CommonJS module in the bundle builds, and the
+  output does not parse. The hole is the linker's: a CommonJS module that imports such a
+  module by hand does the same with the released 1.4.3. It was handed to upstream's queue as a
+  bug of its own, and a session took it. The docs say it.
+- One copy of the `define` table with the names with dots for the whole bundle, where each
+  parse thread makes one for each of its two transpilers. The review found the two tables to
+  be the same today. That is no rule: each transpiler has a table of its own.
+
+What a build pays that never passes `inject`. Two release builds in this container
+(`--profile=release`, linux x64): the stack without this commit, and with it.
+
+- The lookup of a name is the code that it was. The three instances of
+  `find_symbol_with_record_usage` are byte for byte the same in the two binaries
+  (`llvm-objdump`, with the addresses taken out). `handle_identifier` has 7 more instructions
+  and one more branch (14 for TypeScript), in the arm that reports an assignment to an import.
+  `is_dot_define_match` has 7 more (6 for TypeScript), where the first name of a property access
+  that a define names is bound. `value_for_define` has 26 more, for a define whose value is an
+  identifier. `visit_expr_as` has 6 more and one branch, in the arm for an assignment to a
+  property access that a define names.
+- Once for a file: `_parse` has 23 more instructions and 2 more conditional branches (19 and 2
+  for TypeScript). In the source that is a test for the list inside `if p.options.bundle`, and
+  one where the parts that the parser wrote are put in front of the module's, which a parse
+  without such parts does not enter. `to_ast` has 4 more and one branch: a test for each
+  import of a module when names are minified. The module of an empty file
+  (`new_lazy_export_ast_impl`) has 21 more and 2 branches.
+- Once for an element of classic JSX: `e_jsx_element` has 26 more instructions and 4 more
+  branches, the test for the list where the factory and the fragment are made.
+- Once for a module of a bundle: `run_with_source_code` has 65 more instructions and 11 more
+  branches, `on_parse_task_complete` 31 and 4, `resolve_import_records` 48 and one. Once for an
+  entry point: `enqueue_entry_item_impl` has 27 more and 5 branches.
+  `patch_import_record_source_indices` is the same code with one more bit in a mask.
+- Instructions, counted and not timed (`perf_event_open`, user space, all threads, the smallest
+  of 9 runs). A bundle of 2,000 modules on two threads: 308,051,028 without the commit and
+  308,076,200 with it, which is 25,172 more, and two copies of the same binary differ by
+  14,700. The branches of that bundle: 54,272,312 and 54,292,833. The 20,521 more are 10 for
+  each module.
+- `bun build --no-bundle` of `typescript.js` (9.1 MB): 949,693,470 instructions without the
+  commit and 949,768,764 with it, which is 75,294 more, with 73,808 fewer branches
+  (179,922,743 and 179,848,935). Two copies of the same binary differ by 45 instructions. A
+  module that the runtime loads, a CommonJS file of 9.1 MB whose code is inside a function
+  that nothing calls, with the transpiler cache off: 1,793,239,164 and 1,793,335,030, which
+  is 95,866 more, with 75,576 fewer branches. Two copies of the same binary differ there by
+  18,287, and one binary from run to run by 40,449 to 87,535.
+- Those 74,000 instructions more and branches fewer for a file of that size came with the
+  changes for the review. The build of this commit before them differed from the base by 1,215
+  instructions and 131 branches for the first parse. Between that build and this one, the
+  functions of the visit and of the lookup are the same machine code (`visit_expr_as`,
+  `handle_identifier`, `is_dot_define_match`, `value_for_define`), and so are the lexer and
+  the printer. `_parse` and `to_ast`, which have the loops over the parts and the symbols of a
+  file, are not: 3 and 4 more instructions, one branch fewer and one more. Which of their
+  loops it is was not found. It is 0.008% of the instructions of that parse.
+- Two earlier builds of this commit cost more, and the code moved. One took 247,458
+  instructions more for the parse of `typescript.js`, one for each call of
+  `handle_identifier`: that function passed `was_originally_identifier` on to the new code for
+  the value of a define, and the compiler kept it in a register on every path. The code is in
+  `value_for_define` now, which only a define with a value reaches. The other took 313,000
+  more: an arm in the visit of an identifier for a name that `drop` names. It is gone, and
+  `drop` wins for the whole name.
+- Memory: `ParserOptions` is 448 bytes and was 440, and `P` is 4,280 and was 4,264, both on
+  the stack of a parse. `Worker` is 3,248 and was 3,232. `BundleV2` is 1,264 and was 1,256.
+  `ParseTask` (400), `ImportRecord` (96) and `Symbol` (48) have the size that they had.
+- The binary: `size` gives 158,353,264 bytes of text and gave 158,321,974, which is 31,290
+  more. `.data` and `.bss` are the same. There is no new host function, and one more row in
+  the flags of `bun build`.
+- System calls of `bun build entry.js` on two threads: 264, 267 and 267 without the commit,
+  and 261, 271 and 264 with it. The counts of `read`, `pread64`, `write`, `openat`, `close`
+  and `clone3` are the same in all six runs (9, 2, 3, 12, 15 and 3), and `futex`, `mmap`,
+  `madvise` and `munmap` change from run to run. `strace` is not in the container, so the
+  counter is a small program on `ptrace` that was written for this.
+- Allocations could not be counted on these binaries. The link-time optimizer puts mimalloc
+  into its Rust callers, so a breakpoint at its entry points sees 22 calls for a whole build,
+  and `valgrind` and `ltrace` are not in the container. By the diff, `bun build` without the
+  flag allocates nothing more: an empty `Vec`, a `None`, and fields in structures that were
+  there. `Bun.build()` looks one more key up in its options.
+- The build without the commit is of the stack before four of its patches got their flags in
+  `completions/bun.bash` (see the rebase notes). The binary carries that text. No code
+  differs.
+
+What a build pays that passes it. The same graph of 2,000 modules, in which each module uses
+three free names, with the default number of threads:
+
+| The build                                          | Instructions  | Peak RSS  | Time     |
+| -------------------------------------------------- | ------------- | --------- | -------- |
+| No `inject`, the names stay globals                | 311,162,605   | 62.6 MiB  | 44.9 ms  |
+| `inject`, a file with 1 export                     | 331,567,944   | 64.3 MiB  | 48.1 ms  |
+| `inject`, a file with 3 exports, all used          | 351,587,824   | 67.0 MiB  | 50.3 ms  |
+| The same 3 names, imported by hand in every module | 367,576,719   | 68.4 MiB  | 47.7 ms  |
+| `inject`, a file with 50 exports, 3 used           | 423,509,404   | 96.8 MiB  | 55.8 ms  |
+| `inject`, a file with 500 exports, 3 used          | 1,019,546,613 | 350.4 MiB | 118.8 ms |
+
+A name that a module uses costs fewer instructions than the import that somebody writes for it.
+A name that a module does not use still gets a symbol and an entry in the module scope of every
+module: 662 instructions and 295 bytes for each, by the last two rows. The time is the middle
+one of 5 runs. No floor was taken for it, so the instructions are the number to read. A shim is
+a handful of names. A file with hundreds of exports is better cut into what the bundle needs.
+A shim of 20,000 exports that one module reads one name of builds in 31 ms (141 million
+instructions).
+
+A check with a real package, by hand and not a test of the suite: the esbuild shim of
+`node-stdlib-browser` 1.3.1 (`export { Buffer, process, _global as global }`) as the one file of
+`inject`, for an entry that calls `Buffer.from()` and reads `process` and `global`, with
+`--target=browser`. The bundle prints what the bundle of esbuild 0.18.6 prints. It needs
+`--alias process=./node_modules/process/browser.js` to build at all, for a reason that is not in
+this commit and is the first point below. The review ran the two shim files of tsup 9.0.0: the
+one for esm works, the one for cjs does not, which is the second point.
+
+Not done, and known:
+
+- `import process from "process"` does not build for the browser target, with or without
+  `inject`, also with the released 1.4.3: Bun takes its own fallback for `process` there, which
+  has no default export (`src/node-fallbacks/process.js`), and the build stops with
+  `Browser polyfill for module "node:process" doesn't have a matching export named "default"`.
+  The shim of `node-stdlib-browser` has that import. It was handed to upstream's queue, which
+  did not take it, and it is not fixed in soup.
+- Inside an injected file, `__filename`, `__dirname` and the `import.meta.url` of a `cjs`
+  output are those of the file on the machine that built, as in every module of a bundle of
+  Bun. The cjs shim of tsup reads `__filename` for its `importMetaUrl`, so the bundle has the
+  path of `cjs_shims.js` there.
+- `bun build --no-bundle --inject` is refused. esbuild puts the code of the file into the output
+  there (0.18.6 does). `--no-bundle` in Bun prints each file by itself, with no graph and no
+  linker, so `default/InjectNoBundle` stays off.
+- `--app`, the dev server, the HTML routes of `Bun.serve`, `[serve.static]` of `bunfig.toml`,
+  `Bun.Transpiler` and `bun run` have no `inject`. `bun compile` and `--compile --aot` refuse
+  it. The pass that parses the files first waits for them, and only the bundle of `bun build`
+  and `Bun.build` runs it. The dev server needs a pass of its own.
+- A define does not replace the factory of classic JSX in Bun, so `"React.createElement": "h"`
+  with an injected `h` does nothing. An injected `React` is bound, and so is the export
+  `"React.createElement"`.
+- A define whose value is a property of an export is not put where something is assigned:
+  `API_URL = 1` with `API_URL: "config.api"` stays the global of that spelling.
+- With `drop` for a name that the option exports, a use of the name that is no call is the
+  global. esbuild binds it to the export.
+- An entry point that is a file of `inject` too is parsed as the injected file: it gets no
+  exports of the other files, and `import.meta.main` is `false` in it.
+- The module that the page scripts of a server build get for an injected file is made from the
+  path alone. It is the file that the resolver found for the server, also for a package with a
+  `browser` condition. It keeps the `sideEffects` of the first module and does not read
+  `"type"` from the `package.json` again.
+- A top-level `await` in an injected file needs a bundle of ES modules only, as the review
+  section says.
+- `build.initialOptions` of a plugin is a copy of the options, for every option. A plugin for
+  esbuild that assigns `initialOptions.inject` changes nothing. `build.config.inject` does.
+- `inject: ["buffer"]` for a browser is the polyfill that Bun bundles for `node:buffer`, and
+  every export of it is a name: `Buffer`, and `btoa` and `Blob` too.
+- The export of a shim for `__dirname` is printed as `__dirname2`, and an export that `define`
+  has a value for as `Buffer2`: the name of the global is kept free in those modules.
+- The metafile has no sign that an import is an injected one.
+- esbuild makes a module of each object and array that is the value of a define, and injects
+  it, so that the value is in the bundle once. Bun copies the value at each use
+  (oven-sh/bun#21312). That is a change of `define`, for a commit of its own.
+- Nothing ran on Windows or on macOS. The commit has no code for one platform.
+  `cargo check --workspace` passes for `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`.
+
+Not a cherry-pick by itself. Picked onto upstream `main` alone, the commit conflicts in 20 of its
+42 files: 17 with changes on the same lines, and three that upstream does not have (`SOUP.md`,
+and `build_watcher.ts` and `bun-build-watch.test.ts` of the watch commit). It sits on the soup
+commits for `clean` (2c00436b15d), `alias` (13cb54397ae) and the watch mode of `Bun.build`
+(ee1986da6a8), whose options are its neighbours in the same lists.
+
+Open pull requests of upstream that edit the same code: oven-sh/bun#49602, a draft, makes the
+value of a define a `Replacement` that is a value or a path with a root, and removes
+`original_name` (read in its diff of 2026-12-09). It changes 8 files of this commit:
+`p.rs`, `visit_expr.rs`, `fold.rs`, `lib.rs` and `react_compiler_host.rs` of the parser,
+`options.rs` and `transpiler.rs` of the bundler, and `bundler_edgecase.test.ts`. The rows for
+names with dots are made with `original_name` in `inject.rs`, and
+`check_assignment_to_injected_path`, `jsx_member_as_injected` and the arm of `value_for_define`
+read it. Whichever lands second has those places to port, and a path with a root is what
+`define_value_as_injected` builds by hand for `config.api` today. No other open pull request
+was looked for.
+
+Rebase notes. Upstream had 10 new commits: the build needs no Perl (oven-sh/bun#50235), the
+codegen leaves text inside regexes and templates of `src/js` alone (#50264), `bun check` is
+smaller and uses threads and less memory (#50280, #50207), the AOT compiler keeps the exports
+that a program reads (#50237) and builds cheaper (#50289), every download of the build is
+checked against a sha256 (#50285), the sorts are compiled once (#50282), and `--trim` names
+eleven more features (#50230). The stack is 97 patches and this one on top of oven-sh/bun
+b05d24ecfe2. Nothing was dropped.
+
+- Two patches had conflicts. The case functions (2026-11-03):
+  `test/internal/trim/features.test.ts`, where upstream took `ModuleGraph` out of the list of
+  features without a name. BLAKE3 (2026-11-18): `scripts/build/flags.ts`, where the entry for
+  `quic.cpp` beside the new one is gone upstream.
+- Nine patches failed a lint that is new upstream. #50282 bans `slice::sort*` outside the shared
+  sorts of `bun_sort` (`test/internal/source-lints/shared-sorts.test.ts`), and twelve calls in
+  the stack were of that kind. Each one is `shared_sort*` or `sort_numbers` now, in the patch
+  that has it: "did you mean" (2026-08-28), `sort` and `uniq` (2026-09-06), the coverage ignore
+  hints (2026-09-16), the lockfile merge (2026-09-25), `collectCoverageFrom` (2026-09-26), the
+  HTML coverage report (2026-10-14), `bun pm sbom` (2026-10-15), `node:sea` (2026-10-17) and
+  `cut` (2026-11-15).
+- Four patches did not have their flags in `completions/bun.bash`: `globalName` (2026-09-18),
+  `legalComments` (2026-09-29), `alias` (2026-10-21) and `clean` (2026-11-20). Upstream has a
+  test since 2026-12-03 (#49834), `bun.bash offers every flag of bun build` in
+  `test/aot/shell-completions-list-flags.test.ts`, that compares the list with
+  `bun build --help`. It failed for `--global-name`, `--legal-comments`, `--alias`, `--clean`
+  and `--no-clean`, on the days since then too, and the review of this commit found it for
+  `--inject`. Each patch has its flags now, and the file passes (7).
+- After the rebase, on the debug build: the tests of the first eleven of those patches pass
+  (`features.test.ts` 8, `bun-cryptohasher` 154, `run_command` 41, `bun-pm` 201, `sort` 37,
+  `uniq` 26, `cut`, `coverage` 82, `bun-lock` 386, `bun-pm-sbom` 24, `sea` 4).
+  `caseChange.test.ts` does not load without the package `change-case`, as on the days before.
+- With this commit, on the debug build of the commit as it is: the 62 tests of the feature, and
+  22 test files without a failure (`default.test.ts` 176, `dce.test.ts` 90,
+  `bundler_edgecase` 258, `bun-build-api` 194, `cli.test.ts` 107, `bun-build-watch` 39,
+  `bundler_plugin` 154, `bundler_jsx` 73, `bundler_defer` 12, `bundler_html_server` 4,
+  `bundler_decorator_metadata` 2, `transpiler.test.js` 264, `bundler_barrel` 70,
+  `bundler_drop` 14, `bundler_cjs2esm` 113, `bundler_minify` 67, `bundler_banner` 11,
+  `importstar.test.ts` 101, `bundler_html` 38, `splitting.test.ts` 26, `bundler_browser` 29,
+  `shell-completions-list-flags` 7).
+- On the build of this commit before the changes for the review: the 164 test files that the
+  stack touches, one process for each file. 153 passed as a whole. Nine of the other eleven
+  are the files, with the numbers of tests, that the entry of the day before lists: three
+  files that do not load for a missing package (`semver`, `pixelmatch`, `change-case`), ten
+  tests of `sql.test.ts`, three of `sql-debug.test.ts`, one of `test-aot.test.ts`, one of
+  `plugins.test.ts`, the low port of `serve.test.ts` and the version of Node.js in
+  `process.test.js`. Their reasons were not looked at again today. The tenth is in a file that
+  the run had not taken as a test before: "hostname: custom IPv4 address" of
+  `serve-types.test.ts`, which fails in the same way with the released 1.4.3 in this
+  container. The eleventh, one test of the shell's `ls.test.ts`, failed because that run named
+  the binary by a relative path. With an absolute path the file passes (35). The 164 files did
+  not all run again after the changes for the review. The 22 above did.
+- The source lints with the released binary (248), the type tests of `bun-types` (30, one of
+  them with `AOT_ENGINE_DIRECTORY` set as CI sets it) and `cargo fmt`.
+
+Files: `src/ast/import_record.rs`, `src/bundler/ParseTask.rs`, `src/bundler/ThreadPool.rs`,
+`src/bundler/bundle_v2.rs`, `src/bundler/linker_context/MetafileBuilder.rs`,
+`src/bundler/options.rs`, `src/bundler/transpiler.rs`,
+`src/codegen/builtins/host/globals.builtins.ts`, `src/js/internal/build_watcher.ts`,
+`src/js_parser/fold.rs`, `src/js_parser/inject.rs` (new), `src/js_parser/lib.rs`,
+`src/js_parser/lower/import_meta_glob.rs`, `src/js_parser/lower/lower_decorators.rs`,
+`src/js_parser/p.rs`, `src/js_parser/parse/parse_entry.rs`, `src/js_parser/react_compiler_host.rs`,
+`src/js_parser/scan/scan_imports.rs`, `src/js_parser/visit/visit_expr.rs`,
+`src/options_types/context.rs`, `src/options_types/schema.rs`, `src/runtime/api/JSBundler.rs`,
+`src/runtime/api/js_bundle_completion_task.rs`, `src/runtime/cli/Arguments.rs`,
+`src/runtime/cli/build_command.rs`, `src/runtime/cli/compile_command/configuration.rs`,
+`packages/bun-types/bun.d.ts`, `docs/bundler/esbuild.mdx`, `docs/bundler/index.mdx`,
+`docs/compiler/compatibility.mdx`, `docs/snippets/cli/build.mdx`, `completions/bun-cli.json`,
+`completions/bun.bash`, `completions/bun.zsh`, `test/bundler/bun-build-api.test.ts`,
+`test/bundler/bun-build-watch.test.ts`, `test/bundler/bundler_edgecase.test.ts`,
+`test/bundler/cli.test.ts`, `test/bundler/esbuild/default.test.ts`,
+`test/bundler/expectBundled.ts`, `test/integration/bun-types/fixture/build.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

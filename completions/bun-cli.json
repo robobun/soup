@@ -4562,6 +4562,14 @@
           "multiple": false
         },
         {
+          "name": "inject",
+          "description": "Import a file into every module of the bundle: a name that a module does not declare is the file's export of that name. ex: --inject ./process-shim.js",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": true
+        },
+        {
           "name": "packages",
           "description": "Add dependencies to bundle or keep them external. \"external\", \"bundle\" is supported. Defaults to \"bundle\".",
           "hasValue": true,

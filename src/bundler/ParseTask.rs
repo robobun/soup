@@ -103,6 +103,12 @@ pub struct ParseTask<'a> {
     pub(crate) is_entry_point: bool,
     /// The import of this HTML file waits for the onLoad plugins: see `BundleV2::html_import_after_on_load`.
     pub(crate) on_load_decides_html_import: bool,
+    /// A file of `inject`. It cannot name the exports of `inject` without an import itself.
+    pub(crate) is_injected_file: bool,
+    /// The `#!` line of this module names the target when no option does. In a bundle with
+    /// `inject` that is the first module that is made as an entry point. Without `inject` it
+    /// is module 1, and this is false.
+    pub(crate) reads_target_from_hashbang: bool,
 }
 
 pub enum ParseTaskStage<'a> {
@@ -286,6 +292,8 @@ impl<'a> ParseTask<'a> {
             stage: ParseTaskStage::NeedsSourceCode,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            is_injected_file: false,
+            reads_target_from_hashbang: false,
         }
     }
 
@@ -327,6 +335,8 @@ impl Default for ParseTask<'_> {
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            is_injected_file: false,
+            reads_target_from_hashbang: false,
         }
     }
 }
@@ -600,6 +610,8 @@ pub mod parse_worker {
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            is_injected_file: false,
+            reads_target_from_hashbang: false,
         };
         let source = Source {
             path: bun_paths::fs::Path {
@@ -867,11 +879,14 @@ pub mod parse_worker {
     // the two may point into the same allocation. Taking `&mut Transpiler` +
     // `&mut Resolver` would be aliased-`&mut` UB. We instead reborrow only the
     // disjoint `(*transpiler).options` field, never the whole struct.
+    /// `define_with_injected_names`: read in place of the `define` of `transpiler`, see
+    /// `Worker::define_with_injected_names`.
     #[allow(clippy::too_many_arguments)]
     fn get_ast(
         log: &Log,
         transpiler: *mut Transpiler,
         mut opts: ParserOptions<'static>,
+        define_with_injected_names: Option<&'static bun_js_parser::Define>,
         bump: &'static Bump,
         resolver: *mut Resolver,
         source: &'static Source<'static>,
@@ -903,7 +918,7 @@ pub mod parse_worker {
                 return if let Some(res) = (crate::cache::JavaScript {}).parse(
                     bump,
                     opts,
-                    &topts.define,
+                    define_with_injected_names.unwrap_or(&topts.define),
                     log,
                     source,
                     None,
@@ -2332,7 +2347,9 @@ pub mod parse_worker {
             ..Default::default()
         });
 
-        let target = (if task.source_index.get() == 1 {
+        let target = (if task.reads_target_from_hashbang
+            || (task.source_index.get() == 1 && topts.inject.is_none())
+        {
             target_from_hashbang(contents)
         } else {
             None
@@ -2565,8 +2582,26 @@ pub mod parse_worker {
             }
         }
         opts.module_type = task.module_type;
-        opts.is_entry_point = task.is_entry_point;
-
+        // A file of `inject` is a root of the bundle too: what it does when it loads is wanted,
+        // so it is no module that only stands for another one.
+        opts.is_entry_point = task.is_entry_point || task.is_injected_file;
+        // The runtime is parsed while the files of `inject` are, when the list is not made yet.
+        // A module of another loader is one expression and has no name to bind.
+        if !task.is_injected_file && !task.source_index.is_runtime() && loader.is_javascript_like()
+        {
+            // SAFETY: the bundle owns the list in a `Box` and does not write it after the first
+            // task that reads it is scheduled. The bundle outlives every parse.
+            opts.inject = worker_ctx
+                .injected_files()
+                .map(|files| unsafe { bun_collections::detach_ref(files) });
+        }
+        let define_with_injected_names = match opts.inject {
+            Some(inject) if inject.has_dotted_names() => {
+                // SAFETY: `worker_raw` is the live worker, and `transpiler` is one of its two.
+                Some(unsafe { (*worker_raw).define_with_injected_names(transpiler, inject) })
+            }
+            _ => None,
+        };
         task.jsx.parse = loader.is_jsx();
 
         let mut unique_key_for_additional_file = FileLoaderHash {
@@ -2587,6 +2622,7 @@ pub mod parse_worker {
                     log,
                     transpiler,
                     opts,
+                    define_with_injected_names,
                     bump,
                     resolver,
                     source,

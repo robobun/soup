@@ -4922,6 +4922,699 @@ describe("bundler", () => {
       expect(readdirSync(api.outdir)).toEqual(["entry.css"]);
     },
   });
+  // `inject`: every module of the bundle imports the files, and a name that a module does not
+  // declare is the export of that name.
+  itBundled("edgecase/InjectDependenciesOfInjectedFiles", {
+    files: {
+      "/entry.js": `console.log("entry:", fromA, fromB);`,
+      // An injected file is parsed as it is written: it has to import what it uses.
+      "/inject-a.js": /* js */ `
+        import "./dep-of-a.js";
+        console.log("inject-a:", typeof fromB);
+        export const fromA = "a";
+      `,
+      // What an injected file imports is a module like any other.
+      "/dep-of-a.js": `console.log("dep of a:", fromB);`,
+      "/inject-b.js": `export const fromB = "b";`,
+    },
+    inject: ["/inject-a.js", "/inject-b.js"],
+    run: {
+      stdout: "dep of a: b\ninject-a: undefined\nentry: a b",
+    },
+  });
+  itBundled("edgecase/InjectFirstFileWinsAndExportStarGivesNoName", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log(both, typeof viaStar, named, ns.viaStar, typeof helper);
+        export { both };
+      `,
+      "/first.js": `export const both = "first";`,
+      "/second.js": /* js */ `
+        export const both = "second";
+        export * from "./star.js";
+        export { viaStar as named } from "./star.js";
+        import * as ns from "./star.js";
+        export { ns };
+        export default function helper() {}
+      `,
+      "/star.js": `export const viaStar = "star";`,
+    },
+    inject: ["/first.js", "/second.js"],
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        import { both } from "./out.js";
+        console.log("re-exported:", both);
+      `,
+    },
+    run: {
+      file: "/test.js",
+      stdout: "first undefined star star undefined\nre-exported: first",
+    },
+  });
+  itBundled("edgecase/InjectClassicJSX", {
+    files: {
+      "/entry.jsx": `console.log(JSON.stringify(<><div id="a" /></>));`,
+      "/react-shim.js": /* js */ `
+        import * as React from "fake-react";
+        export { React };
+      `,
+      "/node_modules/fake-react/index.js": /* js */ `
+        export const Fragment = "fragment";
+        export function createElement(type, props, ...children) {
+          return { type, props, children };
+        }
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "jsx": "react" } }`,
+    },
+    inject: ["/react-shim.js"],
+    run: {
+      stdout: `{"type":"fragment","props":null,"children":[{"type":"div","props":{"id":"a"},"children":[]}]}`,
+    },
+  });
+  // The bundler gives `require` its meaning, so a shim cannot. `__dirname` and `__filename` are
+  // the path of the source file on the machine that builds, unless a shim exports them.
+  itBundled("edgecase/InjectDirnameNotRequire", {
+    files: {
+      "/entry.js": `console.log(__dirname, __filename, typeof require);`,
+      "/shim.js": /* js */ `
+        export const __dirname = "shim dirname";
+        export const __filename = "shim filename";
+        export const require = "shim require";
+      `,
+    },
+    inject: ["/shim.js"],
+    target: "bun",
+    run: {
+      stdout: "shim dirname shim filename function",
+    },
+  });
+  itBundled("edgecase/InjectCommonJS", {
+    files: {
+      "/entry.js": /* js */ `
+        const { value } = require("./uses-it.cjs");
+        console.log(value, typeof assigned, typeof alsoAssigned);
+      `,
+      // A CommonJS module is wrapped in a function. The import of the shim runs inside it.
+      "/uses-it.cjs": /* js */ `
+        "use strict";
+        module.exports.value = "cjs sees " + answer;
+      `,
+      "/esm-shim.js": `export const answer = 42;`,
+      // What a CommonJS file assigns to `exports` gives no name. The file still runs.
+      "/cjs-shim.cjs": /* js */ `
+        exports.assigned = 1;
+        module.exports.alsoAssigned = 2;
+        console.log("cjs shim ran");
+      `,
+    },
+    inject: ["/esm-shim.js", "/cjs-shim.cjs"],
+    run: {
+      stdout: "cjs shim ran\ncjs sees 42 undefined undefined",
+    },
+  });
+  // `define` replaces a name that is free, or one of `inject`. It does not depend on which use comes first.
+  itBundled("edgecase/InjectDefineWinsInAnyOrder", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log(typeof process, process.env.NODE_ENV, process.platform, Buffer, forwarded, typeof target);
+      `,
+      "/shim.js": /* js */ `
+        export const process = { platform: "shim platform", env: { NODE_ENV: "shim env" } };
+        export const Buffer = "shim Buffer";
+        export const target = "shim target";
+      `,
+    },
+    inject: ["/shim.js"],
+    define: {
+      "process.env.NODE_ENV": '"defined env"',
+      // The value of a define is looked up like a name in the code: it can be the export.
+      Buffer: "Buffer",
+      forwarded: "target",
+      target: '"defined target"',
+    },
+    run: {
+      stdout: "object defined env shim platform shim Buffer shim target string",
+    },
+  });
+  // The value of a define can also be a property access on an export. The names are minified,
+  // so an access that is not bound to the export finds nothing when the bundle runs.
+  itBundled("edgecase/InjectDefineValueIsAPropertyAccess", {
+    files: {
+      "/entry.js": `console.log(API_URL, typeof FACTORY, DEEP);`,
+      "/shim.js": /* js */ `
+        import * as library from "./library.js";
+        export { library };
+        export const config = { api: "from the shim", nested: { value: "deep" } };
+      `,
+      "/library.js": `export function create() {}`,
+    },
+    inject: ["/shim.js"],
+    define: {
+      API_URL: "config.api",
+      FACTORY: "library.create",
+      DEEP: "config.nested.value",
+    },
+    minifyIdentifiers: true,
+    run: {
+      stdout: "from the shim function deep",
+    },
+  });
+  // A type that the metadata of a decorator names is a name of the module like any other, also
+  // when the module names it nowhere else.
+  itBundled("edgecase/InjectDecoratorMetadata", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const types: Record<string, any> = {};
+        (Reflect as any).metadata = (key: string, type: unknown) => (target: any, property: string) => {
+          if (key === "design:type") types[property] = type;
+        };
+        function column(target: any, key: string) {}
+        class Attachment {
+          @column data: Widget;
+          @column shape: shapes.Circle;
+          @column missing: NotExported;
+        }
+        console.log(types.data.kind, types.shape.kind, types.missing === Object, new Attachment() instanceof Attachment);
+      `,
+      "/shim.ts": /* ts */ `
+        export class Widget {
+          static kind = "the injected Widget";
+        }
+        export const shapes = {
+          Circle: class {
+            static kind = "the injected Circle";
+          },
+        };
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    },
+    inject: ["/shim.ts"],
+    run: {
+      stdout: "the injected Widget the injected Circle true true",
+    },
+  });
+  // The code that the parser writes itself means the global. Here: `Object` in the metadata of a decorator.
+  itBundled("edgecase/InjectKeepsGlobalInGeneratedCode", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const types: string[] = [];
+        (Reflect as any).metadata = (key: string, type: unknown) => {
+          if (key === "design:type") types.push(type === globalThis.Object ? "the global Object" : "another value");
+          return () => {};
+        };
+        function decorate(target: any, key: string) {}
+        class Example {
+          @decorate property: any;
+        }
+        console.log(types.join(), Object.isShim, new Example() instanceof Example);
+      `,
+      "/shim.ts": `export const Object = { isShim: true };`,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    },
+    inject: ["/shim.ts"],
+    run: {
+      stdout: "the global Object true true",
+    },
+  });
+  itBundled("edgecase/InjectSideEffectsFalseIsKeptWhenUsed", {
+    files: {
+      "/entry.js": `console.log(used);`,
+      "/node_modules/used-shim/index.js": `console.log("used shim runs"); export const used = "used";`,
+      "/node_modules/used-shim/package.json": `{ "sideEffects": false }`,
+      "/node_modules/unused-shim/index.js": `console.log("FAILED: unused shim runs"); export const unused = 1;`,
+      "/node_modules/unused-shim/package.json": `{ "sideEffects": false }`,
+    },
+    inject: ["/node_modules/used-shim/index.js", "/node_modules/unused-shim/index.js"],
+    run: {
+      stdout: "used shim runs\nused",
+    },
+  });
+  itBundled("edgecase/InjectSplitting", {
+    files: {
+      "/a.js": /* js */ `
+        const { lazy } = await import("./lazy.js");
+        console.log("a:", answer, lazy);
+      `,
+      "/b.js": `console.log("b:", answer);`,
+      "/lazy.js": `export const lazy = "lazy sees " + answer;`,
+      "/shim.js": `console.log("shim runs once"); export const answer = 42;`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    inject: ["/shim.js"],
+    splitting: true,
+    outdir: "/out",
+    run: [
+      { file: "/out/a.js", stdout: "shim runs once\na: 42 lazy sees 42" },
+      { file: "/out/b.js", stdout: "shim runs once\nb: 42" },
+    ],
+  });
+  for (const format of ["cjs", "iife"] as const) {
+    itBundled(`edgecase/InjectFormat/${format}`, {
+      files: {
+        "/entry.js": `console.log(answer, typeof helper);`,
+        "/shim.js": `export const answer = 42; export function helper() {}`,
+      },
+      inject: ["/shim.js"],
+      format,
+      minifyIdentifiers: true,
+      minifySyntax: true,
+      minifyWhitespace: true,
+      run: {
+        stdout: "42 function",
+      },
+    });
+  }
+  itBundled("edgecase/InjectedFileIsAnEntryPointToo", {
+    files: {
+      "/entry.js": `console.log("entry:", answer);`,
+      "/shim.js": `export const answer = 42; console.log("shim runs");`,
+    },
+    entryPoints: ["/entry.js", "/shim.js"],
+    inject: ["/shim.js"],
+    outdir: "/out",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        import { answer } from "./out/shim.js";
+        console.log("the output of the shim exports", answer);
+      `,
+    },
+    run: [
+      { file: "/out/entry.js", stdout: "shim runs\nentry: 42" },
+      { file: "/test.js", stdout: "shim runs\nthe output of the shim exports 42" },
+    ],
+  });
+  // The `#!` line of the first entry point names the target, also when the files of `inject` and
+  // what they import are parsed in front of it. The entry point and its dependency have one shim.
+  itBundled("edgecase/InjectKeepsTargetOfHashbang", {
+    files: {
+      "/entry.js": /* js */ `#!/usr/bin/env bun
+        import { version } from "bun";
+        import { fromDependency } from "./dependency.js";
+        state.count++;
+        console.log(typeof version, answer, state.count, fromDependency());
+      `,
+      "/dependency.js": `export const fromDependency = () => state.count;`,
+      "/shim.js": /* js */ `
+        export { answer } from "./answer.js";
+        export const state = { count: 0 };
+        console.log("shim runs");
+      `,
+      "/answer.js": `export const answer = 42;`,
+    },
+    inject: ["/shim.js"],
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toStartWith("#!/usr/bin/env bun\n// @bun\n");
+    },
+    run: {
+      stdout: "shim runs\nstring 42 1 1",
+    },
+  });
+  // An empty file is a module whose default export is an empty object, with the option too. It
+  // imports the files all the same, for what they do when they load.
+  itBundled("edgecase/InjectEmptyModule", {
+    files: {
+      "/entry.js": /* js */ `
+        import empty from "./empty.js";
+        import * as namespace from "./empty.js";
+        console.log(JSON.stringify(empty), namespace.missing, JSON.stringify(namespace));
+      `,
+      "/empty.js": ``,
+      "/shim.js": `console.log("shim runs"); export const unused = 1;`,
+    },
+    inject: ["/shim.js"],
+    run: {
+      stdout: `shim runs\n{} undefined {"default":{}}`,
+    },
+  });
+  itBundled("edgecase/InjectEmptyEntryPoint", {
+    files: {
+      "/entry.js": ``,
+      "/shim.js": `console.log("shim runs");`,
+    },
+    inject: ["/shim.js"],
+    run: {
+      stdout: "shim runs",
+    },
+  });
+  // An entry point that a file of the option imports is written like any other.
+  itBundled("edgecase/InjectImportsAnEntryPoint", {
+    files: {
+      "/app.js": `console.log("app:", settings.level);`,
+      "/config.js": `export const config = { level: 3 };`,
+      "/shim.js": /* js */ `
+        import { config } from "./config.js";
+        export const settings = config;
+      `,
+    },
+    entryPoints: ["/app.js", "/config.js"],
+    inject: ["/shim.js"],
+    outdir: "/out",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        import { config } from "./out/config.js";
+        console.log("config:", config.level);
+      `,
+    },
+    run: [
+      { file: "/out/app.js", stdout: "app: 3" },
+      { file: "/test.js", stdout: "config: 3" },
+    ],
+  });
+  // A file that only re-exports, in a package without side effects, keeps every export when it
+  // is an entry point too. So does a CommonJS file that only stands for another one.
+  itBundled("edgecase/InjectedBarrelIsAnEntryPointToo", {
+    files: {
+      "/app.js": `console.log("app:", process.cwd());`,
+      "/node_modules/shims/package.json": `{ "name": "shims", "sideEffects": false, "main": "index.js" }`,
+      "/node_modules/shims/index.js": /* js */ `
+        export { process } from "./process.js";
+        export { Buffer } from "./buffer.js";
+      `,
+      "/node_modules/shims/process.js": `export const process = { cwd: () => "/shim" };`,
+      "/node_modules/shims/buffer.js": `export const Buffer = { from: () => "shim buffer" };`,
+      "/wrapper.cjs": `module.exports = require("./implementation.cjs");`,
+      "/implementation.cjs": `module.exports = { name: "implementation" };`,
+    },
+    entryPoints: ["/app.js", "/node_modules/shims/index.js", "/wrapper.cjs"],
+    inject: ["/node_modules/shims/index.js", "/wrapper.cjs"],
+    outdir: "/out",
+    outputPaths: ["/out/app.js", "/out/node_modules/shims/index.js", "/out/wrapper.js"],
+    target: "bun",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        import { process, Buffer } from "./out/node_modules/shims/index.js";
+        import wrapper from "./out/wrapper.js";
+        console.log(process.cwd(), Buffer.from(), wrapper.name);
+      `,
+    },
+    run: [
+      { file: "/out/app.js", stdout: "app: /shim" },
+      { file: "/test.js", stdout: "/shim shim buffer implementation" },
+    ],
+  });
+  // A module that is only `module.exports = require()` stands for the module that it requires.
+  // The import that the parser writes for the option does not make it a module of its own.
+  itBundled("edgecase/InjectKeepsModuleThatStandsForAnother", {
+    files: {
+      "/entry.js": /* js */ `
+        import library from "wrapper";
+        console.log(library.name, answer);
+      `,
+      "/node_modules/wrapper/index.js": `module.exports = require("./implementation.js");`,
+      "/node_modules/wrapper/implementation.js": `module.exports = { name: "implementation" };`,
+      "/shim.js": `export const answer = 42;`,
+    },
+    inject: ["/shim.js"],
+    onAfterBundle(api) {
+      const output = api.readFile("/out.js");
+      expect(output).toContain("node_modules/wrapper/implementation.js");
+      expect(output).not.toContain("node_modules/wrapper/index.js");
+    },
+    run: {
+      stdout: "implementation 42",
+    },
+  });
+  // `drop` wins over the option for the same name, as `define` does: it removes the calls, and the
+  // name stays the global. The names with dots of the file are bound as ever.
+  itBundled("edgecase/InjectDrop", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log("FAILED: a call that drop removes");
+        assert(false, "FAILED: a call that drop removes");
+        const kept = console;
+        kept.log(typeof kept.isShim, process.cwd());
+      `,
+      "/shim.js": /* js */ `
+        export const console = { isShim: true, log() {} };
+        export function assert() {
+          globalThis.console.log("FAILED: the assert of the shim ran");
+        }
+        const cwd = () => "shim cwd";
+        export { cwd as "process.cwd" };
+      `,
+    },
+    inject: ["/shim.js"],
+    drop: ["console", "assert"],
+    run: {
+      stdout: "undefined shim cwd",
+    },
+  });
+  // A name with dots is not read through `?.`: `define` does not match a path there either.
+  itBundled("edgecase/InjectDottedNameNotThroughOptionalChain", {
+    files: {
+      "/entry.js": `console.log(process.cwd(), typeof process?.cwd?.());`,
+      "/shim.js": /* js */ `
+        const cwd = () => "shim cwd";
+        export { cwd as "process.cwd" };
+      `,
+    },
+    inject: ["/shim.js"],
+    target: "bun",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("console.log(cwd(), typeof process?.cwd?.());");
+    },
+    run: {
+      stdout: "shim cwd string",
+    },
+  });
+  // The scripts of a page are in a graph of their own when the build is for a server. They get a module of the file too.
+  itBundled("edgecase/InjectHtmlImportInServerBuild", {
+    files: {
+      "/entry.js": /* js */ `
+        import page from "./index.html";
+        console.log("server:", answer, typeof page);
+      `,
+      "/index.html": `<!doctype html><html><head><script type="module" src="./client.js"></script></head><body></body></html>`,
+      "/client.js": `console.log("client:", answer);`,
+      "/shim.js": `export const answer = 42;`,
+    },
+    inject: ["/shim.js"],
+    target: "bun",
+    outdir: "/out",
+    onAfterBundle(api) {
+      const scripts = readdirSync(api.outdir).filter(name => name !== "entry.js" && name.endsWith(".js"));
+      expect(scripts).toHaveLength(1);
+      const client = api.readFile("/out/" + scripts[0]);
+      expect(client).toContain("var answer = 42;");
+      expect(client).toContain(`console.log("client:", answer);`);
+    },
+    run: {
+      file: "/out/entry.js",
+      stdout: "server: 42 object",
+    },
+  });
+  // A name with dots in a script of a page: the parse threads keep a table of the names for the
+  // transpiler of the browser too.
+  itBundled("edgecase/InjectDottedNameInHtmlImportOfServerBuild", {
+    files: {
+      "/entry.js": /* js */ `
+        import page from "./index.html";
+        console.log("server:", process.cwd() === "shim cwd", typeof page);
+      `,
+      "/index.html": `<!doctype html><html><head><script type="module" src="./client.js"></script></head><body></body></html>`,
+      "/client.js": `console.log("client:", process.cwd());`,
+      "/shim.js": /* js */ `
+        const cwd = () => "shim cwd";
+        export { cwd as "process.cwd" };
+      `,
+    },
+    inject: ["/shim.js"],
+    target: "bun",
+    outdir: "/out",
+    onAfterBundle(api) {
+      const scripts = readdirSync(api.outdir).filter(name => name !== "entry.js" && name.endsWith(".js"));
+      expect(scripts).toHaveLength(1);
+      const client = api.readFile("/out/" + scripts[0]);
+      expect(client).toContain(`var cwd = () => "shim cwd";`);
+      expect(client).toContain(`console.log("client:", cwd());`);
+    },
+    run: {
+      file: "/out/entry.js",
+      stdout: "server: true object",
+    },
+  });
+  itBundled("edgecase/InjectTypeScript", {
+    files: {
+      "/entry.ts": /* ts */ `
+        let onlyAType: Unused | undefined;
+        type AlsoOnlyAType = typeof helper;
+        console.log(answer satisfies number, onlyAType);
+      `,
+      "/shim.ts": /* ts */ `
+        export const answer: number = 42;
+        export function helper(): void {}
+        export class Unused {}
+        console.log("shim runs");
+      `,
+    },
+    inject: ["/shim.ts"],
+    onAfterBundle(api) {
+      const output = api.readFile("/out.js");
+      expect(output).not.toContain("helper");
+      expect(output).not.toContain("Unused");
+    },
+    run: {
+      stdout: "shim runs\n42 undefined",
+    },
+  });
+  // A module imports the names that it uses and no other. A name that it does not use is no
+  // symbol of the bundle, so the export keeps its name.
+  itBundled("edgecase/InjectUnusedNamesAreNotImported", {
+    files: {
+      "/entry.js": /* js */ `
+        import "./other.js";
+        console.log(first, helper());
+      `,
+      "/other.js": `console.log(second);`,
+      "/shim.js": /* js */ `
+        export const first = 1;
+        export const second = 2;
+        export const third = 3;
+        export function helper() {
+          return "helper";
+        }
+      `,
+    },
+    inject: ["/shim.js"],
+    onAfterBundle(api) {
+      const output = api.readFile("/out.js");
+      expect(output).toContain("var first = 1;");
+      expect(output).toContain("var second = 2;");
+      expect(output).toContain("console.log(second);");
+      expect(output).toContain("console.log(first, helper());");
+      expect(output).not.toContain("third");
+      expect(output).not.toMatch(/\b(?:first|second|helper)\d/);
+    },
+    run: {
+      stdout: "2\n1 helper",
+    },
+  });
+  itBundled("edgecase/InjectMetafile", {
+    files: {
+      "/entry.js": `import "./other.js"; console.log(answer);`,
+      "/other.js": `console.log("other");`,
+      "/shim.js": `export const answer = 42;`,
+    },
+    inject: ["/shim.js"],
+    outdir: "/out",
+    metafile: true,
+    onAfterBundle(api) {
+      const { inputs } = JSON.parse(api.readFile("/metafile.json"));
+      expect(Object.keys(inputs).sort()).toEqual(["entry.js", "other.js", "shim.js"]);
+      expect(inputs["shim.js"].imports).toEqual([]);
+      // An ordinary import of every module, without the "original" of an import that somebody wrote.
+      expect(inputs["entry.js"].imports).toEqual([
+        { path: "other.js", kind: "import-statement", original: "./other.js" },
+        { path: "shim.js", kind: "import-statement" },
+      ]);
+      expect(inputs["other.js"].imports).toEqual([{ path: "shim.js", kind: "import-statement" }]);
+    },
+  });
+  // The React Compiler reads an injected name as the global of that name: a hook of the shim is
+  // the hook of React.
+  itBundled("edgecase/InjectReactCompiler", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        function Component({ name }) {
+          const [count] = useState(0);
+          const label = useMemo(() => name + ":" + settings.theme, [name]);
+          return <div title={config.title}>{label}{count}</div>;
+        }
+        console.log(JSON.stringify(Component({ name: "x" })));
+      `,
+      "/shim.js": /* js */ `
+        export { useState, useMemo } from "react";
+        export const settings = { theme: "dark" };
+        const title = "shim title";
+        export { title as "config.title" };
+      `,
+      "/node_modules/react/package.json": `{ "name": "react", "version": "19.0.0", "exports": { ".": "./index.js", "./compiler-runtime": "./compiler-runtime.js", "./jsx-runtime": "./jsx-runtime.js", "./jsx-dev-runtime": "./jsx-runtime.js" } }`,
+      "/node_modules/react/index.js": /* js */ `
+        export function useState(initial) { return [initial, () => {}]; }
+        export function useMemo(make) { console.log("FAILED: the compiler memoizes in place of useMemo"); return make(); }
+        export function createElement(type, props, ...children) { return { type, props, children }; }
+      `,
+      "/node_modules/react/compiler-runtime.js": /* js */ `
+        export function c(size) { return new Array(size).fill(Symbol.for("react.memo_cache_sentinel")); }
+      `,
+      "/node_modules/react/jsx-runtime.js": /* js */ `
+        export function jsx(type, props) { return { type, props }; }
+        export const jsxs = jsx, jsxDEV = jsx;
+      `,
+    },
+    inject: ["/shim.js"],
+    reactCompiler: true,
+    onAfterBundle(api) {
+      const output = api.readFile("/out.js");
+      expect(output).toMatch(/\bc\(\d+\)/);
+      expect(output).toContain(`let label = name + ":" + settings.theme;`);
+    },
+    run: {
+      stdout: `{"type":"div","props":{"title":"shim title","children":["x:dark",0]}}`,
+    },
+  });
+  itBundled("edgecase/InjectBytecode", {
+    files: {
+      "/entry.js": `console.log(answer, __dirname, typeof require, typeof module);`,
+      "/shim.js": `export const answer = 42; export const __dirname = "shim dirname";`,
+    },
+    inject: ["/shim.js"],
+    outdir: "/out",
+    bytecode: true,
+    run: {
+      file: "/out/entry.js",
+      env: { BUN_JSC_verboseDiskCache: "1" },
+      validate({ stdout, stderr }) {
+        expect({ stdout, stderr }).toEqual({
+          stdout: "42 shim dirname function object\n",
+          stderr: expect.stringMatching(/^\[Disk Cache\] Cache hit for sourceCode/),
+        });
+      },
+    },
+  });
+  itBundled("edgecase/InjectCompile", {
+    compile: true,
+    files: {
+      "/entry.js": `console.log(answer, typeof process.versions.bun);`,
+      "/shim.js": `export const answer = 42;`,
+    },
+    inject: ["/shim.js"],
+    run: {
+      stdout: "42 string",
+    },
+  });
+  for (const [file, loader] of [
+    ["/style.css", "css"],
+    ["/page.html", "html"],
+    ["/data.json", "json"],
+    ["/notes.txt", "text"],
+  ] as const) {
+    itBundled(`edgecase/InjectNotJavaScript/${loader}`, {
+      files: {
+        "/entry.js": `console.log(1);`,
+        "/style.css": `body { color: red }`,
+        "/page.html": `<!doctype html><html></html>`,
+        "/data.json": `{ "answer": 42 }`,
+        "/notes.txt": `notes`,
+      },
+      inject: ["." + file],
+      bundleErrors: {
+        "<bun>": [
+          `Cannot inject "${loader === "css" || loader === "html" ? "." + file : file.slice(1)}": its loader is "${loader}", and only JavaScript and TypeScript can be injected`,
+        ],
+      },
+    });
+  }
+  itBundled("edgecase/InjectBuiltinModule", {
+    files: {
+      "/entry.js": `console.log(1);`,
+    },
+    inject: ["node:fs"],
+    target: "bun",
+    bundleErrors: {
+      "<bun>": [`Cannot inject "node:fs": it resolves to a builtin module`],
+    },
+  });
 });
 
 for (const backend of ["api", "cli"] as const) {
@@ -4952,6 +5645,41 @@ for (const backend of ["api", "cli"] as const) {
         "@app/config": "./config.production.js",
       },
       run: { stdout: "preact, preact jsx, production, preact, react-dom" },
+    });
+    itBundled("edgecase/Inject", {
+      files: {
+        "/entry.js": /* js */ `
+          import { fromDependency } from "./dependency.js";
+          const declared = "the entry's own";
+          function shadows(answer) {
+            let helper = "a local";
+            return answer + " " + helper;
+          }
+          console.log(answer, helper(), declared, typeof notExported);
+          console.log(shadows("a parameter"), fromDependency);
+        `,
+        "/dependency.js": `export const fromDependency = "a dependency sees " + answer;`,
+        "/shim.js": /* js */ `
+          console.log("the shim runs first");
+          const notExported = 1;
+          export const answer = 42;
+          export function helper() {
+            return "helper";
+          }
+          export const declared = "FAILED";
+          export const unused = /* @__PURE__ */ String("not in the bundle");
+        `,
+        "/polyfill.js": `console.log("the polyfill runs second");`,
+      },
+      backend,
+      inject: ["/shim.js", "./polyfill.js"],
+      onAfterBundle(api) {
+        api.expectFile("/out.js").not.toContain("not in the bundle");
+      },
+      run: {
+        stdout:
+          "the shim runs first\nthe polyfill runs second\n42 helper the entry's own undefined\na parameter a local a dependency sees 42",
+      },
     });
     itBundled("edgecase/ProcessEnvArbitrary", {
       files: {

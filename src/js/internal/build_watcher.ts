@@ -336,11 +336,13 @@ class BuildWatcher {
         if (look && !found) found = index ? hasNamed(file, "index") : hasNamed(dir, name);
       };
 
-      const { entrypoints } = this.#options;
-      if ($isJSArray(entrypoints)) {
-        for (const entrypoint of entrypoints) {
-          if (typeof entrypoint !== "string") continue;
-          const file = resolve(entrypoint);
+      // A file of `inject` is looked up as an entry point is, and the build fails without it too.
+      const { entrypoints, inject } = this.#options;
+      for (const paths of [entrypoints, inject]) {
+        if (!$isJSArray(paths)) continue;
+        for (const path of paths) {
+          if (typeof path !== "string") continue;
+          const file = resolve(path);
           if (statOf(file) === undefined) missing(file);
           // There now, but the build may have looked before it was.
           else if (look && !found) found = changedSince(file, startedAt, false);

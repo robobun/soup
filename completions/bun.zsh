@@ -616,6 +616,7 @@ _bun_build_completion() {
         '--sourcemap[Generate sourcemaps]: :->sourcemap' \
         '--target[The intended execution environment for the bundle. "browser", "bun" or "node"]: :->target' \
         '--splitting[Whether to enable code splitting (requires --outdir)]' \
+        '*--inject[Import a file into every module of the bundle]:file:_files' \
         '--compile[generating a standalone binary from a TypeScript or JavaScript file]' \
         '--check[Type check the entry points and what they import. Nothing is bundled if there are type errors]' \
         '--runExternalCode[With --check: run the programs from node_modules that contentMappers in tsconfig.json lists]' \

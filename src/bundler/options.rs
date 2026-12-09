@@ -1282,7 +1282,8 @@ pub struct BundleOptions<'a> {
     pub react_compiler_parse_test_pragmas: bool,
     /// Set by `bun test`: returns whether to compile the file at this path. The bundler leaves it `None`.
     pub react_compiler_filter: Option<&'static (dyn Fn(&[u8]) -> bool + Sync)>,
-    pub(crate) inject: Option<Box<[Box<[u8]>]>>,
+    /// `inject`: the files whose exports every module of a bundle can name without an import.
+    pub inject: Option<Box<[Box<[u8]>]>>,
     // `bun_url::URL<'a>` borrows its input string; the owned variant keeps the
     // struct self-contained.
     pub(crate) origin: bun_url::OwnedURL,

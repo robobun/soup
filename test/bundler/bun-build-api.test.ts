@@ -740,6 +740,158 @@ describe("Bun.build", () => {
     expect(() => Bun.build({ entrypoints, alias: "pkg=other" as any })).toThrow("alias must be an object");
   });
 
+  test("inject: a file in memory, for an entry point in memory", async () => {
+    const build = await Bun.build({
+      entrypoints: ["/virtual/entry.ts"],
+      files: {
+        "/virtual/entry.ts": `console.log(answer, typeof notExported);\n`,
+        "/virtual/shim.ts": `const notExported = 1;\nexport const answer: number = 42;\n`,
+      },
+      inject: ["/virtual/shim.ts"],
+    });
+    expect(build.success).toBe(true);
+    const output = await build.outputs[0].text();
+    expect(output).toContain("var answer = 42;");
+    expect(output).toContain("console.log(answer, typeof notExported);");
+  });
+
+  test("inject: a plugin can set it", async () => {
+    using dir = tempDir("bun-build-api-inject-plugin", {
+      "entry.js": `console.log(answer);\n`,
+      "shim.js": `export const answer = "set by a plugin";\n`,
+    });
+    const build = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      plugins: [
+        {
+          name: "sets inject",
+          setup(build) {
+            build.config.inject = [join(String(dir), "shim.js")];
+          },
+        },
+      ],
+    });
+    const output = await build.outputs[0].text();
+    expect(output).toContain(`var answer = "set by a plugin";`);
+    expect(output).toContain("console.log(answer);");
+  });
+
+  test("inject: the onResolve plugins are asked about a path once, as about an entry point", async () => {
+    using dir = tempDir("bun-build-api-inject-resolve", {
+      "entry.js": `import "./other.js";\nconsole.log(fromPlugin, fromDisk);\n`,
+      "other.js": `console.log(fromPlugin);\n`,
+      "on-disk.js": `export const fromDisk = "from disk";\n`,
+    });
+    const asked: { path: string; kind: string; importer: string }[] = [];
+    const build = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      inject: ["virtual:shim", join(String(dir), "on-disk.js")],
+      plugins: [
+        {
+          name: "virtual shim",
+          setup(build) {
+            build.onResolve({ filter: /(shim|on-disk\.js)$/ }, ({ path, kind, importer }) => {
+              asked.push({ path, kind, importer });
+              // The second path has no answer: the resolver looks for it.
+              if (path === "virtual:shim") return { path: "the-shim", namespace: "virtual" };
+            });
+            build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({
+              contents: `export const fromPlugin = "from a plugin";`,
+              loader: "js",
+            }));
+          },
+        },
+      ],
+    });
+    expect(asked).toEqual([
+      { path: "virtual:shim", kind: "entry-point-build", importer: "" },
+      { path: join(String(dir), "on-disk.js"), kind: "entry-point-build", importer: "" },
+    ]);
+    const output = await build.outputs[0].text();
+    expect(output).toContain(`var fromPlugin = "from a plugin";`);
+    expect(output).toContain(`var fromDisk = "from disk";`);
+    expect(output).toContain("console.log(fromPlugin, fromDisk);");
+  });
+
+  test("inject: a plugin that gives the file a namespace loads the module of that namespace", async () => {
+    using dir = tempDir("bun-build-api-inject-namespace", {
+      "entry.js": `import { where as byHand } from "./shim.js";\nconsole.log(where, byHand);\n`,
+      "shim.js": `export const where = "from the file";\n`,
+    });
+    const shim = join(String(dir), "shim.js");
+    const build = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      inject: [shim],
+      plugins: [
+        {
+          name: "wraps the injected file",
+          setup(build) {
+            build.onResolve({ filter: /shim\.js$/ }, args =>
+              args.kind === "entry-point-build" ? { path: shim, namespace: "wrap" } : undefined,
+            );
+            build.onLoad({ filter: /.*/, namespace: "wrap" }, () => ({
+              contents: `export const where = "from the plugin";`,
+              loader: "js",
+            }));
+          },
+        },
+      ],
+    });
+    const output = await build.outputs[0].text();
+    // The name is the export of the module that the plugin made. An import by hand of the same
+    // path is the file.
+    expect(output).toContain(`var where = "from the plugin";`);
+    expect(output).toContain(`var where2 = "from the file";`);
+    expect(output).toContain("console.log(where, where2);");
+  });
+
+  test("inject: a path that a plugin makes external, or that does not resolve, fails the build", async () => {
+    using dir = tempDir("bun-build-api-inject-errors", { "entry.js": `console.log(answer);\n` });
+    const entrypoints = [join(String(dir), "entry.js")];
+
+    const external = await Bun.build({
+      entrypoints,
+      inject: ["external-shim"],
+      throw: false,
+      plugins: [
+        {
+          name: "external",
+          setup(build) {
+            build.onResolve({ filter: /^external-shim$/ }, () => ({ path: "external-shim", external: true }));
+          },
+        },
+      ],
+    });
+    expect(external.success).toBe(false);
+    expect(external.logs.map(log => log.message)).toEqual([
+      'The injected path "external-shim" cannot be marked as external',
+    ]);
+
+    const missing = await Bun.build({ entrypoints, inject: ["./not-there.js", "not-installed"], throw: false });
+    expect(missing.success).toBe(false);
+    expect(missing.logs.map(log => log.message)).toEqual([
+      'Could not find the injected file "./not-there.js"',
+      'Could not find the injected file "not-installed"',
+    ]);
+  });
+
+  test("inject: invalid values", () => {
+    const entrypoints = ["./entry.js"];
+    for (const inject of [42, "./shim.js", { 0: "./shim.js" }, true, new Set(["./shim.js"])]) {
+      expect(() => Bun.build({ entrypoints, inject: inject as any })).toThrow("inject must be an array");
+    }
+    for (const inject of [[42], [null], ["./shim.js", undefined], [["./shim.js"]]]) {
+      expect(() => Bun.build({ entrypoints, inject: inject as any })).toThrow("inject must be an array of strings");
+    }
+  });
+
+  test("inject: an empty array is no option", async () => {
+    using dir = tempDir("bun-build-api-inject-empty", { "entry.js": `console.log(typeof answer);\n` });
+    const build = await Bun.build({ entrypoints: [join(String(dir), "entry.js")], inject: [] });
+    expect(build.outputs).toHaveLength(1);
+    expect(await build.outputs[0].text()).toEndWith("entry.js\nconsole.log(typeof answer);\n");
+  });
+
   test("invalid options throws", async () => {
     expect(() => Bun.build({} as any)).toThrow();
     expect(() =>
