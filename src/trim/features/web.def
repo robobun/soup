@@ -60,7 +60,7 @@ feature FetchHttp3 "HTTP/3 in fetch"
 
 feature Url "URL and URLSearchParams"
 
-feature Events "Event, CustomEvent, ErrorEvent, MessageEvent and CloseEvent"
+feature Events "Event, CustomEvent, ErrorEvent, MessageEvent, CloseEvent and PromiseRejectionEvent"
 
 feature AbortSignal "AbortController and AbortSignal"
 

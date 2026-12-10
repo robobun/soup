@@ -84,6 +84,9 @@ mod performance_observer;
 pub use performance_observer::{
     PerformanceObserver, PerformanceObserverEntryList, PerformanceObserverRef,
 };
+#[path = "webcore/PromiseRejectionEvent.rs"]
+mod promise_rejection_event;
+pub use promise_rejection_event::PromiseRejectionEvent;
 #[path = "webcore/structured_clone.rs"]
 pub mod structured_clone;
 #[path = "webcore/transfer_list.rs"]

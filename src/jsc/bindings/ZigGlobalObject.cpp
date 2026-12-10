@@ -1628,6 +1628,16 @@ JSC_DEFINE_CUSTOM_GETTER(globalOnError, (JSC::JSGlobalObject * lexicalGlobalObje
     return JSValue::encode(JSGlobalScope::onerror(globalObjectForEventHandler(lexicalGlobalObject, thisValue)));
 }
 
+JSC_DEFINE_CUSTOM_GETTER(globalOnUnhandledRejection, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
+{
+    return JSValue::encode(JSGlobalScope::onunhandledrejection(globalObjectForEventHandler(lexicalGlobalObject, thisValue)));
+}
+
+JSC_DEFINE_CUSTOM_GETTER(globalOnRejectionHandled, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
+{
+    return JSValue::encode(JSGlobalScope::onrejectionhandled(globalObjectForEventHandler(lexicalGlobalObject, thisValue)));
+}
+
 JSC_DEFINE_CUSTOM_SETTER(setGlobalOnMessage, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
 {
     JSGlobalScope::setOnmessage(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
@@ -1637,6 +1647,18 @@ JSC_DEFINE_CUSTOM_SETTER(setGlobalOnMessage, (JSC::JSGlobalObject * lexicalGloba
 JSC_DEFINE_CUSTOM_SETTER(setGlobalOnError, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
 {
     JSGlobalScope::setOnerror(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
+    return true;
+}
+
+JSC_DEFINE_CUSTOM_SETTER(setGlobalOnUnhandledRejection, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
+{
+    JSGlobalScope::setOnunhandledrejection(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
+    return true;
+}
+
+JSC_DEFINE_CUSTOM_SETTER(setGlobalOnRejectionHandled, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
+{
+    JSGlobalScope::setOnrejectionhandled(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
     return true;
 }
 
@@ -3565,6 +3587,8 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     // TODO: this should be usable on the lookup table. it crashed las time i tried it
     putDirectCustomAccessor(vm, JSC::Identifier::fromString(vm, "onmessage"_s), JSC::CustomGetterSetter::create(vm, globalOnMessage, setGlobalOnMessage), 0);
     putDirectCustomAccessor(vm, JSC::Identifier::fromString(vm, "onerror"_s), JSC::CustomGetterSetter::create(vm, globalOnError, setGlobalOnError), 0);
+    putDirectCustomAccessor(vm, JSC::Identifier::fromString(vm, "onunhandledrejection"_s), JSC::CustomGetterSetter::create(vm, globalOnUnhandledRejection, setGlobalOnUnhandledRejection), 0);
+    putDirectCustomAccessor(vm, JSC::Identifier::fromString(vm, "onrejectionhandled"_s), JSC::CustomGetterSetter::create(vm, globalOnRejectionHandled, setGlobalOnRejectionHandled), 0);
 
     putDirectCustomAccessor(vm, JSC::Identifier::fromString(vm, "EventSource"_s), JSC::CustomGetterSetter::create(vm, getEventSourceConstructor, nullptr), PropertyAttribute::CustomValue | 0);
     putDirectCustomAccessor(vm, JSC::Identifier::fromString(vm, "FileReader"_s), JSC::CustomGetterSetter::create(vm, getFileReaderConstructor, nullptr), PropertyAttribute::CustomValue | PropertyAttribute::DontEnum);
@@ -3891,7 +3915,9 @@ void GlobalObject::handleRejectedPromises()
             if (promise->isHandled())
                 continue;
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
-            m_aboutToBeNotifiedRejectedPromises.markReported(this, promise);
+            // A rejection a Bun.ModuleGraph is given is never reported to the process, so it is owed none.
+            if (!rejectionOwners.at(i).isCell())
+                m_aboutToBeNotifiedRejectedPromises.markReported(this, promise);
 
             Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwners.at(i)));
             if (auto ex = scope.exception()) {
@@ -3904,6 +3930,16 @@ void GlobalObject::handleRejectedPromises()
         // An unhandledRejection handler may itself reject a promise; loop
         // until the list stays empty.
     } while (!m_aboutToBeNotifiedRejectedPromises.isEmpty());
+}
+
+extern "C" void Zig__GlobalObject__noteRejectionEventOutcome(JSGlobalObject* globalObject, JSC::JSPromise* promise, uint8_t outcome)
+{
+    defaultGlobalObject(globalObject)->noteRejectionEventOutcome(promise, outcome);
+}
+
+extern "C" uint8_t Zig__GlobalObject__takeRejectionEventOutcome(JSGlobalObject* globalObject, JSC::JSPromise* promise)
+{
+    return defaultGlobalObject(globalObject)->takeRejectionEventOutcome(promise);
 }
 
 DEFINE_VISIT_CHILDREN(GlobalObject);

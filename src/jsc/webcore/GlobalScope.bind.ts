@@ -24,6 +24,10 @@ export const GlobalScope = b.class({
     setOnmessage: { args: { value: b.any }, throws: true, ...ofRealm },
     onerror: { returns: b.any, ...ofRealm },
     setOnerror: { args: { value: b.any }, throws: true, ...ofRealm },
+    onunhandledrejection: { returns: b.any, ...ofRealm },
+    setOnunhandledrejection: { args: { value: b.any }, throws: true, ...ofRealm },
+    onrejectionhandled: { returns: b.any, ...ofRealm },
+    setOnrejectionhandled: { args: { value: b.any }, throws: true, ...ofRealm },
     /** An object, or `undefined`. */
     stdioPorts: { returns: b.any, ...ofRealm },
   },

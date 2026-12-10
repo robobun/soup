@@ -706,8 +706,15 @@ describe("@types/bun integration test", () => {
       "DiffObject.bind.ts: hunks() is Hunk[] | undefined, not Hunk[]",
       "DiffObject.bind.ts: createPatch() is string | undefined, not string",
       // globals.d.ts does not declare these.
-      ...["new Event()", "new CloseEvent()", "new CustomEvent()", "CustomEvent.prototype", "new ErrorEvent()"].flatMap(
-        event => notPublished(`Event.bind.ts: ${event}.`, "initEvent NONE CAPTURING_PHASE AT_TARGET BUBBLING_PHASE"),
+      ...[
+        "new Event()",
+        "new CloseEvent()",
+        "new CustomEvent()",
+        "CustomEvent.prototype",
+        "new ErrorEvent()",
+        "new PromiseRejectionEvent()",
+      ].flatMap(event =>
+        notPublished(`Event.bind.ts: ${event}.`, "initEvent NONE CAPTURING_PHASE AT_TARGET BUBBLING_PHASE"),
       ),
       ...notPublished(
         "EventTarget.bind.ts: ",

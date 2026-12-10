@@ -13,7 +13,7 @@ use bun_io as Async;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_uws as uws;
 
-use crate::bindgen::{JsHeap, JsLocal};
+use crate::bindgen::{JsHeap, JsLocal, JsScope};
 use crate::bun_string_jsc;
 use crate::counters::Counters;
 use crate::event_loop::EventLoop;
@@ -22,7 +22,7 @@ use crate::module_loader::{self as ModuleLoader, FetchFlags};
 use crate::rare_data::RareData;
 use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::SavedSourceMap;
-use crate::webcore::DomContext;
+use crate::webcore::{DomContext, PromiseRejectionEvent};
 use crate::{
     self as jsc, Exception, JSGlobalObject, JSInternalPromise, JSValue, JsCell, JsResult,
     ResolvedSource, VM, ZigException,
@@ -360,6 +360,9 @@ pub struct VirtualMachine {
     /// `bun test`: what is running is a test or a hook of Vitest's. There, an error that a `process` listener takes is
     /// not the runner's, and arrays of different lengths are never equal.
     pub is_running_vitest_entry: Cell<bool>,
+    /// A global object of this thread was given a listener for `unhandledrejection` or `rejectionhandled`. Never
+    /// cleared: it only spares a thread without one the call that asks.
+    pub(crate) has_rejection_event_listener: Cell<bool>,
     /// When set, `print_error_instance_body` calls this with the remapped
     /// `ZigException` (same lifecycle as the GitHub Actions annotation hook),
     /// so observers can read name/message/stack without re-running the
@@ -1621,7 +1624,27 @@ impl VirtualMachine {
         if self.is_shutting_down() {
             return true;
         }
+        if self.has_rejection_event_listener.get() {
+            let asks_listeners = self.asks_rejection_event_listeners();
+            let canceled = JsScope::of(global_object, |cx| {
+                let promise = JsLocal::new(&cx.heap, promise);
+                PromiseRejectionEvent::dispatch_rejection_handled(cx, promise, asks_listeners)
+            });
+            // `process` was not told of a rejection that a listener canceled, so it is not told of its handler.
+            if !matches!(canceled, Ok(false)) {
+                return true;
+            }
+        }
         Bun__emitHandledPromiseEvent(global_object, promise)
+    }
+
+    /// Whether this thread asks the `unhandledrejection` and `rejectionhandled` listeners of its global object.
+    /// The thread that runs `bun test` keeps its rejections for the runner, and what a macro rejects is the
+    /// transpiler's. A Worker that a test starts is not the runner.
+    fn asks_rejection_event_listeners(&self) -> bool {
+        self.has_rejection_event_listener.get()
+            && !self.runs_macros()
+            && !(isBunTest.load(core::sync::atomic::Ordering::Relaxed) && self.is_main_thread())
     }
 
     pub fn default_on_unhandled_rejection(
@@ -2935,6 +2958,7 @@ impl VirtualMachine {
             on_unhandled_rejection_exception_list: Cell::new(None),
             unhandled_error_counter: Cell::new(0),
             is_running_vitest_entry: Cell::new(false),
+            has_rejection_event_listener: Cell::new(false),
             on_print_error_zig_exception: Cell::new(None),
             is_handling_uncaught_exception: Cell::new(false),
             exit_on_uncaught_exception: Cell::new(false),
@@ -3975,6 +3999,22 @@ impl VirtualMachine {
         {
             let _ = self.event_loop().drain_microtasks();
             return;
+        }
+
+        // The `unhandledrejection` listeners of the global object go before `process` and before the mode. A
+        // rejection that one of them cancels is handled: nothing below hears of it. The dispatch has run the
+        // microtasks itself, and can find the thread stopping.
+        if self.asks_rejection_event_listeners() {
+            let canceled = JsScope::of(global_object, |cx| {
+                let (promise, reason) = (
+                    JsLocal::new(&cx.heap, promise),
+                    JsLocal::new(&cx.heap, reason),
+                );
+                PromiseRejectionEvent::dispatch_unhandled_rejection(cx, promise, reason)
+            });
+            if !matches!(canceled, Ok(false)) || !self.script_allowed() {
+                return;
+            }
         }
 
         if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {

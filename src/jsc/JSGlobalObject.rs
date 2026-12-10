@@ -10,8 +10,8 @@ use crate::bun_string_jsc::{ErrorKind, error_instance};
 use crate::error_code::ErrorBuilder;
 use crate::virtual_machine::VirtualMachine;
 use crate::{
-    CommonStrings, DOMExceptionCode, ErrorableString, JSObject, JSValue, JsError, JsResult,
-    MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, VM,
+    CommonStrings, DOMExceptionCode, ErrorableString, JSObject, JSPromise, JSValue, JsError,
+    JsResult, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, VM,
 };
 use bun_core::{CStrRef, EncodedSlice};
 
@@ -1525,6 +1525,15 @@ unsafe extern "C" {
     safe fn Zig__GlobalObject__performanceObject<'a>(heap: &JsHeap<'a>) -> JsLocal<'a, JSObject>;
     safe fn Zig__GlobalObject__globalScope<'a>(heap: &JsHeap<'a>) -> Maybe<'a, JSObject>;
     safe fn Zig__GlobalObject__setGlobalScope(heap: &JsHeap<'_>, scope: JsLocal<'_, JSObject>);
+    safe fn Zig__GlobalObject__noteRejectionEventOutcome(
+        heap: &JsHeap<'_>,
+        promise: &JSPromise,
+        outcome: u8,
+    );
+    safe fn Zig__GlobalObject__takeRejectionEventOutcome(
+        heap: &JsHeap<'_>,
+        promise: &JSPromise,
+    ) -> u8;
     safe fn Zig__GlobalObject__fromReceiver<'h, 'a>(
         heap: &'h JsHeap<'a>,
         receiver: JsLocal<'a>,
@@ -1571,6 +1580,17 @@ impl<'a> JsHeap<'a> {
 
     pub(crate) fn set_global_scope_object(&self, scope: JsLocal<'a, JSObject>) {
         Zig__GlobalObject__setGlobalScope(self, scope);
+    }
+
+    /// The [default realm](Self::default_realm) keeps `outcome` for a promise that it has reported as unhandled, for
+    /// the handler that comes late. For any other promise it keeps nothing.
+    pub(crate) fn note_rejection_event_outcome(&self, promise: &JSPromise, outcome: u8) {
+        Zig__GlobalObject__noteRejectionEventOutcome(self, promise, outcome);
+    }
+
+    /// Takes it out again. 0 if there is none.
+    pub(crate) fn take_rejection_event_outcome(&self, promise: &JSPromise) -> u8 {
+        Zig__GlobalObject__takeRejectionEventOutcome(self, promise)
     }
 
     /// The realm whose `globalThis` is `receiver`, or this one if there is no receiver. Not a `node:vm` context.

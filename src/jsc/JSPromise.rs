@@ -200,6 +200,11 @@ impl JSPromise {
         crate::cpp::JSC__JSPromise__setHandled(self)
     }
 
+    /// It has a handler, or [`set_handled`](Self::set_handled) or [`result`](Self::result) marked it.
+    pub(crate) fn is_handled(&self) -> bool {
+        crate::cpp::JSC__JSPromise__isHandled(self)
+    }
+
     /// Settles like `from`, without looking up its `then`.
     pub fn pipe_from(&self, global: &JSGlobalObject, from: &JSPromise) {
         crate::cpp::JSC__JSPromise__pipeFrom(self, global, from)
