@@ -21,6 +21,7 @@ use crate::cli::did_you_mean;
 use crate::cli::pm_cache_prune_command::{DEFAULT_MAX_AGE_DAYS, PmCachePruneCommand};
 use crate::cli::pm_diff_command as PmDiffCommand;
 use crate::cli::pm_licenses_command::{BunStore, LicensesFlags, PmLicensesCommand};
+use crate::cli::pm_login_command;
 use crate::cli::pm_ls_json;
 use crate::cli::pm_pkg_command::PmPkgCommand;
 use crate::cli::pm_sbom_command::{PmSbomCommand, SbomFlags};
@@ -49,6 +50,8 @@ const SUBCOMMANDS: &[(&[u8], &[u8])] = &[
     (b"licenses", b"licenses"),
     (b"sbom", b"sbom"),
     (b"whoami", b"whoami"),
+    (b"login", b"login"),
+    (b"logout", b"logout"),
     (b"view", b"view"),
     (b"version", b"version"),
     (b"pkg", b"pkg"),
@@ -332,7 +335,7 @@ impl PackageManagerCommand {
                             Output::err_generic(
                                 bun_core::pretty_str!(
                                     stderr,
-                                    "missing authentication (run <cyan>`bunx npm login`<r>)"
+                                    "missing authentication (run <cyan>`bun pm login`<r>)"
                                 ),
                                 (),
                             );
@@ -348,6 +351,12 @@ impl PackageManagerCommand {
                 }
             };
             Output::println(format_args!("{}", bun_fmt::escape_control_chars(&username)));
+            Global::exit(0);
+        } else if strings::eql_comptime(subcommand, b"login") {
+            pm_login_command::login(pm, cli.scope)?;
+            Global::exit(0);
+        } else if strings::eql_comptime(subcommand, b"logout") {
+            pm_login_command::logout(pm, cli.scope)?;
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"view") {
             let spec: &[u8] = positionals.get(1).copied().unwrap_or(b"");
