@@ -238,7 +238,7 @@ Auth: trusted publishing (OIDC)
 The exchange comes before a configured token, as it does in npm. If the registry refuses it, Bun publishes with the configured token. If there is none, or the registry rejects that one too, the error ends with the reason the registry gave for refusing the exchange:
 
 ```txt
-error: missing authentication (run `bunx npm login`)
+error: missing authentication (run `bun pm login`)
 note: trusted publishing (OIDC) failed: registry.npmjs.org answered the token exchange for "my-package" with HTTP 404: OIDC token exchange error - package not found
 ```
 

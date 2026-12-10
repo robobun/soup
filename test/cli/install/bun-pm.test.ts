@@ -3803,7 +3803,7 @@ describe.concurrent("without a package.json", () => {
     for (const cmd of [["pm", "whoami"], ["whoami"]]) {
       expect(await project.run(...cmd)).toEqual({
         stdout: "",
-        stderr: "error: missing authentication (run `bunx npm login`)\n",
+        stderr: "error: missing authentication (run `bun pm login`)\n",
         exitCode: 1,
       });
     }

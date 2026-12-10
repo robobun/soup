@@ -342,6 +342,9 @@ pub(crate) static PM_PARAMS: ParamTable = &[
         clap::param!(
             "--max-age <NUM>                        Remove cache entries older than this many days (bun pm cache prune, default 30)"
         ),
+        clap::param!(
+            "--scope <STR>                          The scope, such as @myorg, whose registry to log in to or out of (bun pm login, bun pm logout)"
+        ),
         clap::param!("<POS> ...                         "),
     ],
 ];
@@ -366,6 +369,8 @@ const PM_SUBCOMMAND_FLAGS: &[(&[u8], &[&[u8]])] = &[
         ],
     ),
     (b"licenses", &[b"--json", b"--filter", b"--dev", b"--long"]),
+    (b"login", &[b"--scope"]),
+    (b"logout", &[b"--scope"]),
     (b"ls", &[b"--all", b"--trusted", b"--depth", b"--json"]),
     (b"pack", &[b"--destination", b"--filename", b"--gzip-level"]),
     (b"pkg", &[b"--json"]),
@@ -919,6 +924,9 @@ pub struct CommandLineArguments {
 
     // `bun pm cache prune` options
     pub cache_max_age_days: Option<u32>,
+
+    // `bun pm login` and `bun pm logout` option, without its `@`
+    pub scope: Option<&'static [u8]>,
 
     // `bun audit` options
     pub audit_level: Option<AuditLevel>,
@@ -2178,7 +2186,8 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                 }
             }
             cli.no_project_ok = match pm_command {
-                b"" | b"diff" | b"view" | b"cache" | b"whoami" | b"default-trusted" => true,
+                b"" | b"diff" | b"view" | b"cache" | b"whoami" | b"login" | b"logout"
+                | b"default-trusted" => true,
                 b"bin" | b"ls" | b"list" => cli.global,
                 _ => false,
             };
@@ -2209,6 +2218,18 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                         Global::exit(1);
                     }
                 }
+            }
+            if let Some(scope) = args.option(b"--scope") {
+                let name = scope.strip_prefix(b"@").unwrap_or(scope);
+                let package = [b"@".as_slice(), name, b"/_"].concat();
+                if name.is_empty() || !strings::is_npm_package_name(&package) {
+                    Output::err_generic(
+                        "invalid --scope value: {}, expected a scope such as @myorg",
+                        (bstr::BStr::new(scope),),
+                    );
+                    Global::exit(1);
+                }
+                cli.scope = Some(name);
             }
         } else if subcommand == Subcommand::Info {
             cli.no_project_ok = true;

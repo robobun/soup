@@ -109,8 +109,8 @@ bun_core::comptime_string_map! {
 }
 
 pub use draft::{
-    NpmrcDiagnostics, Parser, RegistryKey, load_npmrc, load_npmrc_config, npm_config_bool,
-    npmrc_bool,
+    LoginLines, NpmrcDiagnostics, Parser, RegistryKey, load_npmrc, load_npmrc_config,
+    npm_config_bool, npmrc_bool,
 };
 
 mod draft {
@@ -1216,6 +1216,11 @@ mod draft {
             }
         }
 
+        /// The key of the registry itself, which is where the walk starts and where `bun pm login` puts a token.
+        pub fn key(&self) -> &[u8] {
+            &self.key
+        }
+
         /// npm's `regFromURI`. For `https://h/a/`, it yields `h/a/`, `h:443/a/`, `h/a`, `h:443/a`,
         /// ..., `h:443`.
         pub fn walk(&self) -> impl Iterator<Item = &[u8]> {
@@ -1612,6 +1617,67 @@ mod draft {
         install.scoped = Some(registry_map);
 
         Ok(())
+    }
+
+    /// The lines of a `.npmrc` that log one registry in. `bun pm login` and `bun pm logout` replace them.
+    pub struct LoginLines<'a> {
+        /// A key of [`RegistryKey::walk`]. Its `_authToken`, `_auth`, `username` and `_password` lines are the login.
+        pub key: &'a [u8],
+        /// Without the `@`. Its `@<scope>:registry` lines are part of the login too.
+        pub scope: Option<&'a [u8]>,
+    }
+
+    impl LoginLines<'_> {
+        /// Returns `text` without those lines and with `added` as its last lines. A line that stays keeps its bytes.
+        pub fn replace(&self, text: &[u8], env: &DotEnvLoader, added: &[&[u8]]) -> OOM<Vec<u8>> {
+            let first_break = bun_core::strings::index_of_char_usize(text, b'\n');
+            let eol: &[u8] = match first_break {
+                Some(at) if at > 0 && text[at - 1] == b'\r' => b"\r\n",
+                _ => b"\n",
+            };
+            let mut out = Vec::with_capacity(text.len());
+            let mut rest = text;
+            while !rest.is_empty() {
+                let end = bun_core::strings::index_of_char_usize(rest, b'\n')
+                    .map_or(rest.len(), |at| at + 1);
+                let (line, after) = rest.split_at(end);
+                rest = after;
+                if !self.has(line, env)? {
+                    out.extend_from_slice(line);
+                }
+            }
+            for line in added {
+                if !out.is_empty() && !out.ends_with(b"\n") {
+                    out.extend_from_slice(eol);
+                }
+                out.extend_from_slice(line);
+                out.extend_from_slice(eol);
+            }
+            Ok(out)
+        }
+
+        /// Whether `parse_npmrc_into` reads `line` as one of them.
+        fn has(&self, line: &[u8], env: &DotEnvLoader) -> OOM<bool> {
+            let source = Source::init_path_string(b".npmrc", line);
+            let mut install = BunInstall::default();
+            let mut configs: Vec<ConfigItem> = Vec::new();
+            parse_npmrc_into(&mut install, env, &Log::init(), &source, 0, &mut configs)?;
+            let logs_in = |item: &ConfigItem| {
+                *item.registry_url == *self.key
+                    && matches!(
+                        item.optname,
+                        ConfigOpt::_AuthToken
+                            | ConfigOpt::_Auth
+                            | ConfigOpt::Username
+                            | ConfigOpt::_Password
+                    )
+            };
+            let names_scope = match (self.scope, &install.scoped) {
+                (Some(scope), Some(scoped)) => scoped.scopes.contains(scope),
+                _ => false,
+            };
+            Ok(names_scope || configs.iter().any(logs_in))
+        }
     }
 
     use bun_install_types::NodeLinker::{

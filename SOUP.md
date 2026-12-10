@@ -18241,6 +18241,141 @@ Files: `src/ast/import_record.rs`, `src/bundler/ParseTask.rs`, `src/bundler/Thre
 `test/bundler/cli.test.ts`, `test/bundler/esbuild/default.test.ts`,
 `test/bundler/expectBundled.ts`, `test/integration/bun-types/fixture/build.ts`.
 
+### 2026-12-10: `bun pm login` and `bun pm logout`, the web login of the npm registry, with the token in the user's `.npmrc`
+
+Bun publishes (`bun publish`), says who is logged in (`bun pm whoami`) and reads every credential
+that `.npmrc` and `bunfig.toml` can hold, but it could not log in. The error of `bun publish` and
+of `bun pm whoami` for a missing token said so itself: `missing authentication (run
+`bunx npm login`)`. Whoever has Bun and not npm got the npm CLI downloaded for one command, or wrote the
+token into `~/.npmrc` by hand. `bun pm login` is that command now, and the two messages name it.
+
+```sh
+$ bun pm login
+Login at:
+https://www.npmjs.com/login?next=/login/cli/0b4f...
+Press ENTER to open in the browser...
+Logged in on https://registry.npmjs.org/.
+
+$ bun pm whoami
+robobun
+
+$ bun pm login --registry https://npm.example.com/ --scope @myorg
+$ cat ~/.npmrc
+//registry.npmjs.org/:_authToken=npm_...
+//npm.example.com/:_authToken=...
+@myorg:registry=https://npm.example.com/
+
+$ bun pm logout
+Logged out of https://registry.npmjs.org/.
+```
+
+What it does, which is what `npm login` does since npm 9 (`npm-profile`, and the registry itself:
+the two requests were sent to registry.npmjs.org on the day of this entry, with `curl` and with
+the new command):
+
+- `POST <registry>/-/v1/login` with `npm-auth-type: web` and the name of the machine. The answer
+  has a `loginUrl`, which is printed, and a `doneUrl`, which is polled: `202` is "not yet", with
+  the seconds to wait in `retry-after` (one second without the header), and `200` has the token.
+  Any other status ends the login with the error of the registry.
+- The registry is `--registry`, else the registry that the packages of `--scope` come from, else
+  the default one, as `bun pm whoami` resolves it.
+- The checks are those of the web login that `bun publish` already has for a one-time password,
+  and the code is the same: `WebLogin` in `publish_command.rs` is what `get_otp` had inline. The
+  URL to poll is on the origin of the registry, or nothing is polled, because the poll carries the
+  headers of the registry. The login page is printed with its control characters escaped, and
+  ENTER opens it only when stdin is a terminal and the URL is http(s) and printed as it is.
+- The token goes to the user's own `.npmrc`, found by the function that finds it for reading
+  (`NPM_CONFIG_USERCONFIG`, else `$XDG_CONFIG_HOME/.npmrc` if there is one, else `~/.npmrc`), as
+  `//host/path/:_authToken=`, the key that `RegistryKey` derives for a request to that registry.
+  The lines that were the login of this key go (`_authToken`, `_auth`, `username`, `_password`),
+  and every other line keeps its bytes: comments, order, CRLF, a byte order mark. Which lines
+  those are is asked of the reader (`parse_npmrc_into`, one line at a time), so login and the
+  rest of Bun cannot disagree about a quoted key or a `;` in a value. A file that login creates
+  has mode 0600. The file is read before the registry is asked, so a file that cannot be read
+  costs no login in the browser.
+- A token that `.npmrc` would not give back as written is refused and not saved: its reader
+  trims, unquotes, expands `$NAME` from the environment and ends a value at `;` or `#`.
+- `bun pm logout` finds the login the way a request finds it (a token under `//host/` serves
+  `https://host/npm/` too), sends `DELETE /-/user/token/<token>` as npm does, and removes the
+  lines. If the registry refuses or does not answer, it warns that the token may still be
+  valid there and removes it from the file all the same: a token that the registry has
+  forgotten must not be one that cannot be logged out of. Without a login in that file it is
+  npm's `not logged in to <registry>, so can't log out`. It never touches the `.npmrc` of a
+  project, `bunfig.toml` or the environment.
+
+What it is not. The root commands `bun login` and `bun logout` stay reserved, as upstream has them
+next to `bun deploy` and `bun cloud`: this is the login of a package registry and lives under
+`bun pm`, beside `whoami`. There is no login with a user name and a password
+(`--auth-type=legacy`), so a registry without `/-/v1/login` (GitHub Packages is one) gets an
+error that says where a token goes by hand. A login in a stronger place (the `.npmrc` of
+the project, `NPM_CONFIG_TOKEN`) still wins over the one that was saved, without a warning, as
+with npm. If the file cannot be written after the login, the token that the registry issued is
+lost with the error.
+
+The rebase of the day, onto 21 commits of upstream. Three of them are large:
+oven-sh/bun#50284 moves events, `AbortSignal`, message ports, `Worker`, `WebSocket`,
+`performance`, structured clone and the script execution context from C++ to Rust (210 C++ files
+deleted), oven-sh/bun#50217 replaces mimalloc with an allocator in Rust, and oven-sh/bun#50347
+removes the runtime parser of `<tag>` color markup.
+
+- 19 of the 98 patches had conflicts, all but one of them two changes next to each other: the
+  count of task tags in `dispatch.rs` (`wc`, `for`, background commands, `test`: upstream added
+  nine tags and removed two), a list that both sides add to (`nativeFiles` of the table of
+  built-ins for `EventSource`, `FileReader` and Web Locks, `PUBLISHED_AS` for `Bun.CSV`, the
+  fixture of the globals for `navigator.language`), a const generic that upstream removed in a
+  line that the patch changes (`DEBUG_MODE` of the server for response compression and
+  `writeEarlyHints()`, `IS_BUN_PLATFORM` of the printer for the `bytes` loader), a function that
+  upstream rewrote beside a new one (`Bun.SQL` query logging, `findPackageJSON()`, `db.backup()`,
+  trusted publishing with `pretty_str!`), the bit of `IS_INJECTED`, which upstream took for
+  `RETURNS_MODULE_EXPORTS` (it is `1 << 23` now), and the writer of the metafile. The one real
+  merge is in the generator: lists of patterns for `Bun.Glob` allow several constructors for a
+  class that is not `webIDL`, and upstream rewrote the checks of a class around that line.
+- Six patches merged and then did not build or run, and a test of a seventh was too slow. Each
+  is fixed in its own commit:
+  - `EventSource` and `FileReader` take the constructors of the realm from the generated
+    classes (`Bindgen::Generated::JSEvent::getConstructor` and its siblings). The hand-written
+    `JSEvent.h` and its siblings are gone.
+  - Web Locks: a client was an `ActiveDOMObject`, which C++ does not have any more. It holds its
+    context weakly now, and `DomContext` calls `stopWebLocks()` when it has stopped its active
+    objects and when it is dropped. The registry posts to the realm of the thread, because
+    `postTaskTo()` only knows realms now and a request from a `Bun.ModuleGraph` got no answer.
+    The 36 tests and Node's two files pass.
+  - `$.signal()` and the `signal` of a lock request asked `$isAbortSignal()`, which upstream
+    removed with its last own caller. They ask `$inheritsAbortSignal()`: `AbortSignal` is the
+    sixth class of `js_classes.ts`.
+  - `db.backup()` takes the VM from the global object of the context, and `integrity` of
+    `fetch()` finds `AbortReason` at the root of `bun_jsc`.
+  - "longer lists" of the tests of `Bun.Glob` took 5.7 seconds on a debug build, over the 5
+    of a test. It makes 30 lists there and 100 on a release build.
+- One patch was written again: `unhandledrejection` and `rejectionhandled`. Its event class was
+  C++ on files that are gone (five of the files that it changed were deleted), so its commit has
+  a new class and a new dispatch in Rust, and the tests that it had. Its entry of 2026-11-21 says
+  what is different.
+- The 211 test files that the stack touches ran on a debug build of the rebased stack, one
+  process each. Ten files have failures, and the same tests of the same ten fail on a debug
+  build of upstream `fdefac45188` alone in this container: ten tests of `sql.test.ts`, five of
+  `members-of-prototype-objects-for-any-receiver.test.ts` and two of `visible-surface.test.ts`
+  (text and keys of a debug build), one each of `test-aot.test.ts`, `plugins.test.ts`,
+  `snapshot.test.ts`, `ls.test.ts`, `serve.test.ts` (a low port, as root), `serve-types.test.ts`
+  and `process.test.js` (the version of Node.js on the machine). Three tests of
+  `sql-debug.test.ts` need a MySQL that lets `root` in. Three source lints take longer than 5
+  seconds on a debug build and pass with a longer timeout.
+- With this commit: the 50 tests of the feature on the debug build, and none of them with the
+  released 1.4.3 (`USE_SYSTEM_BUN=1`). `bun-publish.test.ts` (302), `bun-pm.test.ts` (201),
+  `npmrc.test.ts` (626), `bun-install-registry.test.ts` (498), `bun-install-proxy.test.ts` (14)
+  and `ini.test.ts` (72) pass. The source lints (258), `cargo fmt`, and `cargo check` of
+  `bun_runtime` for Linux, macOS and Windows. Nothing ran on macOS or Windows.
+
+Files: `src/runtime/cli/pm_login_command.rs` (new), `src/runtime/cli/package_manager_command.rs`,
+`src/runtime/cli/publish_command.rs` (`WebLogin`), `src/runtime/cli/mod.rs`,
+`src/install/npm.rs` (`user_agent()`, `registry::npmrc_login()`), `src/install/PackageManager.rs`
+(`user_npmrc_path()`, `scope_for_login()`, the help),
+`src/install/PackageManager/CommandLineArguments.rs` (`--scope`), `src/ini/lib.rs`
+(`LoginLines`), `docs/pm/cli/pm.mdx`, `docs/pm/cli/publish.mdx`, `docs/pm/cli/install.mdx`,
+`completions/bun-cli.json`, `test/cli/install/bun-pm-login.test.ts` (new),
+`test/cli/install/bun-publish.test.ts`, `test/cli/install/bun-pm.test.ts`,
+`test/cli/install/bun-install-registry.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

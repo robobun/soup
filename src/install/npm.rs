@@ -41,6 +41,20 @@ pub enum WhoamiError {
 }
 bun_core::oom_from_alloc!(WhoamiError);
 
+/// The `user-agent` of a request that the npm CLI has a command for. `workspaces` is its `workspaces/<bool>`.
+pub fn user_agent(workspaces: bool) -> String {
+    let ci_name = bun_core::ci_info::detect_ci_name();
+    format!(
+        "{} {} {} workspaces/{}{}{}",
+        Global::user_agent,
+        Global::os_name,
+        Global::arch_name,
+        workspaces,
+        if ci_name.is_some() { " ci/" } else { "" },
+        bstr::BStr::new(ci_name.unwrap_or(b"")),
+    )
+}
+
 pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
     let registry = &manager.options.scope;
     let registry_url = registry.url.url();
@@ -63,16 +77,7 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
         Some(auth_type) => auth_type.as_str().as_bytes(),
         None => b"web",
     };
-    let ci_name = bun_core::ci_info::detect_ci_name();
-
-    let user_agent = format!(
-        "{} {} {} workspaces/false{}{}",
-        Global::user_agent,
-        Global::os_name,
-        Global::arch_name,
-        if ci_name.is_some() { " ci/" } else { "" },
-        bstr::BStr::new(ci_name.unwrap_or(b"")),
-    );
+    let user_agent = user_agent(false);
     // no otp needed, just use auth-type from options
     let header_list: [(&[u8], &[u8]); 8] = [
         (b"accept", b"*/*"),
@@ -674,6 +679,33 @@ pub mod registry {
                 .walk()
                 .find_map(|key| list.iter().find(|entry| *entry.key == *key))
         }
+    }
+
+    /// What one `.npmrc` holds for a registry: the key of the lines, and the token they send as `Bearer` (empty if they send `Basic`).
+    pub struct NpmrcLogin {
+        pub key: Box<[u8]>,
+        pub token: Box<[u8]>,
+    }
+
+    /// The login that `npmrc`, the text of one `.npmrc`, gives a request to the registry at `url`.
+    pub fn npmrc_login(
+        npmrc: &[u8],
+        url: &URL,
+        env: &mut DotEnv,
+    ) -> crate::Result<Option<NpmrcLogin>> {
+        let source = bun_ast::Source::init_path_string(b".npmrc", npmrc);
+        let mut install = api::BunInstall::default();
+        bun_ini::load_npmrc(&mut install, env, &bun_ast::Log::init(), &source)?;
+        let mut credentials = Vec::with_capacity(install.url_auth.len());
+        for entry in &install.url_auth {
+            credentials.extend(UrlAuth::from_api(entry, env)?);
+        }
+        Ok(
+            UrlAuth::find_entry(&credentials, url).map(|found| NpmrcLogin {
+                key: found.key.clone(),
+                token: found.credentials.token.clone(),
+            }),
+        )
     }
 
     /// Returns `dist.tarball` as npm's `new URL()` serializes it, or `None` if parsing it once

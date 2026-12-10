@@ -169,6 +169,12 @@ impl PackageManagerCommand {
   <d>├<r> <cyan>--long<r>                    also print author, description and homepage
   <d>└<r> <cyan>--filter<r> <d>\<pattern\><r>        list only the matching workspaces' dependencies
   <b><green>bun pm<r> <blue>whoami<r>               print the current npm username
+  <b><green>bun pm<r> <blue>login<r>                log in to a registry in the browser and save the token in your .npmrc
+  <d>├<r> <cyan>--registry<r> <d>\<url\><r>          the registry to log in to, instead of the default one
+  <d>└<r> <cyan>--scope<r> <d>\<@scope\><r>          log in to a scope's registry, and save it as that scope's registry
+  <b><green>bun pm<r> <blue>logout<r>               revoke the token of a registry and remove it from your .npmrc
+  <d>├<r> <cyan>--registry<r> <d>\<url\><r>          the registry to log out of, instead of the default one
+  <d>└<r> <cyan>--scope<r> <d>\<@scope\><r>          log out of a scope's registry, and remove it as that scope's registry
   <b><green>bun pm<r> <blue>view<r> <d>name[@version] [property ...]<r>  view package metadata from the registry <d>(use `bun info` instead)<r>
   <b><green>bun pm<r> <blue>version<r> <d>[increment]<r>  bump the version in package.json and create a git tag
   <d>└<r> <cyan>increment<r>                 patch, minor, major, prepatch, preminor, premajor, prerelease, from-git, or a specific version
@@ -1058,6 +1064,22 @@ impl PackageManager {
         self.env().get_tls_reject_unauthorized()
     }
 
+    /// The user's own `.npmrc`, from the same variables that `init` found it with.
+    pub fn user_npmrc_path(&self) -> Option<Path> {
+        let start_dir = bun_paths::fs::FileSystem::instance().initial_top_level_dir();
+        user_npmrc_path(self.env(), start_dir)
+    }
+
+    /// The registry of `bun pm login` and `bun pm logout`: `--registry`, else the one that the packages of `@<scope>` come from.
+    pub fn scope_for_login(&self, scope: Option<&[u8]>) -> &crate::npm::registry::Scope {
+        match scope {
+            Some(name) if !self.options.registry_from_command_line => {
+                self.scope_for_package_name(&[b"@".as_slice(), name].concat())
+            }
+            _ => &self.options.scope,
+        }
+    }
+
     /// Auto-install blocks the JS thread while it waits for a response, so it gives up after 30
     /// seconds of silence instead of the default five minutes.
     pub(crate) fn idle_timeout_seconds(&self) -> Option<core::ffi::c_uint> {
@@ -1689,6 +1711,18 @@ fn load_npmrc_files<'a>(
     project_npmrcs: &mut dyn Iterator<Item = &'a ZStr>,
     diagnostics: ini::NpmrcDiagnostics,
 ) -> Api::BunInstall {
+    let user_npmrc = user_npmrc_path(env, start_dir);
+    let mut paths: Vec<&ZStr> = user_npmrc.as_deref().into_iter().collect();
+    for path in project_npmrcs {
+        paths.push(path);
+    }
+    let mut install = Api::BunInstall::default();
+    ini::load_npmrc_config(&mut install, bunfig, env, diagnostics, &paths);
+    install
+}
+
+/// The user's own `.npmrc`, which `bun pm login` writes. `None` if no variable says where the home directory is.
+fn user_npmrc_path(env: &dot_env::Loader, start_dir: &[u8]) -> Option<Path> {
     // npm's `userconfig` replaces both candidates below (actions/setup-node exports it).
     let userconfig = [b"NPM_CONFIG_USERCONFIG" as &[u8], b"npm_config_userconfig"]
         .into_iter()
@@ -1699,7 +1733,7 @@ fn load_npmrc_files<'a>(
     let npmrc_in = |dir: Option<&[u8]>| Some(Path::resolve(&[dir.filter(usable)?, b".npmrc"]));
     let config_home = (bun_core::env_var::XDG_CONFIG_HOME.get())
         .map(|dir| bun_sys::existing_spelling(bun_sys::Fd::cwd(), dir));
-    let user_npmrc = match userconfig {
+    match userconfig {
         Some(path) => {
             let file = package_manager_options::expand_home(path);
             let file = bun_sys::typed_spelling(start_dir, &file, bun_paths::from_portable);
@@ -1711,15 +1745,7 @@ fn load_npmrc_files<'a>(
         None => npmrc_in(config_home.as_deref())
             .filter(|path| bun_sys::exists_z(path))
             .or_else(|| npmrc_in(bun_core::env_var::HOME.get())),
-    };
-
-    let mut paths: Vec<&ZStr> = user_npmrc.as_deref().into_iter().collect();
-    for path in project_npmrcs {
-        paths.push(path);
     }
-    let mut install = Api::BunInstall::default();
-    ini::load_npmrc_config(&mut install, bunfig, env, diagnostics, &paths);
-    install
 }
 
 /// Returns true if npm's `ignore-scripts` is set in the environment. It can only turn scripts off.

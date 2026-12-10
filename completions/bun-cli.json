@@ -3978,6 +3978,44 @@
           "flags": [],
           "positionalArgs": []
         },
+        "login": {
+          "name": "login",
+          "description": "log in to a registry in the browser and save the token in your .npmrc",
+          "flags": [
+            {
+              "name": "registry",
+              "description": "The registry to log in to, instead of the default one",
+              "hasValue": true,
+              "valueType": "url"
+            },
+            {
+              "name": "scope",
+              "description": "Log in to a scope's registry, and save it as that scope's registry",
+              "hasValue": true,
+              "valueType": "@scope"
+            }
+          ],
+          "positionalArgs": []
+        },
+        "logout": {
+          "name": "logout",
+          "description": "revoke the token of a registry and remove it from your .npmrc",
+          "flags": [
+            {
+              "name": "registry",
+              "description": "The registry to log out of, instead of the default one",
+              "hasValue": true,
+              "valueType": "url"
+            },
+            {
+              "name": "scope",
+              "description": "Log out of a scope's registry, and remove it as that scope's registry",
+              "hasValue": true,
+              "valueType": "@scope"
+            }
+          ],
+          "positionalArgs": []
+        },
         "view": {
           "name": "view",
           "description": "name[@version]  view package metadata from the registry (use `bun info` instead)",

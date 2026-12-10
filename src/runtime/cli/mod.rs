@@ -212,6 +212,7 @@ pub(crate) mod pm_diff_unseen;
 pub(crate) mod pm_fetch_command;
 #[path = "pm_licenses_command.rs"]
 pub(crate) mod pm_licenses_command;
+pub(crate) mod pm_login_command;
 pub(crate) mod pm_ls_json;
 #[path = "pm_pkg_command.rs"]
 pub(crate) mod pm_pkg_command;
