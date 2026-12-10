@@ -509,9 +509,71 @@ When the output is piped, or with `NO_COLOR`, it is a plain unified patch: `bun 
 | `--diff <spec>`          | npm-compatible way to name a side; may be given twice                                                |
 | `--json`                 | One JSON document: `from`/`to`, per-file `status`/counts/`patch`, plain-text `notes`, and `totals`   |
 
+## login
+
+To log in to your default registry:
+
+```bash terminal icon="terminal"
+bun pm login
+```
+
+Bun prints the URL of the registry's login page and waits until you finish logging in there. On a terminal, ENTER opens the page in your browser. The registry then issues a token, and Bun saves it in your user-level [`.npmrc`](/pm/npmrc#which-files-are-read). Bun and npm both read the token from there.
+
+Pass `--registry` to log in to another registry:
+
+```bash terminal icon="terminal"
+bun pm login --registry https://npm.example.com/
+```
+
+```txt
+Login at:
+https://npm.example.com/login/cli/2f1a9c
+Press ENTER to open in the browser...
+Logged in on https://npm.example.com/.
+```
+
+```ini ~/.npmrc icon="npm"
+//npm.example.com/:_authToken=...
+```
+
+The token replaces the credentials that the file had for this registry. Bun leaves every other line of the file as it is.
+
+With `--scope`, Bun also saves the registry as the registry of that scope:
+
+```bash terminal icon="terminal"
+bun pm login --registry https://npm.example.com/ --scope @myorg
+```
+
+```ini ~/.npmrc icon="npm"
+//npm.example.com/:_authToken=...
+@myorg:registry=https://npm.example.com/
+```
+
+Without `--registry`, `bun pm login --scope @myorg` logs in to the registry that is configured for the scope. If there is none, it logs in to your default registry.
+
+`bun pm login` uses the web login of the npm registry. For a registry that does not support it, put a token in `.npmrc` or `bunfig.toml` yourself. See [Configure options for a specific registry](/pm/npmrc#configure-options-for-a-specific-registry).
+
+## logout
+
+To log out of your default registry:
+
+```bash terminal icon="terminal"
+bun pm logout
+```
+
+```txt
+Logged out of https://registry.npmjs.org/.
+```
+
+Bun asks the registry to revoke the token. Then Bun removes the credentials of the registry from your user-level `.npmrc`. If the registry does not revoke the token, Bun prints a warning and still removes the token from the file.
+
+`bun pm logout` takes the same `--registry` and `--scope` flags as `bun pm login`. With `--scope`, Bun also removes the registry of that scope from the file.
+
+`bun pm logout` changes your user-level `.npmrc` only. A token in the `.npmrc` of a project, in `bunfig.toml` or in an environment variable stays where it is.
+
 ## whoami
 
-Print your npm username. Requires you to be logged in (`bunx npm login`) with credentials in either `bunfig.toml` or `.npmrc`:
+Print your npm username. Requires you to be logged in (`bun pm login`) with credentials in either `bunfig.toml` or `.npmrc`:
 
 ```bash terminal icon="terminal"
 bun pm whoami

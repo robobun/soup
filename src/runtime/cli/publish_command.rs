@@ -1,5 +1,6 @@
 use bun_collections::VecExt;
 use std::io::Write as _;
+use std::time::Duration;
 
 use crate::Error;
 use bun_alloc::AllocError;
@@ -109,7 +110,7 @@ pub(crate) struct PublishCommand;
 
 /// A thread that is blocked reading stdin cannot be stopped. When `--recursive` needs another
 /// login, it reuses the thread that is still waiting for ENTER instead of starting a second one.
-enum WebLogin {
+pub(crate) enum WebLogin {
     Idle,
     WaitsForEnter {
         /// The URL that pressing ENTER opens. `None` once the login has finished.
@@ -148,6 +149,61 @@ impl core::ops::Deref for PackageName {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.0
+    }
+}
+
+impl WebLogin {
+    /// `url` as it is printed, and whether ENTER may open it: only a http(s) URL that is printed exactly as it is.
+    pub(crate) fn shown_url(url: &[u8]) -> (String, bool) {
+        let shown = bun_fmt::escape_control_chars(url).to_string();
+        let parsed = URL::parse(url);
+        let opens = (parsed.is_http() || parsed.is_https()) && shown.as_bytes() == url;
+        (shown, opens)
+    }
+
+    /// Whether `done_url`, which is polled with the registry's headers, is http(s) and on the registry's origin.
+    pub(crate) fn is_on_origin(done_url: &URL<'_>, registry_url: &URL<'_>) -> bool {
+        (done_url.is_http() || done_url.is_https())
+            && done_url.protocol == registry_url.protocol
+            && done_url.hostname == registry_url.hostname
+            && done_url.get_port_auto() == registry_url.get_port_auto()
+    }
+
+    /// Opens `url` when ENTER is pressed. That is on another thread, because pressing ENTER is not required.
+    pub(crate) fn open_on_enter(url: &'static [u8]) {
+        let mut login = WEB_LOGIN.lock();
+        let waits = WebLogin::WaitsForEnter {
+            auth_url: Some(url),
+        };
+        if matches!(std::mem::replace(&mut *login, waits), WebLogin::Idle)
+            && std::thread::Builder::new()
+                .spawn(PublishCommand::press_enter_to_open_in_browser)
+                .is_err()
+        {
+            Output::err(
+                "ThreadSpawn",
+                "failed to spawn thread for opening auth url",
+                (),
+            );
+            Global::crash();
+        }
+    }
+
+    /// The login is over, so ENTER opens nothing from here on.
+    pub(crate) fn finish() {
+        if let WebLogin::WaitsForEnter { auth_url } = &mut *WEB_LOGIN.lock() {
+            *auth_url = None;
+        }
+    }
+
+    /// How long a `202` from the URL to poll asks to wait: `retry-after` in seconds, or `default` without a valid one.
+    pub(crate) fn poll_wait(res: &http::HTTPResponseMetadata, default: Duration) -> Duration {
+        (res.header(b"retry-after"))
+            .and_then(|retry| {
+                let trimmed = strings::trim(retry, &strings::WHITESPACE_CHARS);
+                strings::parse_int::<u32>(trimmed, 10).ok()
+            })
+            .map_or(default, |seconds| Duration::from_secs(u64::from(seconds)))
     }
 }
 
@@ -721,7 +777,7 @@ impl PublishCommand {
             Output::err_generic(
                 bun_core::pretty_str!(
                     stderr,
-                    "missing authentication (run <cyan>`bunx npm login`<r>)"
+                    "missing authentication (run <cyan>`bun pm login`<r>)"
                 ),
                 (),
             );
@@ -981,22 +1037,13 @@ impl PublishCommand {
             };
             // The thread that opens it outlives `bump`.
             let auth_url_str: &'static [u8] = cli_dupe(auth_url_str);
-            let auth_url = URL::parse(auth_url_str);
-            let shown_auth_url = bun_fmt::escape_control_chars(auth_url_str).to_string();
-            // ENTER only opens a URL that the box shows exactly as it is, with nothing escaped.
-            let auth_url_is_web = (auth_url.is_http() || auth_url.is_https())
-                && shown_auth_url.as_bytes() == auth_url_str;
+            let (shown_auth_url, auth_url_is_web) = WebLogin::shown_url(auth_url_str);
 
             let Some(done_url_str) = json.get_string_cloned(&bump, b"doneUrl") else {
                 break 'try_web;
             };
             let done_url = URL::parse(cli_dupe(done_url_str));
-            let registry_url = registry.url.url();
-            if !(done_url.is_http() || done_url.is_https())
-                || done_url.protocol != registry_url.protocol
-                || done_url.hostname != registry_url.hostname
-                || done_url.get_port_auto() != registry_url.get_port_auto()
-            {
+            if !WebLogin::is_on_origin(&done_url, &registry.url.url()) {
                 break 'try_web;
             }
 
@@ -1029,24 +1076,8 @@ impl PublishCommand {
             ));
             Output::flush();
 
-            // on another thread because pressing enter is not required
             if auth_url_is_web {
-                let mut login = WEB_LOGIN.lock();
-                let waits = WebLogin::WaitsForEnter {
-                    auth_url: Some(auth_url_str),
-                };
-                if matches!(std::mem::replace(&mut *login, waits), WebLogin::Idle)
-                    && std::thread::Builder::new()
-                        .spawn(Self::press_enter_to_open_in_browser)
-                        .is_err()
-                {
-                    Output::err(
-                        "ThreadSpawn",
-                        "failed to spawn thread for opening auth url",
-                        (),
-                    );
-                    Global::crash();
-                }
+                WebLogin::open_on_enter(auth_url_str);
             }
 
             let auth_headers = Self::construct_publish_headers(manager, registry, None, None)?;
@@ -1065,18 +1096,10 @@ impl PublishCommand {
 
                 match res.status_code() {
                     202 => {
-                        let milliseconds = (res.header(b"retry-after"))
-                            .and_then(|retry| {
-                                let trimmed = strings::trim(retry, &strings::WHITESPACE_CHARS);
-                                strings::parse_int::<u32>(trimmed, 10).ok()
-                            })
-                            .map_or(500, |seconds| u64::from(seconds) * 1000);
-                        std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+                        std::thread::sleep(WebLogin::poll_wait(&res, Duration::from_millis(500)))
                     }
                     200 => {
-                        if let WebLogin::WaitsForEnter { auth_url } = &mut *WEB_LOGIN.lock() {
-                            *auth_url = None;
-                        }
+                        WebLogin::finish();
 
                         let done_bump = bun_alloc::Arena::new();
                         let otp_done_source =
@@ -1431,19 +1454,10 @@ impl PublishCommand {
             Some(auth) => auth.as_str().as_bytes(),
             None => b"web",
         };
-        let ci_name = bun_core::ci_info::detect_ci_name();
         let registry_url = registry.url.url();
         // Every request these headers go on is on the registry's origin.
         let authorization = registry.authorization(&registry_url);
-        let user_agent = format!(
-            "{} {} {} workspaces/{}{}{}",
-            Global::user_agent,
-            Global::os_name,
-            Global::arch_name,
-            Self::is_workspace_publish(manager),
-            if ci_name.is_some() { " ci/" } else { "" },
-            bstr::BStr::new(ci_name.unwrap_or(b"")),
-        );
+        let user_agent = Npm::user_agent(Self::is_workspace_publish(manager));
         let content_length = maybe_json_len.map(|json_len| json_len.to_string());
 
         let mut pairs: Vec<(&[u8], &[u8])> =

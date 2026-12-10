@@ -1743,7 +1743,7 @@ describe.concurrent("credentials in the registry url", () => {
       Unpacked size: 56B
       Packed size: <size>"
     `);
-    expect(err).toBe("error: missing authentication (run `bunx npm login`)\n");
+    expect(err).toBe("error: missing authentication (run `bun pm login`)\n");
     expect(mock.requests).toEqual([]);
     expect(exitCode).toBe(1);
   });
@@ -1773,7 +1773,7 @@ describe.concurrent("credentials in the registry url", () => {
       Unpacked size: 64B
       Packed size: <size>"
     `);
-    expect(err).toBe("error: missing authentication (run `bunx npm login`)\n");
+    expect(err).toBe("error: missing authentication (run `bun pm login`)\n");
     expect(mock.requests).toEqual([]);
     expect(exitCode).toBe(1);
   });
@@ -1845,7 +1845,7 @@ describe.concurrent("trusted publishing (OIDC)", () => {
     path: `/-/npm/v1/oidc/token/exchange/package/${name}`,
     authorization,
   });
-  const needAuth = "error: missing authentication (run `bunx npm login`)\n";
+  const needAuth = "error: missing authentication (run `bun pm login`)\n";
 
   test("GitHub Actions: requests an id token for the registry, exchanges it, and publishes with the result", async () => {
     using mock = trustedPublishingMock();
@@ -3816,7 +3816,7 @@ describe.concurrent("basic auth", () => {
 
   test("still refuses to publish without any credentials", async () => {
     const { out, err, exitCode, requests } = await publishWith(host => ({ ".npmrc": `registry=http://${host}/\n` }));
-    expect(err).toContain("error: missing authentication (run `bunx npm login`)");
+    expect(err).toContain("error: missing authentication (run `bun pm login`)");
     expect(out).not.toContain(" + basic-auth-pkg@1.0.0");
     expect(requests).toEqual([]);
     expect(exitCode).toBe(1);
@@ -4334,7 +4334,7 @@ describe.concurrent("--recursive and --filter", () => {
     );
 
     const { out, err, exitCode } = await publish(env, String(dir), "-r");
-    expect(lines(err).at(-1)).toBe("error: missing authentication (run `bunx npm login`)");
+    expect(lines(err).at(-1)).toBe("error: missing authentication (run `bun pm login`)");
     expect(registry.asked.filter(request => !request.startsWith("GET rec-"))).toEqual([]);
     expect(published(out)).toEqual([]);
     expect(exitCode).toBe(1);
