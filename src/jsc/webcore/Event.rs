@@ -49,6 +49,13 @@ impl Event {
         }
     }
 
+    /// For one that native code fires, and a listener can cancel.
+    pub(super) fn trusted_cancelable() -> Self {
+        Self {
+            flags: Cell::new(Flags::TRUSTED | Flags::CANCELABLE),
+        }
+    }
+
     /// One that native code fires.
     pub fn create<'a>(heap: &JsHeap<'a>, name: EventName) -> JsWrapper<'a, Self> {
         let this = Self::trusted().into_js(heap);
