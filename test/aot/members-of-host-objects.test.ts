@@ -19,10 +19,16 @@ test("nothing that a program can write lies above Bun and the global object", ()
 
 // The first argument of these constructors is the type of the event, which sits in a native slot.
 test("each class of events that the global object has takes its type first", () => {
+  // The members that a class requires of its second argument. The other classes take an empty one.
+  const required: Record<string, object> = {
+    PromiseRejectionEvent: { promise: Promise.resolve() },
+  };
   const found = Object.getOwnPropertyNames(globalThis).filter(name => {
     const value = (globalThis as any)[name];
     return typeof value === "function" && (value === Event || value.prototype instanceof Event);
   });
   expect(found).toContain("Event");
-  expect(found.map(name => new (globalThis as any)[name]("mine", {}).type)).toEqual(found.map(() => "mine"));
+  expect(found.map(name => new (globalThis as any)[name]("mine", required[name] ?? {}).type)).toEqual(
+    found.map(() => "mine"),
+  );
 });

@@ -10,6 +10,7 @@ use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::{OptionsToAdd, OptionsToRemove};
 use crate::generated_bindgen::global_scope::js_GlobalScope as js;
 use crate::js_object::Writable;
+use crate::virtual_machine::VirtualMachine;
 use crate::{JSObject, Stopped, WeakDomContext};
 
 #[derive(Default)]
@@ -25,7 +26,10 @@ static OVERRIDES: Overrides = Overrides {
     ..Overrides::NONE
 };
 
-fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, _: Change<'a>) {
+fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, change: Change<'a>) {
+    if let Change::Added(kind) = change {
+        note_listener_of_rejections(heap, kind);
+    }
     let target = target.payload_guard();
     let awaits_messages = target.has_listeners(heap, EventName::Message);
     if let Some(context) = target.context() {
@@ -35,6 +39,17 @@ fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, _: Change<'a>
     if let Some(port) = parent_port {
         port.payload_guard()
             .set_global_scope_listens(awaits_messages);
+    }
+}
+
+/// From its first listener for `unhandledrejection` or `rejectionhandled` on, the thread asks the listeners about its
+/// rejections. Until then a rejection costs it nothing.
+fn note_listener_of_rejections<'a>(heap: &JsHeap<'a>, kind: EventType<'a>) {
+    let has_listener = &VirtualMachine::get().has_rejection_event_listener;
+    let is = |name: EventName| name.to_js_string(heap).atom() == kind.atom();
+    if !has_listener.get() && (is(EventName::UnhandledRejection) || is(EventName::RejectionHandled))
+    {
+        has_listener.set(true);
     }
 }
 
@@ -87,6 +102,30 @@ impl GlobalScope {
 
     pub(crate) fn set_onerror<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<'a, ()> {
         EventTarget::set_event_handler(Self::target(heap), heap, EventName::Error, value)
+    }
+
+    pub(crate) fn onunhandledrejection<'a>(heap: &JsHeap<'a>) -> JsLocal<'a> {
+        Self::event_handler(heap, EventName::UnhandledRejection)
+    }
+
+    pub(crate) fn set_onunhandledrejection<'a>(
+        heap: &JsHeap<'a>,
+        value: JsLocal<'a>,
+    ) -> Result<'a, ()> {
+        let name = EventName::UnhandledRejection;
+        EventTarget::set_event_handler(Self::target(heap), heap, name, value)
+    }
+
+    pub(crate) fn onrejectionhandled<'a>(heap: &JsHeap<'a>) -> JsLocal<'a> {
+        Self::event_handler(heap, EventName::RejectionHandled)
+    }
+
+    pub(crate) fn set_onrejectionhandled<'a>(
+        heap: &JsHeap<'a>,
+        value: JsLocal<'a>,
+    ) -> Result<'a, ()> {
+        let name = EventName::RejectionHandled;
+        EventTarget::set_event_handler(Self::target(heap), heap, name, value)
     }
 
     pub(super) fn remove_all_event_listeners(heap: &JsHeap<'_>) {

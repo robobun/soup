@@ -455,6 +455,8 @@ const eventTargetSources = [
   "native:Bindgen:WebSocket.bind.ts:createWebSocketOverStream",
   "onerror",
   "onmessage",
+  "onrejectionhandled",
+  "onunhandledrejection",
   "EventTarget.prototype.addEventListener",
   "Performance.prototype.onresourcetimingbufferfull",
   ...messagePortSources,

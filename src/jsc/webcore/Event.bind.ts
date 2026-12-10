@@ -13,8 +13,10 @@ export const EventName = b.enumeration(
     Open: "open",
     Ping: "ping",
     Pong: "pong",
+    RejectionHandled: "rejectionhandled",
     Rename: "rename",
     ResourceTimingBufferFull: "resourcetimingbufferfull",
+    UnhandledRejection: "unhandledrejection",
   },
   { toJS: true },
 );
@@ -130,6 +132,28 @@ export const CloseEvent = b.class({
   proto: {
     wasClean: { getter: b.bool, pure: true },
     code: { getter: b.u16, pure: true },
+    reason: { internalField: "reason" },
+  },
+});
+
+/** The body refuses a `promise` that is no object: no member of a `webIDL` dictionary can be required. */
+export const PromiseRejectionEventInit = init({ promise: b.any, reason: b.any });
+export const PromiseRejectionEvent = b.class({
+  rustPath: "crate::webcore::PromiseRejectionEvent",
+  extends: Event,
+  webIDL: true,
+  outlivesFeature: true,
+  construct: {
+    args: { type: b.string.atom, options: PromiseRejectionEventInit.nullable.default({}) },
+    requiredArguments: 2,
+    capability: "js",
+    throws: true,
+    passStructure: "onDemand",
+    fresh: true,
+  },
+  internalFields: { promise: b.object, reason: b.any },
+  proto: {
+    promise: { internalField: "promise" },
     reason: { internalField: "reason" },
   },
 });
