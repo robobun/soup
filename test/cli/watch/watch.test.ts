@@ -734,6 +734,51 @@ it("NODE_COMPILE_CACHE persists across a --watch reload", async () => {
   expect(entries.filter(e => e.isFile()).length).toBeGreaterThan(0);
 }, 30000);
 
+// The workers of a parallel run load the test files, so the watcher of the first process had no file
+// to restart for. Under --watch the files run in that process, as with --parallel=1.
+async function rerunsParallelTestFiles(flags: string[], files: Record<string, string> = {}) {
+  const prints = (name: string) =>
+    `import { test } from "bun:test";\nimport { value } from "./helper.js";\ntest("${name}", () => console.log("${name} sees " + value));\n`;
+  using dir = tempDir("watch-test-parallel", {
+    "helper.js": `export const value = "one";\n`,
+    "a.test.js": prints("a"),
+    "b.test.js": prints("b"),
+    ...files,
+  });
+
+  watchee = spawn({
+    cmd: [bunExe(), "test", "--watch", ...flags],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  });
+  const out = stdoutWaiter(watchee as Subprocess<"ignore", "pipe", "pipe">);
+  // The summary of a run goes to stderr, and after it the run has loaded all that it watches.
+  const err = stdoutWaiter({ stdout: (watchee as Subprocess<"ignore", "pipe", "pipe">).stderr } as any);
+
+  await out.waitFor("a sees one\n");
+  await out.waitFor("b sees one\n");
+  await err.waitFor("Ran 2 tests across 2 files.");
+  expect(out.output()).toContain("1x PARALLEL");
+
+  save(join(String(dir), "helper.js"), `export const value = "two";\n`);
+  await out.waitFor("a sees two\n");
+  await out.waitFor("b sees two\n");
+
+  out.release();
+  err.release();
+  watchee.kill("SIGKILL");
+  await watchee.exited;
+}
+
+it(
+  "bun test --watch --parallel reruns the files when what they import changes",
+  () => rerunsParallelTestFiles(["--parallel=2"]),
+  30000,
+);
+
 // NODE_CHANNEL_FD survives in environ across execve; the fd it names must
 // survive too, so the reloaded image re-attaches to a live socket instead
 // of a closed one and the parent keeps receiving 'message' events.
