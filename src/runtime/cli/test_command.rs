@@ -25,7 +25,9 @@ use bun_jsc::virtual_machine::{InSourceTests, VirtualMachine};
 use bun_jsc::{self as jsc};
 use bun_options_types::aot_options::ReplacedByTests;
 use bun_options_types::code_coverage_options::CodeCoverageOptions;
-use bun_options_types::context::{JunitSuites, ReactCompilerScope, TestEnvironment, TestGlobals};
+use bun_options_types::context::{
+    Debugger, JunitSuites, ReactCompilerScope, TestEnvironment, TestGlobals,
+};
 use bun_paths as bun_path;
 use bun_paths::{Path, dirname_or_root, without_trailing_sep};
 use bun_ptr::{CellExt as _, Interned};
@@ -2817,6 +2819,22 @@ impl TestCommand {
             ctx.test_options.update_timings = false;
             ctx.test_options.repeat_count = 0;
             ctx.test_options.parallel = 0;
+        }
+
+        // The workers of a parallel run load the test files, and this process loads none of them.
+        // `--watch` restarts for a change to a file that this process has loaded (`--changed` gives it
+        // their names), and a debugger is attached to this process. Both get the run of `--parallel=1`:
+        // every file in this process, still in a global object of its own.
+        if ctx.test_options.parallel > 1 {
+            let watches_what_it_loads = ctx.debug.hot_reload
+                == jsc::virtual_machine::HotReload::Watch
+                && ctx.test_options.changed.is_none();
+            // Not `BUN_INSPECT_CONNECT_TO`, which an editor sets for every process of its terminal.
+            let has_debugger = !matches!(ctx.runtime_options.debugger, Debugger::Unspecified)
+                || env_var::BUN_INSPECT.get_not_empty().is_some();
+            if watches_what_it_loads || has_debugger {
+                ctx.test_options.parallel = 1;
+            }
         }
 
         // The JSON report goes to stdout when it has no outfile, so nothing else may.

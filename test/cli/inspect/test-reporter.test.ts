@@ -455,4 +455,92 @@ afterAll(async () => {
     }
     expect(exitCode).toBe(0);
   });
+
+  // The workers of a parallel run run the tests, and the debugger is attached to the first
+  // process, which saw none of them: no `found`, `start` or `end`. With a debugger the files
+  // run in that process, as with --parallel=1.
+  async function reportsEveryFileOfParallelRun(flags: string[], files: Record<string, string> = {}) {
+    // Each file holds its afterAll until the client has that file's `end` (see the first test
+    // for why), or until the test is over.
+    const file = (i: number) => `
+import { afterAll, test, expect } from "bun:test";
+import { existsSync } from "node:fs";
+
+test("test ${i}", () => {
+  expect(${i}).toBe(${i});
+});
+
+afterAll(async () => {
+  while (!existsSync("done-${i}") && !existsSync("done-all")) await Bun.sleep(10);
+});
+`;
+    using dir = tempDir("test-reporter-parallel", {
+      "a.test.ts": file(0),
+      "b.test.ts": file(1),
+      "c.test.ts": file(2),
+      ...files,
+    });
+
+    const socketPath = join(String(dir), `inspector-${Math.random().toString(36).substring(2)}.sock`);
+
+    const session = new TestReporterSession();
+    const framer = new SocketFramer((message: string) => {
+      session.onMessage(message);
+    });
+
+    const socketPromise = connect(`unix://${socketPath}`).then(s => {
+      socket = s;
+      session.socket = s;
+      session.framer = framer;
+      s.data = {
+        onData: framer.onData.bind(framer),
+      };
+      return s;
+    });
+
+    proc = spawn({
+      cmd: [bunExe(), `--inspect-wait=unix:${socketPath}`, "test", "--timeout", "30000", ...flags],
+      // The second worker starts with the first, not once the first has been busy for a while.
+      env: { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    await socketPromise;
+
+    // A file goes on once the client has the `end` of its test.
+    session.addEventListener("TestReporter.end", (params: any) => {
+      const name: string | undefined = session.getFoundTests().get(params.id)?.name;
+      const i = name?.match(/^test (\d)$/)?.[1];
+      if (i !== undefined) void write(join(String(dir), `done-${i}`), "go");
+    });
+
+    try {
+      session.enableInspector();
+      session.enableTestReporter();
+      session.initialize();
+
+      const foundTests = await session.waitForFoundTests(3, 15000);
+      const endedTests = await session.waitForEndedTests(3, 15000);
+
+      expect([...foundTests.values()].map(found => found.name).sort()).toEqual(["test 0", "test 1", "test 2"]);
+      expect(session.getStartedTests().size).toBe(3);
+      expect([...endedTests.keys()].sort()).toEqual([...foundTests.keys()].sort());
+    } finally {
+      await write(join(String(dir), "done-all"), "go");
+    }
+
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toContain("1x PARALLEL");
+    expect(stderr).toContain(" 3 pass");
+    expect(exitCode).toBe(0);
+  }
+
+  // The timeout is longer than the waits above, so that a run without the events still lets the files go.
+  test(
+    "reports the tests of every file of a --parallel run",
+    () => reportsEveryFileOfParallelRun(["--parallel=2"]),
+    40000,
+  );
 });

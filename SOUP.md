@@ -17077,6 +17077,49 @@ Files: `src/runtime/cli/pm_login_command.rs` (new), `src/runtime/cli/package_man
 `test/cli/install/bun-publish.test.ts`, `test/cli/install/bun-pm.test.ts`,
 `test/cli/install/bun-install-registry.test.ts`.
 
+### 2026-12-12: `bun test --parallel` with `--watch` or a debugger runs the files in the first process
+
+Two ways to start a parallel run did not work, and said nothing about it. The workers of
+`--parallel` load the test files, and the first process, which hands them out, loads none.
+
+- `bun test --watch --parallel` ran once and never again. The watcher restarts the run for a
+  change to a file that the process has loaded, and this one had loaded no test file and nothing
+  that a test imports.
+- `bun test --inspect-wait --parallel`, and `--inspect`, `--inspect-brk` and `BUN_INSPECT`,
+  attached the debugger to a process that runs no test. A client got no `TestReporter` event for
+  a run of three passing files, which is what the test explorer of the VS Code extension reads.
+  `--inspect-brk` waited for nobody. With `BUN_INSPECT` every worker inherited the address, failed
+  to listen on it and was counted as a crash.
+
+Both now get the run of `--parallel=1`: every file in the first process, one after another, each
+in a global object of its own unless `--no-isolate` is there. The header says `1x PARALLEL`.
+`--watch --changed` keeps its workers, because `--changed` gives the watcher the names of the
+files. `BUN_INSPECT_CONNECT_TO` is no reason for it: an editor sets that for every process of its
+terminal.
+
+```sh
+$ bun test --watch --parallel
+bun test v1.5.0 1x PARALLEL
+...
+# save a file that a test imports: the run starts again
+```
+
+How it is built: one `if` in `TestCommand::exec`, next to the one that takes the workers from
+`--dry-run`, before the header is printed. A watcher that knows what the workers loaded would keep
+the workers under `--watch`, and is the better end of this. It needs the workers to report their
+module graphs, and a restart that ends the workers of the run before it.
+
+This commit is here for the next one, which lets a project choose a parallel run in bunfig.toml:
+then a plain `bun test --watch` would be the first case.
+
+Tests: `watch.test.ts` has two files that import one module, which is saved after the first run.
+`test-reporter.test.ts` has three files and a client that counts the events. Both fail on the
+released 1.4.3 and on the debug build without this commit, and pass with it. `parallel.test.ts`
+(67), `watch.test.ts` (43) and `test-changed.test.ts` (24) pass. Nothing ran on macOS or Windows.
+
+Files: `src/runtime/cli/test_command.rs`, `docs/test/parallel.mdx`,
+`test/cli/watch/watch.test.ts`, `test/cli/inspect/test-reporter.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

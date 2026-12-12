@@ -51,6 +51,15 @@ With [`--timings`](#balancing-with---timings), the runs are split by recorded du
 
 Preload-level `beforeAll` and `afterAll` hooks still run around every file, because a worker never knows which file is its last.
 
+### `--watch` and the debugger
+
+Two kinds of run need the test files in the main process, and start no workers:
+
+- `bun test --watch --parallel` restarts when a file that the main process loaded changes.
+- A debugger (`--inspect`, `--inspect-wait`, `--inspect-brk` or `BUN_INSPECT`) is attached to the main process.
+
+Both run like `--parallel=1`: one file after another in the main process, each in a fresh global object unless you pass `--no-isolate`. `--watch --changed` keeps its workers.
+
 ### Worker environment
 
 Each worker gets `BUN_TEST_WORKER_ID`, `JEST_WORKER_ID`, `VITEST_POOL_ID` and `VITEST_WORKER_ID` set to its 1-based index, so tests can pick a distinct database, port range, or temp directory per worker:
