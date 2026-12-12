@@ -17120,6 +17120,144 @@ released 1.4.3 and on the debug build without this commit, and pass with it. `pa
 Files: `src/runtime/cli/test_command.rs`, `docs/test/parallel.mdx`,
 `test/cli/watch/watch.test.ts`, `test/cli/inspect/test-reporter.test.ts`.
 
+### 2026-12-12: `timeout` and `parallel` in the `[test]` section of bunfig.toml, the two flags that every test script repeats
+
+`bun test --parallel --timeout 20000` has to be written into the `test` script of every package,
+and a `bun test` that somebody types by hand, a pre-commit hook or an agent runs without it: one
+process, and 5 seconds for a test. The `[test]` section of bunfig.toml is where a project says how
+its tests run, and it had no key for either flag. A `timeout = 7000` there was read by nobody and
+said nothing. oven-sh/bun#7789 asks for the key since December 2023, five comments of 2026 say
+that it is still missed, and the docs of Bun had the key for eight months before
+oven-sh/bun#33706 took it out as "documented but not implemented". oven-sh/bun#38728 asks for
+`parallel`. Now:
+
+```toml
+[test]
+timeout = 20000   # --timeout: milliseconds for a test or hook that sets none of its own. 0 is none
+parallel = true   # --parallel: a worker for each CPU core. A number is that many workers
+```
+
+```sh
+$ bun test
+bun test v1.5.0 12x PARALLEL
+...
+$ bun test --parallel=2 --timeout=500   # a flag replaces its key
+bun test v1.5.0 2x PARALLEL
+```
+
+The rules:
+
+- A key does what its flag does, and the flag wins when both are there, also when the flag has
+  the value of the default (`--timeout=5000` over `timeout = 1`).
+- `parallel` implies a global object for each file, as `--parallel` implies `--isolate`.
+  `--no-isolate` leaves each worker one global object for its files, and `--isolate=modules`
+  chooses that mode for the workers, as with the flag. `parallel = 1` is `--parallel=1`: no
+  worker, every file in the first process, and still a global object for each file.
+- Three kinds of `bun test` take no workers from the file. A worker runs the files that it is
+  sent, and so does a file that `run()` of `node:test` starts. A `bun test` that a test starts
+  has `BUN_TEST_WORKER_ID` in its environment and reads no `parallel`: with a flag nothing is
+  inherited, and with a key every worker would start workers of its own, and the output of the
+  inner tests would move from stdout to stderr. `--watch` and a debugger get the run of
+  `--parallel=1`, by the commit before this one.
+- A worker reads bunfig.toml too. It gets `--timeout` from the first process, with what that
+  process made of the flag and the key, so it does not ask the file again.
+- A key is checked also when its flag is there. `timeout` is a whole number from 0 to
+  4294967295, and `parallel` is `true`, `false` or a whole number from 1. Anything else is an
+  error at the value, and no test runs:
+  `expected "timeout" to be a whole number of milliseconds from 0 to 4294967295 but received "30s"`.
+  TOML has `inf` and `nan`, and both are refused.
+
+How it is built: two `if let` in the `[test]` part of `src/bunfig/bunfig.rs`, next to
+`globalSetup` and `reporters`, which follow the same rule. `bun test` reads its flags before the
+file, so `TestOptions` records that `--timeout` had a value and that `--no-isolate` was there
+(`timeout_from_cli`, `no_isolate`), as it does for `--global-setup` and
+`--path-ignore-patterns`. `--parallel` leaves no 0, so it needs no field. `bun test` reads one
+bunfig.toml, the one of the working directory or of `--config`, and not the one of the user.
+
+What changes for a file that has the keys already. A search of the public bunfig.toml files on
+GitHub, made for the review of this commit, found about 1,600 with a `timeout` in `[test]`, in
+milliseconds: they get it now. About ten have a string like `"30s"`, and `bun test` stops there
+with the error above until it is a number. Three have `parallel = 1`, which gives each file a
+global object of its own and runs a preload for each file. With workers, what a test prints is
+on stderr with the results of its file, and not on stdout: that is what `--parallel` does.
+
+What it is not:
+
+- No `isolate` key. oven-sh/bun#46007, an open pull request of a maintainer, has it as a boolean
+  (`isolate = true` is `--isolate`, and `--parallel` wins over `isolate = false`), so a project
+  cannot write `--no-isolate` for its workers into the file yet. The first version of this commit
+  had the key with another rule for that case, and a review of it found the pull request.
+- No `concurrent` key: `concurrentTestGlob = "**"` is that already.
+- No `bail` key: oven-sh/bun#27367 asked for one and was closed as not planned on 2026-11-26.
+- `testTimeout`, the name of Jest and Vitest, is not read. The guide for a move from Jest names
+  `timeout` now.
+- The keys are those of the bunfig.toml in the directory where `bun test` starts. A file at the
+  root of a workspace does nothing for `bun test` in a package.
+- The flags of `rerunEach`, `retry` and `randomize` still do not win over their keys, where the
+  docs say that they do: `rerunEach = 3` with `--rerun-each=1` runs a file three times, on 1.4.3
+  too. oven-sh/bun#46007 changes that.
+
+The two keys were written before, by Bruno Fantauzzi: oven-sh/bun#39260 (`timeout`, open since
+August) and oven-sh/bun#39258 (`parallel`), which the sweep of stale pull requests closed on
+2026-12-02 with no review by a maintainer. This commit takes their names, the rule that a flag
+wins and that a key is checked all the same, and their tests as the start of its own. In #39258 a
+`parallel` of the file turned `isolate` on also after `--no-isolate`, in the first process and
+again in each worker, and a run inside a test, under `--watch` or with a debugger started
+workers.
+
+The first plan of the day was `module.registerHooks()`, which the docs of Bun name as missing. It
+was not written: oven-sh/bun#50052, an open pull request of a maintainer, has it, in the loader
+and for a Bun that runs as `node` only. A prototype on `Bun.plugin` passed 28 of the 62 test
+files of Node.js, and builtin modules and custom conditions are out of the reach of a plugin.
+
+The rebase of the day, onto 6 commits of upstream. oven-sh/bun#50405 moves `Headers`, `URL`,
+`URLSearchParams`, `FormData`, cookies, MIME types and `TextEncoder` from C++ to Rust.
+
+- 12 of the 99 patches had conflicts. Five are one line of `completions/bun.bash`, the flags of
+  `bun build`, to which upstream added `--runExternalCode` and each of `globalName`,
+  `legalComments`, `alias`, `clean` and `inject` adds its own. Six are two changes next to each
+  other: a module in the list of `node.rs`, a `use` in `GlobalScope.rs`, an entry in
+  `web-constructors.builtins.ts` and in the fixture of the types, a function beside
+  `set_cookies()`, `cloned()` of a `Request`, and the line of `refCounted` in the generator. In
+  the response compression of `Bun.serve`, the headers of a response are shared and not `mut`
+  any more.
+- Three patches merged and did not build. `bun pm sbom` and the conditions of an S3 copy take
+  `civil_from_days` and `write_http_date` from where upstream moved them. `findPackageJSON()`
+  makes the `URL` of its error with `DOMURL::create`. `server.writeEarlyHints()` reads the
+  fields of a `Headers` through `cast_as_init` and `append_to`, because `FetchHeaders::cast`,
+  `count()` with an overflow and `copy_to()` are gone.
+- One test of `path:` dependencies failed in 2 of about 20 runs: it reads the `Extract` line of
+  `bun install --verbose` for a tarball that has no file to install, and an install that fails
+  can exit before the thread of that tarball has flushed the line. The line is flushed where it
+  is printed now.
+- The 165 test files that the stack touches ran on a debug build of the rebased stack, one
+  process each, and five files of Node.js. The failures are those of the entry of 2026-12-10:
+  ten tests of `sql.test.ts`, three of `sql-debug.test.ts` (MySQL), one each of
+  `test-aot.test.ts`, `plugins.test.ts`, `snapshot.test.ts`, `serve.test.ts`,
+  `serve-types.test.ts` and `process.test.js`. No build of upstream alone was made today to
+  compare with. Three files had a timeout with three files running at once and pass alone:
+  `sqlite.test.js`, `shell/leak.test.ts` and five more tests of `snapshot.test.ts`. The source
+  lints (262) and the types test (30) pass.
+- GitHub Actions does not run for the fork since 2026-12-10: a push starts nothing, and a
+  dispatch is answered with "Actions has been disabled for this repository". The lints and the
+  types test above ran in the container.
+- With this commit: the 27 new tests and the 5 that the file had pass on the debug build, and 22
+  of the 27 fail on the released 1.4.3 (`USE_SYSTEM_BUN=1`): the other 5 say that a flag wins, that
+  `false` is the default, or that a test's own timeout wins, which is true of a Bun that reads no
+  key. `watch.test.ts` (44) and `test-reporter.test.ts` (4) have a case each for the key.
+  `parallel.test.ts` (67), `isolation.test.ts` (170), `bun-test.test.ts` (347),
+  `node-test.test.ts` (45) and `explain.test.ts` of `bun lint` (19) pass.
+  `test-environment.test.ts` has the 34 failures that it has without this commit (jsdom and
+  happy-dom time out on a debug build here). Nothing ran on macOS or Windows.
+
+Files: `src/bunfig/bunfig.rs`, `src/options_types/context.rs` (`timeout_from_cli`,
+`no_isolate`), `src/runtime/cli/Arguments.rs`, `src/bun_core/env_var.rs`
+(`BUN_TEST_WORKER_ID`), `docs/runtime/bunfig.mdx`, `docs/test/configuration.mdx`,
+`docs/test/index.mdx`, `docs/test/parallel.mdx`, `docs/test/runtime-behavior.mdx`,
+`docs/guides/test/timeout.mdx`, `docs/guides/test/migrate-from-jest.mdx`,
+`docs/lint/rules/bun-test/require-test-timeout.mdx`, `test/cli/bunfig-test-options.test.ts`,
+`test/cli/watch/watch.test.ts`, `test/cli/inspect/test-reporter.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

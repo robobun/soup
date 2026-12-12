@@ -479,6 +479,28 @@ Test files matching the pattern behave as if you passed the `--concurrent` flag:
 
 The `--concurrent` CLI flag overrides this setting, forcing all tests to run concurrently regardless of the glob pattern.
 
+#### timeout
+
+The timeout of a test in milliseconds, for a test or hook that doesn't set its own. Default `5000`, and `0` turns it off:
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+timeout = 10000
+```
+
+The `--timeout` CLI flag overrides this setting.
+
+#### parallel
+
+Run test files across worker processes, like the [`--parallel`](/test/parallel) flag. `true` starts one worker per CPU core, and a number starts that many:
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+parallel = true
+```
+
+Every file of a parallel run gets a fresh global object, unless you pass `--no-isolate`. The `--parallel` CLI flag overrides this setting. `bun test --watch`, a run with a debugger attached, and a `bun test` that one of your tests starts don't start workers. See [`test.parallel`](/runtime/bunfig#test-parallel).
+
 #### randomize
 
 Run tests in random order to identify tests with hidden dependencies:
@@ -726,6 +748,8 @@ pathIgnorePatterns = ["vendor/**", "submodules/**"]
 
 # Execution settings
 smol = true
+timeout = 10000
+parallel = true
 
 # Coverage configuration
 coverage = true

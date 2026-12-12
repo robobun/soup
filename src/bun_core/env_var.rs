@@ -174,6 +174,9 @@ platform_specific_new!(pub LIBRARY_PATH: string, posix = "LIBRARY_PATH", windows
 // `process.on('exit')` checks (e.g. common.mustCall) see completed async work.
 // Opt-in for the vendored node:test suite and run() children.
 new!(pub BUN_TEST_DRAIN_EVENT_LOOP: boolean, "BUN_TEST_DRAIN_EVENT_LOOP", { default: false });
+// Set for what runs in a `bun test`: a worker of a parallel run has its number here. A `bun test` that a
+// test starts takes no `parallel` from bunfig.toml.
+new!(pub BUN_TEST_WORKER_ID: string, "BUN_TEST_WORKER_ID", {});
 new!(pub BUN_TMPDIR: string, "BUN_TMPDIR", {});
 new!(pub BUN_WATCHER_TRACE: string, "BUN_WATCHER_TRACE", {});
 new!(pub CI: boolean, "CI", {});

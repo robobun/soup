@@ -91,10 +91,15 @@ Each test has a default timeout of 5000ms (5 seconds). Tests that exceed it fail
 
 ### Global Timeout
 
-Change the timeout globally with the `--timeout` flag:
+Change the timeout globally with the `--timeout` flag, or with `timeout` in the `[test]` section of `bunfig.toml`:
 
 ```bash terminal icon="terminal"
 bun test --timeout 10000  # 10 seconds
+```
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+timeout = 10000
 ```
 
 ### Per-Test Timeout

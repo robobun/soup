@@ -361,6 +361,23 @@ impl<'a> SectionParser<'a> {
     }
 }
 
+/// How an error names a value that it refuses: the number, the string in quotes, or the type of anything else.
+struct Received<'a>(&'a Expr, &'a Bump);
+
+impl core::fmt::Display for Received<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match (&self.0.data, self.0.as_number()) {
+            (_, Some(number)) => write!(f, "{number}"),
+            (ExprData::EString(_), _) => write!(
+                f,
+                "\"{}\"",
+                bstr::BStr::new(self.0.as_string(self.1).unwrap_or(b""))
+            ),
+            (other, _) => f.write_str(other.tag_name()),
+        }
+    }
+}
+
 impl Parser<'_, '_> {
     fn apply_coverage_reporter_item(&mut self, item: &Expr) -> crate::Result<()> {
         let item_str = self.expect_utf8(item)?;
@@ -423,6 +440,54 @@ impl Parser<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// `[test] timeout`: milliseconds, as `--timeout` takes them.
+    fn timeout_ms(&self, expr: &Expr) -> crate::Result<u32> {
+        match expr.as_number() {
+            // False for NaN and for an infinity too, which TOML has.
+            Some(ms) if ms.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&ms) => {
+                Ok(ms as u32)
+            }
+            _ => {
+                self.add_error_format(
+                    expr.loc,
+                    format_args!(
+                        "expected \"timeout\" to be a whole number of milliseconds from 0 to {} but received {}",
+                        u32::MAX,
+                        Received(expr, self.bump)
+                    ),
+                )?;
+                Ok(0)
+            }
+        }
+    }
+
+    /// `[test] parallel`, as a number of workers: `true` is one for each CPU core, as `--parallel`
+    /// without a number, and `false` is none.
+    fn parallel_workers(&self, expr: &Expr) -> crate::Result<u32> {
+        match (&expr.data, expr.as_number()) {
+            (ExprData::EBoolean(enabled), _) if enabled.value => {
+                Ok(u32::from(bun_core::get_thread_count().max(1)))
+            }
+            (ExprData::EBoolean(_), _) => Ok(0),
+            (_, Some(workers))
+                if workers.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(&workers) =>
+            {
+                Ok(workers as u32)
+            }
+            _ => {
+                self.add_error_format(
+                    expr.loc,
+                    format_args!(
+                        "expected \"parallel\" to be true, false or a whole number of workers from 1 to {} but received {}",
+                        u32::MAX,
+                        Received(expr, self.bump)
+                    ),
+                )?;
+                Ok(0)
+            }
+        }
     }
 
     /// A string or an array of strings, none of them empty: the value of `key`.
@@ -1133,6 +1198,35 @@ impl Parser<'_, '_> {
                                 b"testMatch must be a string or array of strings",
                             )?;
                             return Ok(());
+                        }
+                    }
+                }
+
+                // `--timeout` and `--parallel` replace these two. A key is checked also when its flag is there.
+                if let Some(expr) = test.get(b"timeout") {
+                    let timeout = self.timeout_ms(&expr)?;
+                    // A worker of a parallel run always gets the flag, with what the first process made of both.
+                    if !self.ctx.test_options.timeout_from_cli {
+                        self.ctx.test_options.default_timeout_ms = timeout;
+                    }
+                }
+
+                if let Some(expr) = test.get(b"parallel") {
+                    let workers = self.parallel_workers(&expr)?;
+                    let options = &mut self.ctx.test_options;
+                    // `--parallel` leaves no 0. A worker runs the files that it is sent, and so does a file
+                    // of `run()` of node:test. A `bun test` that a test starts has the worker number of
+                    // that test in its environment, and would start workers of its own in every worker.
+                    let runs_in_a_test = options.test_worker
+                        || options.run_child
+                        || bun_core::env_var::BUN_TEST_WORKER_ID
+                            .get_not_empty()
+                            .is_some();
+                    if options.parallel == 0 && !runs_in_a_test {
+                        options.parallel = workers;
+                        // As `--parallel`, which implies `--isolate` unless `--no-isolate` is there.
+                        if workers > 0 && !options.no_isolate {
+                            options.isolate = true;
                         }
                     }
                 }

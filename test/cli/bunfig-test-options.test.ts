@@ -197,3 +197,277 @@ describe("bunfig.toml test options", () => {
     expect(output).toContain("4 pass");
   });
 });
+
+// `timeout` and `parallel` do what `--timeout` and `--parallel` do, and a flag replaces its key.
+describe("bunfig.toml [test] timeout and parallel", () => {
+  async function run(bunfig: string, files: Record<string, string>, ...flags: string[]) {
+    using dir = tempDir("bunfig-test-timeout-parallel", { ...files, "bunfig.toml": bunfig });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...flags],
+      env: {
+        ...bunEnv,
+        // The second worker of a parallel run starts with the first, not once the first has been busy for a while.
+        BUN_TEST_PARALLEL_SCALE_MS: "0",
+        // This file can be one of a parallel run itself, and a `bun test` inside of one reads no `parallel`.
+        BUN_TEST_WORKER_ID: undefined,
+        JEST_WORKER_ID: undefined,
+        VITEST_POOL_ID: undefined,
+        VITEST_WORKER_ID: undefined,
+      },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const output = stdout + stderr;
+    // What `counts` below prints, one for each test file that ran.
+    const ran = [...output.matchAll(/^RUNS=(\d+) SEEN=(\d+) PID=(\d+) PPID=(\d+) WORKER=(\w+)$/gm)].map(match => ({
+      runs: Number(match[1]),
+      seen: Number(match[2]),
+      pid: Number(match[3]),
+      ppid: Number(match[4]),
+      worker: match[5],
+    }));
+    return {
+      output,
+      exitCode,
+      // `bun test v1.2.3 (abcdef) 2x PARALLEL` -> `2x PARALLEL`
+      banner: stdout.match(/^bun test v\S+(?: \(\S+\))?(.*)$/m)?.[1].trim(),
+      summary: [...output.matchAll(/^ *(\d+ (?:pass|fail))$/gm)].map(match => match[1]),
+      runs: ran.map(file => file.runs).sort(),
+      seen: ran.map(file => file.seen).sort(),
+      workers: [...new Set(ran.map(file => file.worker))].sort(),
+      // Where the files ran: in the `bun test` that this started, or in processes that it started.
+      inFirstProcess: ran.length > 0 && ran.every(file => file.pid === proc.pid),
+      inWorkers: ran.length > 0 && ran.every(file => file.pid !== proc.pid && file.ppid === proc.pid),
+    };
+  }
+  const test_ = (bunfig: string) => `[test]\n${bunfig}\n`;
+
+  // A test that ends only when its timeout does: the message says which timeout that was.
+  const hangs = { "hangs.test.ts": `import { test } from "bun:test";\ntest("hangs", () => new Promise(() => {}));` };
+  // Each file counts the files that have run in its global object (`RUNS`) and in its process (`SEEN`: a
+  // built-in module is the same object under --isolate=modules), and says where it runs.
+  const counts = (files: number) =>
+    Object.fromEntries(
+      Array.from({ length: files }, (_, i) => [
+        `counts-${i}.test.ts`,
+        `
+          import { test } from "bun:test";
+          import os from "node:os";
+          test("counts", () => {
+            globalThis.runs = (globalThis.runs ?? 0) + 1;
+            os.seen = (os.seen ?? 0) + 1;
+            console.log(
+              "RUNS=" + globalThis.runs + " SEEN=" + os.seen + " PID=" + process.pid + " PPID=" + process.ppid +
+                " WORKER=" + process.env.BUN_TEST_WORKER_ID,
+            );
+          });
+        `,
+      ]),
+    );
+
+  describe("timeout", () => {
+    test.concurrent("is the timeout of a test", async () => {
+      const { output, summary, exitCode } = await run(test_("timeout = 250"), hangs);
+      expect(output).toContain("this test timed out after 250ms");
+      expect(summary).toEqual(["0 pass", "1 fail"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.concurrent("0 is no timeout", async () => {
+      const { output, summary, exitCode } = await run(test_("timeout = 0"), hangs);
+      expect(output).toContain("A test or hook with no timeout never settled");
+      expect(output).not.toContain("timed out");
+      expect(summary).toEqual(["0 pass", "1 fail"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.concurrent("the timeout that a test sets wins", async () => {
+      const own = {
+        "own.test.ts": `import { test } from "bun:test";\ntest("hangs", () => new Promise(() => {}), 150);`,
+      };
+      const { output, exitCode } = await run(test_("timeout = 2000"), own);
+      expect(output).toContain("this test timed out after 150ms");
+      expect(exitCode).toBe(1);
+    });
+
+    test.concurrent("--timeout wins", async () => {
+      const [below, above] = await Promise.all([
+        run(test_("timeout = 250"), hangs, "--timeout=150"),
+        run(test_("timeout = 150"), hangs, "--timeout=250"),
+      ]);
+      expect(below.output).toContain("this test timed out after 150ms");
+      expect(above.output).toContain("this test timed out after 250ms");
+    });
+
+    test.concurrent("--timeout wins with the value of the default too", async () => {
+      // Longer than the 1ms of the file, and far from the 5000ms of the flag.
+      const takes20ms = {
+        "sleeps.test.ts": `import { test } from "bun:test";\ntest("sleeps", async () => { await Bun.sleep(20); });`,
+      };
+      const [key, flag] = await Promise.all([
+        run(test_("timeout = 1"), takes20ms),
+        run(test_("timeout = 1"), takes20ms, "--timeout=5000"),
+      ]);
+      expect(key.output).toContain("this test timed out after 1ms");
+      expect(flag).toMatchObject({ summary: ["1 pass", "0 fail"], exitCode: 0 });
+    });
+
+    test.concurrent("is the timeout in the workers of a parallel run, and --timeout wins there too", async () => {
+      const files = { ...hangs, "hangs-too.test.ts": hangs["hangs.test.ts"] };
+      const [key, flag] = await Promise.all([
+        run(test_("timeout = 250\nparallel = 2"), files),
+        run(test_("timeout = 250\nparallel = 2"), files, "--timeout=150"),
+      ]);
+      expect(key).toMatchObject({ banner: "2x PARALLEL", summary: ["0 pass", "2 fail"], exitCode: 1 });
+      expect(key.output.match(/this test timed out after 250ms/g)).toHaveLength(2);
+      expect(flag.banner).toBe("2x PARALLEL");
+      expect(flag.output.match(/this test timed out after 150ms/g)).toHaveLength(2);
+      expect(flag.output).not.toContain("250ms");
+    });
+
+    test.concurrent.each([
+      ["1.5", "1.5"],
+      ["-1", "-1"],
+      ["4294967296", "4294967296"],
+      ["inf", "inf"],
+      ["nan", "NaN"],
+      [`"30s"`, `"30s"`],
+      ["true", "boolean"],
+    ])("refuses %s", async (value, received) => {
+      const { output, exitCode } = await run(test_(`timeout = ${value}`), hangs);
+      expect(output).toContain(
+        `error: expected "timeout" to be a whole number of milliseconds from 0 to 4294967295 but received ${received}`,
+      );
+      expect(output).not.toContain("hangs.test.ts:");
+      expect(exitCode).toBe(1);
+    });
+
+    test.concurrent("is checked also when --timeout is there", async () => {
+      const { output, exitCode } = await run(test_(`timeout = "30s"`), hangs, "--timeout=150");
+      expect(output).toContain(`but received "30s"`);
+      expect(output).not.toContain("timed out");
+      expect(exitCode).toBe(1);
+    });
+  });
+
+  describe("parallel", () => {
+    test.concurrent("runs the files in workers, each file in a global object of its own", async () => {
+      const result = await run(test_("parallel = 2"), counts(4));
+      expect(result).toMatchObject({
+        banner: "2x PARALLEL",
+        inWorkers: true,
+        runs: [1, 1, 1, 1],
+        seen: [1, 1, 1, 1],
+        summary: ["4 pass", "0 fail"],
+        exitCode: 0,
+      });
+      expect(["1", "2"]).toEqual(expect.arrayContaining(result.workers));
+    });
+
+    test.concurrent("true is --parallel without a number", async () => {
+      const [key, flag] = await Promise.all([
+        run(test_("parallel = true"), counts(2)),
+        run("", counts(2), "--parallel"),
+      ]);
+      expect(flag.banner).toMatch(/^\d+x PARALLEL$/);
+      expect(key).toMatchObject({ banner: flag.banner, inWorkers: true, runs: [1, 1], exitCode: 0 });
+    });
+
+    test.concurrent("false is the default: every file in the first process, in one global object", async () => {
+      expect(await run(test_("parallel = false"), counts(2))).toMatchObject({
+        banner: "",
+        inFirstProcess: true,
+        runs: [1, 2],
+        workers: ["undefined"],
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent("1 is --parallel=1: no workers, and still a global object for each file", async () => {
+      const [key, flag] = await Promise.all([
+        run(test_("parallel = 1"), counts(2)),
+        run("", counts(2), "--parallel=1"),
+      ]);
+      const one = { banner: "1x PARALLEL", inFirstProcess: true, runs: [1, 1], workers: ["1"], exitCode: 0 };
+      expect(key).toMatchObject(one);
+      expect(flag).toMatchObject(one);
+    });
+
+    test.concurrent("--parallel wins", async () => {
+      const [over_number, over_false] = await Promise.all([
+        run(test_("parallel = 4"), counts(2), "--parallel=2"),
+        run(test_("parallel = false"), counts(2), "--parallel=2"),
+      ]);
+      expect([over_number.banner, over_false.banner]).toEqual(["2x PARALLEL", "2x PARALLEL"]);
+    });
+
+    // Four files in at most two workers: one worker runs two of them, and counts to two in what it keeps.
+    test.concurrent("--no-isolate leaves each worker one global object", async () => {
+      const [key, flag] = await Promise.all([
+        run(test_("parallel = 2"), counts(4), "--no-isolate"),
+        run("", counts(4), "--parallel=2", "--no-isolate"),
+      ]);
+      for (const result of [key, flag]) {
+        expect(result).toMatchObject({ banner: "2x PARALLEL", inWorkers: true, exitCode: 0 });
+        expect(result.runs).toContain(2);
+      }
+    });
+
+    test.concurrent("--isolate=modules is the isolation of the workers", async () => {
+      const [key, flag] = await Promise.all([
+        run(test_("parallel = 2"), counts(4), "--isolate=modules"),
+        run("", counts(4), "--parallel=2", "--isolate=modules"),
+      ]);
+      for (const result of [key, flag]) {
+        expect(result).toMatchObject({ banner: "2x PARALLEL", inWorkers: true, runs: [1, 1, 1, 1], exitCode: 0 });
+        expect(result.seen).toContain(2);
+      }
+    });
+
+    test.concurrent("a bun test that a test starts gets no workers", async () => {
+      const starts = `
+        import { test } from "bun:test";
+        test("starts a bun test", async () => {
+          await using inner = Bun.spawn({ cmd: [process.execPath, "test", "./inner"], stdout: "pipe", stderr: "pipe" });
+          const [stdout, exitCode] = await Promise.all([inner.stdout.text(), inner.exited]);
+          const banner = stdout.match(/^bun test v\\S+(?: \\(\\S+\\))?(.*)$/m)?.[1].trim();
+          // The output of its tests is on its stdout, and they ran in it.
+          const pids = [...stdout.matchAll(/ PID=(\\d+)/g)].map(match => Number(match[1]));
+          console.log("INNER banner=[" + banner + "] exit=" + exitCode + " pids=" + pids.map(pid => pid === inner.pid));
+        });
+      `;
+      const inner = Object.fromEntries(Object.entries(counts(2)).map(([name, text]) => [`inner/${name}`, text]));
+      const files = { "outer-a.test.ts": starts, "outer-b.test.ts": starts, ...inner };
+      const result = await run(test_("parallel = 2"), files, "outer-a.test.ts", "outer-b.test.ts");
+      expect(result).toMatchObject({ banner: "2x PARALLEL", summary: ["2 pass", "0 fail"], exitCode: 0 });
+      expect(result.output.match(/^INNER .*$/gm)).toEqual([
+        "INNER banner=[] exit=0 pids=true,true",
+        "INNER banner=[] exit=0 pids=true,true",
+      ]);
+    });
+
+    test.concurrent("a file that run() of node:test starts gets no workers", async () => {
+      expect(await run(test_("parallel = 2"), counts(1), "--test-run-child")).toMatchObject({
+        banner: "",
+        inFirstProcess: true,
+        summary: ["1 pass", "0 fail"],
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent.each([
+      ["0", "0"],
+      ["1.5", "1.5"],
+      ["-2", "-2"],
+      [`"all"`, `"all"`],
+    ])("refuses %s, also when --parallel is there", async (value, received) => {
+      const { output, exitCode } = await run(test_(`parallel = ${value}`), counts(1), "--parallel=2");
+      expect(output).toContain(
+        `error: expected "parallel" to be true, false or a whole number of workers from 1 to 4294967295 but received ${received}`,
+      );
+      expect(exitCode).toBe(1);
+    });
+  });
+});

@@ -37,6 +37,13 @@ src/db.test.ts:
 
 Workers start lazily. The first worker starts immediately; the coordinator spawns the rest only once every running worker has been busy for a few milliseconds (`--parallel-delay=<ms>`, default `5`). A suite of tiny files therefore runs on a single worker with no process-spawn overhead, while the first slow file triggers full fan-out.
 
+To make it the default for a project, set [`parallel`](/runtime/bunfig#test-parallel) in the `[test]` section of `bunfig.toml`. `--parallel` on the command line overrides it.
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+parallel = true  # or a number of workers
+```
+
 ### How files are distributed
 
 The coordinator sorts files by path and gives each worker one run of them, so files in the same folder, which usually import the same modules, tend to share a process. A worker that runs out takes the back half of the largest run left.
