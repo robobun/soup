@@ -2288,6 +2288,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
                     Global::exit(1);
                 }
             };
+            ctx.test_options.timeout_from_cli = true;
         }
     }
 
@@ -2628,6 +2629,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     ctx.test_options.concurrent = args.flag(b"--concurrent");
     ctx.test_options.randomize = args.flag(b"--randomize");
     let no_isolate = args.flag(b"--no-isolate");
+    ctx.test_options.no_isolate = no_isolate;
     let isolate = args.option(b"--isolate");
     ctx.test_options.isolate = isolate.is_some() && !no_isolate;
     ctx.test_options.isolate_modules = match isolate {

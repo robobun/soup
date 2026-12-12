@@ -353,6 +353,8 @@ pub const RESETS_BEFORE_EACH_TEST: [&str; 5] = [
 
 pub struct TestOptions {
     pub default_timeout_ms: u32,
+    /// `--timeout` was passed with a value, so bunfig's `timeout` does not replace `default_timeout_ms`.
+    pub timeout_from_cli: bool,
     pub update_snapshots: bool,
     pub repeat_count: u32,
     pub retry: u32,
@@ -389,6 +391,8 @@ pub struct TestOptions {
     pub isolate: bool,
     /// `--isolate=modules`: all files share one global object, and each gets its own `Bun.ModuleGraph`.
     pub isolate_modules: bool,
+    /// `--no-isolate` was passed, so bunfig's `parallel` does not imply `isolate`.
+    pub no_isolate: bool,
     /// `bun test --parallel[=N]`: run test files across N worker
     /// processes. 0 means not requested. Implies `isolate` in workers.
     pub parallel: u32,
@@ -560,6 +564,7 @@ impl Default for TestOptions {
         Self {
             // 5 seconds
             default_timeout_ms: 5 * 1000,
+            timeout_from_cli: false,
             update_snapshots: false,
             repeat_count: 0,
             retry: 0,
@@ -591,6 +596,7 @@ impl Default for TestOptions {
             config_file: None,
             isolate: false,
             isolate_modules: false,
+            no_isolate: false,
             parallel: 0,
             parallel_delay_ms: None,
             test_worker: false,

@@ -749,7 +749,8 @@ async function rerunsParallelTestFiles(flags: string[], files: Record<string, st
   watchee = spawn({
     cmd: [bunExe(), "test", "--watch", ...flags],
     cwd: String(dir),
-    env: bunEnv,
+    // This file can be one of a parallel run itself, and a `bun test` inside of one reads no `parallel`.
+    env: { ...bunEnv, BUN_TEST_WORKER_ID: undefined },
     stdout: "pipe",
     stderr: "pipe",
     stdin: "ignore",
@@ -776,6 +777,12 @@ async function rerunsParallelTestFiles(flags: string[], files: Record<string, st
 it(
   "bun test --watch --parallel reruns the files when what they import changes",
   () => rerunsParallelTestFiles(["--parallel=2"]),
+  30000,
+);
+
+it(
+  "bun test --watch with parallel in bunfig.toml reruns the files when what they import changes",
+  () => rerunsParallelTestFiles([], { "bunfig.toml": "[test]\nparallel = 2\n" }),
   30000,
 );
 

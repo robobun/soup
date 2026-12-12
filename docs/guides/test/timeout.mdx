@@ -12,6 +12,13 @@ The default timeout is `5000` (5 seconds).
 bun test --timeout 3000 # 3 seconds
 ```
 
+To set it for every `bun test` of a project, put it in `bunfig.toml`. The flag overrides it.
+
+```toml bunfig.toml icon="settings"
+[test]
+timeout = 3000
+```
+
 ---
 
 See [`bun test`](/test).

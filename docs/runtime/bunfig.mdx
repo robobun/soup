@@ -449,6 +449,37 @@ retry = 3
 
 The `--retry` CLI flag overrides this setting.
 
+### `test.timeout`
+
+The timeout of a test in milliseconds, for a test that doesn't set its own. Default `5000`.
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+timeout = 10000
+```
+
+`0` turns the timeout off. The value is also the timeout of a `beforeAll`, `beforeEach`, `afterEach` or `afterAll` hook that doesn't set its own.
+
+The `--timeout` CLI flag overrides this setting.
+
+### `test.parallel`
+
+Run test files across worker processes. `true` starts one worker per CPU core, and a number starts that many. Default `false`.
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+parallel = true
+# parallel = 4
+```
+
+This is the [`--parallel`](/test/parallel) flag for every `bun test` in the directory of the file, so each test file gets a fresh global object, and a test can't rely on what an earlier file left behind. The `--parallel` CLI flag overrides this setting, and `--no-isolate` lets each worker keep one global object for its files.
+
+- `parallel = 1` starts no worker: the files run one after another in the main process, still each in a fresh global object. Leave the key out, or set `false`, for a run that shares one global object.
+- `bun test --watch` and a run with a debugger attached start no workers either. See [`--watch` and the debugger](/test/parallel#--watch-and-the-debugger).
+- A `bun test` that one of your tests starts reads no `parallel`, so it doesn't start workers inside a worker. Pass it `--parallel` to get them.
+- For one serial run that shares a global object, as without the key: `bun test --parallel=1 --no-isolate`.
+- In a parallel run, what a test prints with `console.log` is written to stderr, together with the results of its file.
+
 ### `test.clearMocks`
 
 Clear every mock function's calls and results before each test. Default `false`, or `true` for tests that use `test` from `"vitest"`.

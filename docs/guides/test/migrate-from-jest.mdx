@@ -91,7 +91,12 @@ bun test --coverage
 
 ---
 
-Replace `testTimeout` with the `--timeout` CLI flag.
+Replace `testTimeout` with `timeout` in the `[test]` section of `bunfig.toml`, or with the `--timeout` CLI flag.
+
+```toml bunfig.toml icon="settings"
+[test]
+timeout = 10000
+```
 
 ```sh terminal icon="terminal"
 bun test --timeout 10000

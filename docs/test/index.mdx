@@ -116,6 +116,13 @@ Use the `--timeout` flag to specify a _per-test_ timeout in milliseconds. If a t
 bun test --timeout 20
 ```
 
+You can also set this in `bunfig.toml`:
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+timeout = 20
+```
+
 ## Concurrent test execution
 
 To run test **files** across CPU cores, see [`--parallel`](/test/parallel). The flags below control concurrency of tests _within_ a file.

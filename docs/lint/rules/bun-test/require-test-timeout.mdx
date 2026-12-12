@@ -12,7 +12,7 @@ typeAware: false
 deprecated: false
 ---
 
-A test without its own timeout gets the default, which is 5 seconds unless you pass `--timeout` to `bun test`. That's a long wait when a unit test hangs, and it's too short for a test that starts a server, which then fails now and then on a slow machine.
+A test without its own timeout gets the default, which is 5 seconds unless you pass `--timeout` to `bun test` or set `timeout` in the `[test]` section of `bunfig.toml`. That's a long wait when a unit test hangs, and it's too short for a test that starts a server, which then fails now and then on a slow machine.
 
 Set the timeout as a number after the test function, as `{ timeout }` in the options, or for all the tests below with `setDefaultTimeout()` or `jest.setTimeout()`.
 
@@ -89,4 +89,4 @@ test("prints the report", async () => {
 
 ## When not to use it
 
-If the default timeout, or the one you pass to `bun test --timeout`, suits all your tests, a number on each test adds nothing.
+If the default timeout, or the one you pass to `bun test --timeout` or set in `bunfig.toml`, suits all your tests, a number on each test adds nothing.

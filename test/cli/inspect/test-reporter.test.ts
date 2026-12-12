@@ -500,8 +500,9 @@ afterAll(async () => {
 
     proc = spawn({
       cmd: [bunExe(), `--inspect-wait=unix:${socketPath}`, "test", "--timeout", "30000", ...flags],
-      // The second worker starts with the first, not once the first has been busy for a while.
-      env: { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0" },
+      // The second worker starts with the first, not once the first has been busy for a while. This file
+      // can be one of a parallel run itself, and a `bun test` inside of one reads no `parallel`.
+      env: { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0", BUN_TEST_WORKER_ID: undefined },
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",
@@ -541,6 +542,12 @@ afterAll(async () => {
   test(
     "reports the tests of every file of a --parallel run",
     () => reportsEveryFileOfParallelRun(["--parallel=2"]),
+    40000,
+  );
+
+  test(
+    "reports the tests of every file of a run with parallel in bunfig.toml",
+    () => reportsEveryFileOfParallelRun([], { "bunfig.toml": "[test]\nparallel = 2\n" }),
     40000,
   );
 });
