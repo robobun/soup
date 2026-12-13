@@ -526,6 +526,109 @@ declare module "bun" {
     ): void;
   }
 
+  /**
+   * The parts of a URL. `new URLPattern()` takes a pattern for each part, and
+   * a part without one matches anything. `test()` and `exec()` take the parts
+   * of the URL to match.
+   */
+  interface URLPatternInit {
+    protocol?: string | undefined;
+    username?: string | undefined;
+    password?: string | undefined;
+    hostname?: string | undefined;
+    port?: string | undefined;
+    pathname?: string | undefined;
+    search?: string | undefined;
+    hash?: string | undefined;
+    /**
+     * A URL for the parts that come before the first part that is set. With
+     * `{ pathname: "/users/:id", baseURL: "https://example.com" }`, the
+     * protocol is `https` and the hostname is `example.com`. A relative
+     * `pathname` is resolved against its path. A pattern takes no username
+     * and no password from it.
+     */
+    baseURL?: string | undefined;
+  }
+
+  /** The options of `new URLPattern()`. */
+  interface URLPatternOptions {
+    /**
+     * Ignores the case of letters in the pathname, the search and the hash.
+     *
+     * @default false
+     */
+    ignoreCase?: boolean | undefined;
+  }
+
+  /** What `URLPattern.exec()` matched in one part of a URL. */
+  interface URLPatternComponentResult {
+    /** The part of the URL, such as `"/users/1"` for the pathname. */
+    input: string;
+    /**
+     * What each group of the pattern matched. The key of a named group such
+     * as `:id` is its name. The other groups are numbered from `"0"`. An
+     * optional group that the URL does not have is `undefined`.
+     */
+    groups: Record<string, string | undefined>;
+  }
+
+  /** What `URLPattern.exec()` returns for a URL that matches. */
+  interface URLPatternResult {
+    /** The `input` that `exec()` was called with, then its `baseURL` if it had one. */
+    inputs: (string | URLPatternInit)[];
+    protocol: URLPatternComponentResult;
+    username: URLPatternComponentResult;
+    password: URLPatternComponentResult;
+    hostname: URLPatternComponentResult;
+    port: URLPatternComponentResult;
+    pathname: URLPatternComponentResult;
+    search: URLPatternComponentResult;
+    hash: URLPatternComponentResult;
+  }
+
+  /** Matches URLs against a pattern for each part of a URL. */
+  interface BunURLPattern {
+    /** Whether a pattern has a group that is a regular expression, such as `(\d+)`. */
+    readonly hasRegExpGroups: boolean;
+    /** The pattern for the scheme, without the `:`. */
+    readonly protocol: string;
+    /** The pattern for the user name. */
+    readonly username: string;
+    /** The pattern for the password. */
+    readonly password: string;
+    /** The pattern for the host, without the port. */
+    readonly hostname: string;
+    /** The pattern for the port. It is empty for the default port of the protocol. */
+    readonly port: string;
+    /** The pattern for the path. */
+    readonly pathname: string;
+    /** The pattern for the query, without the `?`. */
+    readonly search: string;
+    /** The pattern for the fragment, without the `#`. */
+    readonly hash: string;
+    /**
+     * Whether a URL matches the pattern of every part. A string that is not a
+     * URL does not match.
+     *
+     * @param input A URL, or the parts of one.
+     * @param baseURL The URL that a relative `input` is resolved against. Only
+     * a string `input` can have one: with a `URLPatternInit`, `test()` throws
+     * a `TypeError`.
+     */
+    test(input?: string | URLPatternInit, baseURL?: string): boolean;
+    /**
+     * Matches a URL as `test()` does. Returns what the groups of each part
+     * matched, or `null` if the URL does not match.
+     *
+     * @example
+     * ```ts
+     * const pattern = new URLPattern({ pathname: "/users/:id" });
+     * pattern.exec("https://example.com/users/1")?.pathname.groups; // { id: "1" }
+     * ```
+     */
+    exec(input?: string | URLPatternInit, baseURL?: string): URLPatternResult | null;
+  }
+
   interface ReadableStreamDefaultReadManyResult<T> {
     done: boolean;
     /** Number of bytes */
