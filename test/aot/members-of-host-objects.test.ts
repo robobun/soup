@@ -27,6 +27,7 @@ test("each class of events that the global object has takes its type first", () 
     const value = (globalThis as any)[name];
     return typeof value === "function" && (value === Event || value.prototype instanceof Event);
   });
+  required.TaskPriorityChangeEvent = { previousPriority: "user-visible" };
   expect(found).toContain("Event");
   expect(found.map(name => new (globalThis as any)[name]("mine", required[name] ?? {}).type)).toEqual(
     found.map(() => "mine"),

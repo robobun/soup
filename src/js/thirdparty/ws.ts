@@ -1546,7 +1546,15 @@ function nativeBufferedAmount(websocket: WebSocket): number {
 // A callback that has to wait runs from a drain or close event, which doesn't have the caller's AsyncLocalStorage
 // context. That includes `socket.write()` callbacks on the stream transport.
 function waitingCallback(callback: SendCallback): WaitingCallback {
-  return { callback, asyncContext: $getInternalField($asyncContext, 0) };
+  return { callback, asyncContext: contextToKeep() };
+}
+
+// The async context that a callback is kept with until it runs. Field 1 is set once a task of `scheduler` has had a
+// state. Only then is the helper loaded, which leaves that state out.
+function contextToKeep() {
+  return $getInternalField($asyncContext, 1) === undefined
+    ? $getInternalField($asyncContext, 0)
+    : require("internal/async_context_frame").capture();
 }
 
 function runWaitingCallback(entry: WaitingCallback, err: Error | null | undefined): void {
@@ -1554,7 +1562,8 @@ function runWaitingCallback(entry: WaitingCallback, err: Error | null | undefine
   if (callback === undefined) return;
 
   entry.callback = undefined;
-  // These are equal in every program without AsyncLocalStorage and Bun.ModuleGraph, which never loads the helper.
+  // These are equal in every program without AsyncLocalStorage, Bun.ModuleGraph and a `scheduler` task that has a
+  // state, which never loads the helper.
   if (asyncContext === $getInternalField($asyncContext, 0)) callback(err);
   else require("internal/async_context_frame").run(asyncContext, callback, undefined, err);
 }
@@ -2121,7 +2130,7 @@ function keepIdentityError(websocket: WebSocket, tls: NativeTlsOptions): NativeT
     typeof rejectUnauthorized === "boolean" ? rejectUnauthorized : process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0";
 
   // The handshake calls it from the event loop, which doesn't have the AsyncLocalStorage context of `new WebSocket()`.
-  const asyncContext = $getInternalField($asyncContext, 0);
+  const asyncContext = contextToKeep();
 
   return require("internal/shared").withMembers(tls, {
     checkServerIdentity: (hostname: string, cert: unknown) => {

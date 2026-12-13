@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c40fe71462d66e26e6316b4bc2d9b329e1166f5c1be48c49c08242e49b87e1fb.
+// Written against that file with the SHA-256 1687654cd80ab7013c0cdc4cb9d18cf1046b515048df37cfc7492fb8c6d2c677.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -2032,7 +2032,7 @@ Server.prototype[kRealListen] = function (
       nativeClosed: false,
       drainedAtClose: false,
       // The async context of listen(), until close().
-      frame: $getInternalField($asyncContext, 0),
+      frame: AsyncContextFrame.capture(),
     };
     applyServerCustomOptions(this);
     // Only `bun --hot` sets an id. The next listen() on this address reuses this native server.
@@ -2237,7 +2237,7 @@ function applyServerCustomOptions(server: $Node.HttpServer) {
     attachUnparsedConnection,
   );
   // The native side keeps the async context it's called in for every handler. What a socket emits runs in nobody's AsyncLocalStorage store, as in Node.
-  const frame = AsyncContextFrame.current();
+  const frame = AsyncContextFrame.capture();
   const socketFrame = AsyncContextFrame.currentGraphFrame();
   AsyncContextFrame.run(
     socketFrame,
@@ -2700,7 +2700,7 @@ function connectionListenerInternal(server: $Node.HttpServer, socket: $Node.Http
     outgoingData: 0,
     onPendingData: undefined,
     // Node's parser is an AsyncResource made here, so its callbacks run in this context whatever delivers the bytes.
-    frame: AsyncContextFrame.current(),
+    frame: AsyncContextFrame.capture(),
   };
   state.onData = socketOnData.bind(undefined, server, socket, parser, state);
   state.onEnd = socketOnEnd.bind(undefined, server, socket, parser, state);

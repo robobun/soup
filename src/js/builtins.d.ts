@@ -367,7 +367,10 @@ declare const $processBindingConstants: {
   crypto: typeof import("crypto").constants;
   zlib: typeof import("zlib").constants;
 };
-declare const $asyncContext: InternalFieldObject<[import("./node/async_hooks").Frame | undefined]>;
+// Field 1 is the storage of the frames that hold a scheduling state, once internal/scheduler.ts has run a task that has one.
+declare const $asyncContext: InternalFieldObject<
+  [import("./node/async_hooks").Frame | undefined, import("./node/async_hooks").Frame["storage"] | undefined]
+>;
 
 // We define our intrinsics in ./BunBuiltinNames.h. Some of those are globals.
 

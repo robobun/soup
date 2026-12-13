@@ -10,6 +10,7 @@
 #include "JSBuffer.h"
 #include "JSDOMConvertNumbers.h"
 #include "JSStreamsRuntime.h"
+#include "SchedulerBinding.h"
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/Exception.h>
@@ -23,6 +24,10 @@
 #include <cmath>
 #include <wtf/StackPointer.h>
 #include <wtf/StdLibExtras.h>
+
+// AsyncContextFrame.cpp. These also make an undefined context current, which an AsyncContextScope does not.
+extern "C" JSC::EncodedJSValue Bun__AsyncContext__enter(JSC::JSGlobalObject*, JSC::EncodedJSValue snapshot);
+extern "C" void Bun__AsyncContext__leave(JSC::JSGlobalObject*, JSC::EncodedJSValue previous);
 
 namespace Bun {
 namespace WebStreams {
@@ -386,6 +391,24 @@ QueuingStrategyDict convertQueuingStrategyDict(JSGlobalObject* globalObject, JSV
 StreamAsyncContextScope::StreamAsyncContextScope(JSGlobalObject* globalObject, JSReadableStream* stream)
     : AsyncContextScope(globalObject, stream->m_asyncContext.get())
 {
+    JSValue snapshot = stream->m_asyncContext.get();
+    if (snapshot && !snapshot.isUndefinedOrNull())
+        return;
+    // The stream kept no context, so the callback runs in the context of its caller. That can be a promise job of a
+    // task of `scheduler`, or a read() that a task makes. The callback gets that context without the state of the
+    // task, as a snapshot is without it.
+    JSValue current = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSValue withoutState = asyncContextWithoutSchedulingState(globalObject, current);
+    if (withoutState == current)
+        return;
+    m_globalObjectToRestoreIn = globalObject;
+    m_contextToRestore = JSValue::decode(Bun__AsyncContext__enter(globalObject, JSValue::encode(withoutState)));
+}
+
+StreamAsyncContextScope::~StreamAsyncContextScope()
+{
+    if (m_globalObjectToRestoreIn)
+        Bun__AsyncContext__leave(m_globalObjectToRestoreIn, JSValue::encode(m_contextToRestore));
 }
 
 // obj.name(args...) with obj as |this|; the EMPTY value if `name` is not callable.

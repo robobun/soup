@@ -17390,6 +17390,389 @@ Files: `src/md/front_matter.rs`, `src/md/lib.rs`, `src/md/root.rs`,
 `test/js/bun/md/md-render-callback.test.ts`, `test/js/bun/md/md-react.test.ts`,
 `test/integration/bun-types/fixture/bun.ts`.
 
+### 2026-12-13: `scheduler.postTask()`, `scheduler.yield()`, `TaskController` and `TaskSignal`, the task scheduling API of browsers
+
+`typeof scheduler` was `"undefined"` in Bun. Chrome has `scheduler.postTask()` since 94 and
+`scheduler.yield()` since 129, Firefox has both since 142, and code that is written for a browser
+asks for them: `await scheduler.yield()` in a long loop is how a page stays responsive. Under
+`bun test` that line was a `ReferenceError` where the code calls it without a check. Code that
+checks first (`typeof scheduler`, `globalThis.scheduler?.yield`) took its other branch, and takes
+the real call now. Two kinds of such code see a change. A helper that calls `scheduler.yield()`
+where there is one and sets a timer elsewhere no longer waits for the fake clock of `bun test`,
+because a continuation of `yield()` does not wait for that clock. Code for Cloudflare Workers that
+takes any global `scheduler` for one with `wait()` throws at that call. On a server the two calls
+do two things for a long job: `yield()` lets timers and I/O have a turn, and a priority puts the
+tasks that a program posts in an order among themselves. A priority does not rank a task against
+timers or I/O. The Prioritized Task Scheduling API (https://wicg.github.io/scheduling-apis/) is
+five globals, and all five are here now: `scheduler`, `Scheduler`, `TaskController`, `TaskSignal`
+and `TaskPriorityChangeEvent`.
+
+```ts
+// Tasks run by priority, and in the order they were posted within one priority.
+scheduler.postTask(() => console.log("flush the metrics"), {
+  priority: "background",
+});
+scheduler.postTask(() => console.log("answer the request"), {
+  priority: "user-blocking",
+});
+const result = await scheduler.postTask(() => 42); // "user-visible", the default
+// answer the request, (the task of 42), flush the metrics
+
+// A long job lets timers and I/O run, and goes on with its own priority and signal.
+const controller = new TaskController({ priority: "background" });
+const job = scheduler.postTask(
+  async () => {
+    for (const chunk of chunks) {
+      work(chunk);
+      await scheduler.yield();
+    }
+  },
+  { signal: controller.signal },
+);
+controller.setPriority("user-blocking"); // the job and its continuations move ahead
+controller.abort(); // the job's promise and its next yield() reject with the reason
+
+controller.signal instanceof AbortSignal; // true: fetch() and AbortSignal.any() take it
+TaskSignal.any([otherSignal], { priority: controller.signal }); // aborts with one, ranks with the other
+scheduler.postTask(task, { delay: 100 }); // queued after 100 ms, follows the fake clock of bun test
+```
+
+The rules, which are those of the specification unless a line says that they are Bun's:
+
+- `"user-blocking"` before `"user-visible"` before `"background"`. Within a priority, the
+  continuations of `yield()` go before the tasks of `postTask()`, and older before newer. The
+  order is strict: a background task waits for as long as higher tasks keep coming.
+- The priority of a task is its `priority` option, else that of the `TaskSignal` it was given
+  (then `setPriority()` moves the queued tasks, and each keeps its age), else `"user-visible"`.
+- Every task is a task of the event loop, so promise callbacks run between two of them.
+- An aborted signal rejects with `signal.reason` at once. An abort before the callback returns
+  rejects the promise, and a callback that has not started never runs.
+- `yield()` inherits the priority and the signal of the `postTask()` callback it comes from: in
+  the callback, after an `await`, in a promise callback and in `queueMicrotask()`. A callback that
+  the task sets up for later is not the task when the event loop runs it. In a timer or an
+  immediate, and in Bun in `process.nextTick()`, in a callback or a listener of I/O, an
+  `EventSource` among them, and in the handler of a server, `yield()` inherits nothing, also after
+  an `await` there. Two more rules are Bun's. `AsyncLocalStorage.bind()`,
+  `AsyncLocalStorage.snapshot()` and an `AsyncResource` save an async context without the task,
+  and a `ReadableStream` calls the `pull()` and the `cancel()` of its source in one. In a function
+  that runs in such a context, `yield()` inherits only while the callback of a task calls the
+  function synchronously, and nothing after an `await`. The other functions that a web stream
+  calls, such as the `write()` of a sink and the `transform()` of a `TransformStream`, have no
+  such context. The stream calls them where a program writes to it or from its own promise
+  callbacks, and such a call can be part of the task that made the stream or wrote to it, also
+  when that task has ended. Outside of a task it is `"user-visible"`.
+- `setPriority()` fires `prioritychange` at the signal and then at each signal that
+  `TaskSignal.any()` made to follow it, and throws a `NotAllowedError` when a listener calls it
+  again for the same signal. The differences below have two cases in which a signal that follows
+  gets no event.
+- Bun's: one turn of the event loop runs as many scheduler tasks as were queued when it began,
+  until 128 have run or about 1 ms has passed, whichever is first. Timers and I/O have their
+  turn then. The clock is read between two tasks, so a task that runs is not cut short, and a
+  turn of one task reads no clock: a loop of `yield()` alone pays nothing for the rule. Behind a
+  queue of tasks of 2 ms each, a 0 ms timer waits for about one of them and not for 128. The
+  1 ms is time on the clock from the first task of a turn, so a callback of another kind that
+  the loop runs between two tasks uses it up too: while such callbacks take more than 1 ms in
+  every turn, a turn runs one scheduler task, where the count alone ran up to 128. The 1 ms is a
+  choice: no release build measured it.
+- Bun's: a delayed task keeps the process alive as a timer does, and a queued one as an immediate
+  does, but not after an uncaught error. A `Worker` has a queue of its own, and a `ShadowRealm`
+  uses that of its thread. `graph.dispose()` of a `Bun.ModuleGraph` and the end of a file under
+  `bun test --isolate` drop the tasks that are left, and their promises never settle.
+- Bun's: a reload of `--hot` keeps the tasks, as it keeps timers. What a run queued still runs
+  after a save, and a `Bun.serve` handler that awaits `yield()` across the save still answers.
+  After a run that failed with an uncaught error, the reload drops the tasks that were queued
+  during the failed run and have not run, where it cancels the timeouts and the immediates of that
+  run, and their promises never settle. Where it cancels the intervals only, because the event
+  loop went on after the error, the tasks stay. A failed run always ends that way on Windows. A
+  task from before the failed run stays in both cases.
+- Bun's: under the fake clock of `bun test` a `delay` waits for that clock, and `yield()` and a
+  task without a `delay` do not. A callback that the clock runs is part of no task, wherever the
+  clock was moved from: `yield()` inherits nothing in it, and the task that moved the clock keeps
+  its own priority and signal.
+- Bun's: in a task that has a signal or a priority other than `"user-visible"`, `disable()` of an
+  `AsyncLocalStorage` does not take the store away from a callback that was set up before the
+  call, such as a timer, a `process.nextTick()` callback or a function of
+  `AsyncLocalStorage.snapshot()`. Node.js takes it away there, and so does Bun outside of such a
+  task. A promise callback loses the store in such a task as well.
+
+How it is built. The first plan was a module in JavaScript over `setImmediate()`, as `EventSource`
+and `FileReader` are here. Its cost showed in the design, before any code: the queue would be
+state of a script, and native code ends a script in ways that tell the script nothing.
+`graph.dispose()` and the swap of `--isolate=modules` drop its immediates and timers, and a reload
+of `--hot` after a failed run cancels those of that run. The pump of the module stays "scheduled"
+for ever then, and the tasks of the host never run. So the queue is native, and JavaScript has the
+classes:
+
+- `src/jsc/webcore/scheduler.rs` has one queue for each thread, made by the first `postTask()` or
+  `yield()` (one pointer in `RareData` until then). An entry roots one record of the script and is
+  an owner of an `AbortHandle`, like a `fetch()` or a file watcher: its signal and the end of its
+  context reach it without a listener. The queues are ordered maps by (priority source,
+  continuation or not), with the oldest entry of each under its effective priority, so the next
+  task, an abort and a `setPriority()` are each one lookup. A reload of `--hot` ends no context,
+  so the queue has an `end_hot_run()`, which `VirtualMachine` calls with the value that it gives
+  the timers. The ids of the entries count up, so the entries of a failed run are one range of the
+  map, and an entry has no field for its run.
+- One task for each thread runs the entries (`SchedulerPermit`, a new task tag). It waits in the
+  slot of the loop that `postTaskAfterYield` uses, which the loop looks at in every turn already.
+  It carries what is left of its turn: a count, and a deadline on the real clock. No function of
+  the loop turn has a new line: `auto_tick`, `auto_tick_active`, `tick_turn`,
+  `promote_yield_tasks`, `tick_immediate_tasks`, `All::next`, `get_timeout` and `drain_timers`
+  have no hunk in this commit (0 of 8).
+- `delay` is a timer node of its own tag on the clock of `setTimeout()`, with a hold on the loop.
+  The fake clock of `bun test` moves it, counts it and clears it.
+- `src/js/internal/scheduler.ts` has `Scheduler`, `TaskController` (a subclass of the native
+  `AbortController` that gives its native signal the prototype of `TaskSignal`),
+  `TaskSignal.any()` and the event. The classes it builds on come from a native binding and not
+  from the global object, which a DOM environment of `bun test` replaces. What makes a signal a
+  `TaskSignal` is a private field that the module puts on the native signal, with its priority in
+  it, so an object that only has the prototype of `TaskSignal` is none. A signal of another kind
+  (happy-dom's) gets one native `AbortController` that aborts with it, and its tasks follow that
+  one, so script keeps nothing of a task. For what stays weak, the signals that follow another and
+  that controller, the module keeps `WeakRef`, `WeakMap` and the methods that it calls as they are
+  when it loads, so a program that replaces them later changes nothing.
+- What `yield()` inherits travels in a frame of the async context, the one `AsyncLocalStorage`
+  uses. Promise reactions, `queueMicrotask()` and thenables take the context whole, and a web
+  stream calls a sink and a transformer from such reactions. What keeps a callback with its
+  context for later leaves that frame out: the functions of `AsyncContextFrame.cpp` that native
+  code calls for it, a `ReadableStream` for the callbacks of its source, the stores that a
+  `WebSocket` and a traced `fetch()` keep, and the built-in modules that take the context in
+  JavaScript (`process.nextTick()`, `node:http`, `AsyncLocalStorage.bind()` and
+  `AsyncLocalStorage.snapshot()`, `AsyncResource`, `EventSource` and the others). They test one
+  field of the realm, which is empty until a task has had a signal or a priority other than the
+  default. A `ReadableStream` that kept no context calls its source in the context of the caller,
+  with that frame left out. An `EventSource` asks for every connection in the context that it
+  kept, so the promise reactions that run its listeners have no such frame. A context with the
+  frame left out is another object than the one that is current, which is why a later `disable()`
+  of an `AsyncLocalStorage` does not reach it. Where the context has no such frame, `yield()`
+  takes the state of the task whose callback is on the stack, and nothing in a promise job. That
+  is what a function of `AsyncLocalStorage.bind()` gets while a task calls it. The fake clock of
+  `bun test` takes the frame and the running task away around each callback that it runs.
+- The five names are rows of the static table of the global object, with a getter that loads
+  the module at the first read and a setter. A realm that never reads them has the same 31
+  accessor cells as before, and reading a property descriptor loads nothing.
+
+What it costs a program that never reads `scheduler`: 8 bytes in `RareData`, five rows of a static
+table, and 760 KB of text in the debug binary of the first version of this commit, which was not
+measured again (no release build was measured). Where a callback is kept with its async context,
+as in `process.nextTick()`, such a program also pays one load and one branch. What it costs one
+that does, on the debug build of that first version: 2 heap cells for a queued task (a record and
+its promise) where `setImmediate()` with `Promise.withResolvers()` has 7, and in a process with no
+other handle no poll of the system for 10,000 `await scheduler.yield()` in a row, where 10,000
+awaits of an immediate make 10,000 calls of `epoll_pwait2`. With 20,000 background tasks queued, a
+0 ms timer, a file read and an immediate each run before the first of them.
+
+What it costs to carry. The commit is one of the largest of the stack (the median commit has about
+1,400 lines), and it stands on lines that upstream moves. Two tags are new. `SchedulerPermit` is a
+task tag, with an arm in `run_task` and in `__bun_release_task_unrun` of
+`src/runtime/dispatch.rs`. `SchedulerDelay` is a timer tag, with an arm in `fire_timer`, in
+`discard_js_timer` and in `Timer::All::end_hot_run`, and a line in `is_js_timer` and in
+`is_housekeeping`. The count of task tags is one line of `dispatch.rs`, `task_tag::COUNT == 88`.
+Upstream has 85 there, this is the fifth commit of the stack that writes the line, and upstream
+changed it on 8 of the 30 days before this base. When both sides write the same number, git merges
+the line and the build fails (the entry of 2026-09-23 has such a day). `bun_jsc` does not see the
+timers of `bun_runtime`, so two `RuntimeHooks` are new, `set_timeout_clock` and `timer_hold`. The
+other way, the fake clock of `bun test` calls two functions of `SchedulerBinding.cpp` around each
+callback that it runs, in `FakeTimers::pop_and_fire` and `run_ticks`. The five names are the first
+`CustomAccessor` rows of the table of the global object. With them come five setters in
+`ZigGlobalObject.cpp`, rows in the table of the ahead-of-time compiler that say what a setter
+defines (`loadedWithScheduler` in `globals.builtins.ts`), and a line in `restoreGlobals()` of
+`bun test --isolate=modules`. That function walks the global object without calling a getter, so
+it loads the module and saves what it exports, whether a test reads `scheduler` or not. The design
+put the price at a hand fix on 9 to 11 of 30 rebase days, most of them for the count. That
+estimate is older than the rule that keeps the state of a task out of other callbacks, and the
+rule is in files of upstream too. They are `AsyncContextFrame.cpp`, `NodeDiagnosticsChannel.cpp`
+and three files of the web streams (`JSReadableStream.cpp`, `WebStreamsMisc.cpp` and
+`WebStreamsInternals.h`), and 17 built-in modules that take the async context in JavaScript,
+`process.nextTick()`, `node:http` and `node:async_hooks` among them. Fifteen of the 17 are files
+of upstream. The other two are of this stack: `src/js/internal/web_locks.ts` of its Web Locks
+commit (2026-09-21) and `src/js/internal/event_source.ts` of its `EventSource` commit
+(2026-09-01). Two of the three places in `src/js/bun/sql.ts` are lines of its commits for query
+logging (2026-09-20) and for cursors (2026-10-26). Picked onto upstream without those four
+commits, the hunks in the first two files and the two in the third have nothing to apply to, and
+are left out. Nine of the 17 have a second text for the ahead-of-time compiler, which carries the
+hash of the first. The rule also uses the second field of the async context data of the realm,
+which nothing else uses today. A change of upstream to one of them is one more conflict.
+
+Types. `bun-types` declares the five names as globals. With the `lib.dom.d.ts` of TypeScript 6.0
+or newer, which has the API, they have its types. `bun-types` adds one member to them: the
+`signal` of a `TaskController` is a `TaskSignal`, where `lib.dom.d.ts` alone has the `AbortSignal`
+of an `AbortController`. Elsewhere they have the types of `bun-types`, and ten types are public
+under `Bun` for them: `TaskPriority`, `SchedulerPostTaskOptions`, `TaskControllerInit`,
+`TaskSignalAnyInit`, `TaskPriorityChangeEventInit` and `TaskSignalEventMap`, and `BunScheduler`,
+`BunTaskController`, `BunTaskSignal` and `BunTaskPriorityChangeEvent` for the four interfaces. A
+sixth declared global comes with the five, `URLPattern`. Recent versions of `@types/node` (24.19.5
+and 26.6.12 do, 24.0.0 does not) tell by a global named `scheduler` whether `lib.dom.d.ts`
+declares `URLPattern`, so `bun-types` has to declare `URLPattern` before it declares `scheduler`.
+The commit before this one, `bun-types: declare the global URLPattern`, does that, and its message
+says what changes for whom. A real global is a new name in every file, and the five have that
+price. Three things compiled before and are errors now. The first is a file that TypeScript reads
+as a script (no `import` and no `export`, and no `moduleDetection: "force"`, which `bun init`
+writes) and that declares one of the five names for itself: TS2300 for a class, a function or a
+type, TS2451 for a `let` or a `const`. The second is a `declare global` with a `var scheduler` or
+a `const scheduler` of another type, in a module too (TS2403, TS2451). The third is a
+`// @ts-expect-error` above a use of `scheduler` (TS2578). One thing compiles that should not:
+`declare global { interface Scheduler { wait(ms: number): Promise<void> } }` merges with the new
+interface, and the call throws when it runs.
+
+What differs from a browser. All of it is in the docs but the seventh: the signal of a DOM library
+in `docs/test/dom.mdx`, and the other six in `docs/runtime/web-apis.mdx`. No page has what the
+setter does for a receiver other than the global object. A program meets that only where it stores
+through another object, as `Reflect.set()` with a receiver does.
+
+- A continuation of `yield()` runs after timers that are already due. Chrome runs it before
+  them: three 0 ms timers of which the first awaits `yield()` three times print
+  `t1,t2,t3,y1,y2,y3` here and `t1,y1,y2,y3,t2,t3` there. A priority ranks a task among scheduler
+  tasks only.
+- `prioritychange` has `isTrusted` false, because script dispatches it.
+- A signal that is not a native `AbortSignal` but has `aborted`, `addEventListener()` and
+  `removeEventListener()` is taken as `signal` (happy-dom's, under `bun test`). The specification
+  refuses it.
+- A `TaskSignal.any()` signal that nothing holds but its own `prioritychange` listener can be
+  collected, and then the listener does not run. The specification and Chrome keep such a signal
+  while the signal that it follows lives. A task or a continuation that is still queued does keep
+  the signal that ranks it, so `setPriority()` moves it after a collection too.
+- `setPriority()` goes on to the signals that follow when the listeners of its own signal have
+  run. A signal that a listener makes after that, from one whose event is still to come, starts
+  with the old priority and keeps it, without an event, until the next change. Until then its
+  tasks can run before those of the signal that it follows. Chrome 153 goes on to such a signal in
+  the same change and fires its event. Chromium walks a copy of the list since 2026-10-22
+  (db073cce765d), as Bun does.
+- The four interface objects are accessor properties until a program stores to them, and data
+  properties in a browser. A store makes the name the data property that a browser has. On a name
+  that is still an accessor, `Object.defineProperty()` with a `value` alone makes a read-only
+  property, because an accessor has no `writable` to keep. In Chrome 153 the name stays writable.
+- The setter of `scheduler` defines the name on the object that it is called on, and nothing when
+  it is called on `undefined`, `null` or another primitive:
+  `Reflect.set(globalThis, "scheduler", value, undefined)` stores nothing. Chrome 153 throws a
+  `TypeError` for a plain object and stores on the global object for `undefined` and `null`. The
+  four interface objects have the same setter here, and none in a browser.
+- `request.signal` of a `Request` that was made with a `TaskSignal` is that signal, or a plain
+  `AbortSignal` without a priority when a collection ran before the first read and nothing else
+  held the signal. A browser always has a plain `AbortSignal` there. The signal to pass to
+  `postTask()` and `TaskSignal.any()` is the controller's own.
+
+Other runtimes. Node.js, Deno and workerd do not have `postTask()`, so Bun would be the first
+server runtime with this API. Node.js discussed it for core in 2020 (nodejs/node#33436). Two
+members said that a server has no idle time to give to a task of low priority, a third was against
+it in core for the time being and proposed a module outside of core, and the issue was closed when
+the discussion stalled. Node.js has no global `scheduler`. `node:timers/promises` exports one with
+`wait()` and `yield()`, experimental since 17.3 (nodejs/node#40909), and that `yield()` is the
+`setImmediate()` of the module and has no priority. Bun has the module too, and its `scheduler` is
+another object than the global one, as before. Asked in 2025 whether the API is still meant to be
+taken forward in Node.js, the author of the module said yes, and that he waits for browsers and
+the specification to progress (nodejs/node#59596). Deno closed its request in 2021: it had not
+gained much traction, and the core team would not take it on (denoland/deno#5307). workerd has a
+global `scheduler` with one method, `wait()`, which the specification does not have, and Bun's
+global does not have it either. Code that takes any `scheduler` for workerd's, with
+`typeof scheduler !== "undefined"` or `globalThis.scheduler ??= { wait }`, finds Bun's now and
+throws at `scheduler.wait()`. The test that holds in every runtime is
+`typeof globalThis.scheduler?.wait === "function"`, and for code that cannot be changed,
+`delete globalThis.scheduler` in a preload takes the global away. What Node.js said against the
+API on a server holds here too. Two of the rules above are the answer that there is: a priority
+orders scheduler tasks only, and timers and I/O have a turn after 128 tasks or about 1 ms.
+
+What was not done. `scheduler.wait()` was not added: the specification has no such method. What
+`request.signal` hands back was not changed: that is in code of upstream, and the last of the
+differences above says what it is for a `TaskSignal`. The abort path keeps its three fallback
+arms, and three tests hold them now. An entry that owns its promise would not need them, and that
+was not built. The Web Platform Tests of this API were not run: the tests of this commit are
+written from the text of the specification. No release build of the commit was made on the
+machine, so the lanes that need one did not run (the differential test of the ahead-of-time table
+without its debug filter, a `--trim` link without the feature). Nothing ran on macOS or Windows,
+so what a reload of `--hot` keeps on Windows is read from the code. `cargo check` passes for their
+targets (`bun run rust:check-all`, 12 of 12 targets).
+
+Who asked for it: nearly nobody. oven-sh/bun#47182 is the one request, closed as not planned by
+the triage of this bot after 26 minutes with no word of a maintainer, and no pull request had it.
+It is here because the platform has it and Bun runs the code of the platform.
+
+Three days. This is the feature of 2026-12-11. The first plan of that day was the `gc` entries of
+`node:perf_hooks`. Four hours into the design they were found in oven-sh/bun#50052, an open pull
+request of a maintainer. The build of this one then took a day, and the stack moved under it: the
+commit was rebased onto the stack of 2026-12-12 without a conflict. A third day went into the rule
+of `--hot`, the state of a task in the callbacks that it hands on, the budget by time, the types
+of `URLPattern`, which are a commit of their own now, and their tests.
+
+The last rebase, onto the stack of 2026-12-13, had two conflicts: this file, and the hash that the
+second text of `_http_server.ts` names, because upstream changed the first text in those days.
+Four small fixes to other commits of the stack came out of the review of this one and are in those
+commits: `__proto__: null` on the descriptor literals of `EventSource`, `FileReader` and
+`navigator.locks`, and in `test/aot/members-of-host-objects.test.ts` a table of the members that
+an event class requires, with the row of `PromiseRejectionEvent`. The debug build was made again
+on that stack, and these ran on it and pass: `scheduler.test.ts` (264, and none with the released
+1.4.3), the seven ahead-of-time programs (28 builds), the types (32), the second texts (2),
+`members-of-host-objects` (4), `isolation` (172), `test-environment` (119), `vi-utils` (194),
+`module-graph-callbacks` (1), `trim/features` (8), `web-globals` (85), `abort` (24), `setTimeout`
+(55), `setImmediate` (4), `hot.test.ts` (61), the five files of `test/js/node/async_hooks` (155),
+`process-nexttick` (15), `node-http` (724), the fake timers (534), `test-timers` (14), `locks`
+(41), `eventsource` (20), `filereader` (48), the Markdown tests of the commit below (1,236) and
+the source lints (263).
+
+Tests: `test/js/web/scheduler/scheduler.test.ts` has 264 tests. They cover the order, abort,
+delay, `setPriority()`, `TaskSignal.any()` and inheritance rules (the kinds of callback in a
+table, each directly and after an `await`), the argument errors, a `Worker`, a `ShadowRealm`,
+`Bun.ModuleGraph`, `AsyncLocalStorage` and fake timers, with a clock that a task moves. They also
+cover the budget as a bound (a backlog of 20,000 tasks, 2,000 on a debug build, and a backlog of
+slow tasks), collections with tasks queued, aborted, moved and running, an abort that a timeout of
+`node:vm` or the stack limit cuts short, a polluted `Object.prototype`, replaced methods of
+`WeakMap` and `WeakRef`, a forged `TaskSignal`, a signal of another kind whose tasks native code
+drops, `request.signal` after a collection, the two ways to take the global away from code that
+looks for `yield()`, the guards of code that looks for `wait()`, and children for `--isolate`,
+`--isolate=modules`, `--hot` (a clean save, a failed run, a task from before the failed run) and
+the exit of a process. All of them pass on the debug build, and none passes with the released
+1.4.3 (`USE_SYSTEM_BUN=1`). The seven programs under `test/aot/parallel/scheduler` run the API in
+an executable of `bun build --compile --aot`, and pass in each of the four builds of a program
+(28 builds). The types pass (32, with the engine directory that one test of upstream needs),
+and `cargo fmt`, clang-format and prettier are clean. On the same build, with 90 s as the limit of
+a test, `isolation.test.ts` (171), `test-environment.test.ts` (119), `vi-utils.test.ts` (194),
+`module-graph-callbacks` (1), `trim/features` (8), `web-globals` (85), `abort` (24), `setTimeout`
+(55) and `setImmediate` (4) pass, and so do the 262 source lints. The rule that keeps the state of
+a task out of other callbacks, and the change to the fake clock, are edits to code that has tests
+of its own. Those files pass there too: the five of `test/js/node/async_hooks` (155 tests),
+`process-nexttick.test.js` (15), `node-http.test.ts` (718), `node-http2.test.js` (642),
+`node-net.test.ts` (244), `ws.test.ts` (111), `node-stream.test.js` (167), `streams.test.js`
+(753), `diagnostics_channel.test.ts` (292), `node-test.test.ts` (45), `fake-timers.test.ts` (503),
+`test-timers.test.ts` (14), `sql-handles.test.ts` (266), `eventsource.test.ts` (20) and
+`locks.test.ts` (41). `process-nexttick-is-native-code.test.ts` passes 10 of its 11: one test
+counts the frames below a promise job, and a debug build shows those of built-in code. All 11 pass
+with `BUN_JSC_showPrivateScriptsInStackTraces=false`, and the first version of this commit did the
+same. In `sql-debug.test.ts`, `sql-handles-servers.test.ts` and
+`sql-onconnect-onclose-throw.test.ts`, the tests that log in to MySQL are refused by the server of
+the container, which does not let `root` in, and one test needs the prepared transactions of
+Postgres, which are off there. Their other tests pass (20, 29 and 12).
+`postgres-connection.test.ts` passes 102 of the 103 tests that run. The one that fails expects the
+server to refuse a character that the encoding of the client does not have, and the server of the
+container has the encoding `SQL_ASCII`, which converts nothing.
+
+Files: `src/jsc/webcore/scheduler.rs` (new), `src/jsc/webcore/Scheduler.bind.ts` (new),
+`src/js/internal/scheduler.ts` (new), `src/jsc/bindings/SchedulerBinding.cpp` and `.h` (new),
+`src/jsc/bindings/AsyncContextFrame.cpp`, `src/jsc/bindings/NodeDiagnosticsChannel.cpp`,
+`src/jsc/bindings/webcore/streams/JSReadableStream.cpp`,
+`src/jsc/bindings/webcore/streams/WebStreamsInternals.h`,
+`src/jsc/bindings/webcore/streams/WebStreamsMisc.cpp`, `src/jsc/bindings/ZigGlobalObject.cpp`,
+`src/jsc/bindings/ZigGlobalObject.lut.txt`, `src/jsc/lib.rs`, `src/jsc/rare_data.rs`,
+`src/jsc/VirtualMachine.rs`, `src/event_loop/ConcurrentTask.rs`,
+`src/event_loop/EventLoopTimer.rs`, `src/runtime/dispatch.rs`, `src/runtime/jsc_hooks.rs`,
+`src/runtime/timer/mod.rs`, `src/runtime/test_runner/timers/FakeTimers.rs`,
+`src/js/internal/test/globals.ts`, `src/js/internal-for-testing.ts`, the modules that keep a
+callback with its async context (`src/js/builtins/ProcessObjectInternals.ts`, `src/js/bun/sql.ts`,
+`src/js/internal/async_context_frame.ts`, `src/js/internal/event_source.ts`,
+`src/js/internal/process/next_tick_queue.ts`, `src/js/internal/process/tick_ring.ts`,
+`src/js/internal/sql/pool.ts`, `src/js/internal/streams/end-of-stream.ts`,
+`src/js/internal/web_locks.ts`, `src/js/node/_http_agent.ts`, `src/js/node/_http_client.ts`,
+`src/js/node/_http_server.ts`, `src/js/node/async_hooks.ts`, `src/js/node/http2.ts`,
+`src/js/node/net.ts`, `src/js/node/test.ts`, `src/js/thirdparty/ws.ts`, and the second texts of 9
+of them under `src/js/ahead-of-time/`), `src/js/builtins.d.ts`,
+`src/codegen/builtins/host/globals.builtins.ts`, `features-web.builtins.ts`,
+`runtime-dependencies.builtins.ts` and `unseen-code.builtins.ts`, `src/trim/features/web.def`,
+`packages/bun-types/globals.d.ts`, `packages/bun-types/bun.d.ts`, `docs/runtime/web-apis.mdx`,
+`docs/runtime/globals.mdx`, `docs/test/dom.mdx`, `docs/test/dates-times.mdx`,
+`test/js/web/scheduler/scheduler.test.ts` (new), `test/aot/parallel/scheduler/` (new),
+`test/aot/members-of-host-objects.test.ts`, `test/cli/test/isolation.test.ts`,
+`test/cli/test/test-environment.test.ts`, `test/js/bun/test/vi-utils.test.ts`,
+`test/js/bun/module-graph/module-graph-callbacks.test.ts`, `test/internal/trim/features.test.ts`,
+`test/integration/bun-types/bun-types.test.ts`, `test/integration/bun-types/fixture/globals.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

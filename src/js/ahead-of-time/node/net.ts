@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 88feb706acae20efb346e18da1cb93a8e59ccae3dddb701f54aaa6c68e36adbf.
+// Written against that file with the SHA-256 e613e7c0fb6ffa98b174d879e49e9624f032b20bacd3572f37624c7c18f2c377.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -3207,7 +3207,7 @@ Socket.prototype._writeGeneric = function _writeGeneric(
   if (this.secureConnecting) this[kPreHandshakeWrite] = true;
   const status = socket.$write(chunk, encoding);
   if (status === false) {
-    this[kWriteReq] = { writeHandle: socket, writeCallback: callback, writeFrame: AsyncContextFrame.current() };
+    this[kWriteReq] = { writeHandle: socket, writeCallback: callback, writeFrame: AsyncContextFrame.capture() };
     // Like in Node, a write that waits for the handshake puts the timeout off once.
     if (this.secureConnecting) this[kLastBytesSent] = -1;
     // A pending write holds the loop even on a handle whose FIN/pause/unref() dropped

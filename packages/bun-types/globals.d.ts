@@ -68,6 +68,10 @@ declare module "bun" {
         ? T
         : Otherwise
       : Otherwise;
+    type LibEmptyOrBunScheduler = LibDomHasScheduler extends true ? {} : Bun.BunScheduler;
+    type LibEmptyOrBunTaskController = LibDomHasScheduler extends true ? {} : Bun.BunTaskController;
+    type LibEmptyOrBunTaskSignal = LibDomHasScheduler extends true ? {} : Bun.BunTaskSignal;
+    type LibEmptyOrBunTaskPriorityChangeEvent = LibDomHasScheduler extends true ? {} : Bun.BunTaskPriorityChangeEvent;
 
     /**
      * bun-types takes every version of `@types/node`, and `node:url` has no `URLPattern` in the older
@@ -2069,6 +2073,84 @@ declare var FileReader: Bun.__internal.UseLibDomIfAvailable<
     readonly EMPTY: 0;
     readonly LOADING: 1;
     readonly DONE: 2;
+  }
+>;
+
+interface Scheduler extends Bun.__internal.LibEmptyOrBunScheduler {}
+/** The class of the global `scheduler`. `new Scheduler()` throws. */
+declare var Scheduler: Bun.__internal.UseLibDomSchedulerIfAvailable<
+  "Scheduler",
+  {
+    prototype: Scheduler;
+    new (): Scheduler;
+  }
+>;
+/**
+ * Queues tasks by priority, as in a browser: the
+ * [Prioritized Task Scheduling API](https://wicg.github.io/scheduling-apis/).
+ * Every thread has its own.
+ *
+ * The `scheduler` of `node:timers/promises` is another object.
+ *
+ * @example
+ * ```ts
+ * const report = scheduler.postTask(() => "report", { priority: "background" });
+ * const reply = scheduler.postTask(() => "reply", { priority: "user-blocking" });
+ * await Promise.race([report, reply]); // "reply"
+ * ```
+ */
+declare var scheduler: Bun.__internal.UseLibDomSchedulerIfAvailable<"scheduler", Scheduler>;
+
+interface TaskController extends Bun.__internal.LibEmptyOrBunTaskController {
+  // The `TaskController` of lib.dom.d.ts has the `signal` of `AbortController`, which is an `AbortSignal`.
+  readonly signal: TaskSignal;
+}
+/**
+ * Aborts the tasks that were queued with its `signal`, and changes their
+ * priority.
+ *
+ * @example
+ * ```ts
+ * const controller = new TaskController({ priority: "background" });
+ * const task = scheduler.postTask(() => "done", { signal: controller.signal });
+ * controller.setPriority("user-blocking");
+ * controller.abort(); // `task` rejects with an AbortError
+ * ```
+ */
+declare var TaskController: Bun.__internal.UseLibDomSchedulerIfAvailable<
+  "TaskController",
+  {
+    prototype: TaskController;
+    new (init?: Bun.TaskControllerInit): TaskController;
+  }
+>;
+
+interface TaskSignal extends Bun.__internal.LibEmptyOrBunTaskSignal {}
+/**
+ * An `AbortSignal` that also has a priority. A `TaskController` has one as its
+ * `signal`, and `TaskSignal.any()` creates one. `new TaskSignal()` throws.
+ */
+declare var TaskSignal: Bun.__internal.UseLibDomSchedulerIfAvailable<
+  "TaskSignal",
+  {
+    prototype: TaskSignal;
+    new (): TaskSignal;
+    /**
+     * Creates a `TaskSignal` that aborts as soon as one of `signals` aborts.
+     * Its priority is `init.priority`. If that is a `TaskSignal`, the
+     * priority of the new signal changes with it.
+     */
+    any(signals: AbortSignal[], init?: Bun.TaskSignalAnyInit): TaskSignal;
+  }
+>;
+
+interface TaskPriorityChangeEvent extends Bun.__internal.LibEmptyOrBunTaskPriorityChangeEvent {}
+/** The event that a `TaskSignal` fires when its priority changes. */
+declare var TaskPriorityChangeEvent: Bun.__internal.UseLibDomSchedulerIfAvailable<
+  "TaskPriorityChangeEvent",
+  {
+    prototype: TaskPriorityChangeEvent;
+    new (type: string, priorityChangeEventInitDict: Bun.TaskPriorityChangeEventInit): TaskPriorityChangeEvent;
   }
 >;
 

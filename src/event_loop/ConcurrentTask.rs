@@ -102,6 +102,7 @@ pub mod task_tag {
         S3HttpSimpleTask,
         S3RefusedRequest,
         S3UploadWriterCollected,  // NetworkSink (its `writer()` was collected before `end()`)
+        SchedulerPermit,          // bun_jsc: the one task of a VM that runs `scheduler` entries
         SendQueueDeferred,        // bun_runtime::ipc::SendQueue (close / after-close hop)
         ServerAllConnectionsClosedTask,
         HTTPServerDeinit,

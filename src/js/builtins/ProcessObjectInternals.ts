@@ -437,7 +437,11 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
     if (process._exiting) return;
     const hooked = tickInitHooks.length !== 0;
     const count = args.length | 0;
-    const frame: TickFrame = $getInternalField(asyncContext, 0);
+    let frame: TickFrame = $getInternalField(asyncContext, 0);
+    // Field 1 is set once a task of `scheduler` has had a state. A tick is no part of the task that queues it.
+    if ($getInternalField(asyncContext, 1) !== undefined && frame !== undefined) {
+      frame = require("internal/async_context_frame").capture();
+    }
     if (count > 3 || hooked) {
       const tock = { callback: cb, args: count !== 0 ? args : undefined, frame };
       if (hooked) {

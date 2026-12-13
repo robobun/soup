@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 89e3b93945d35393cd120e7d15a548fb21476a4e854a2ae515edefa5fecdff05.
+// Written against that file with the SHA-256 ddc9b0fe9fcd32f9c6f449255547905fbb6ce71ba69a31cd0933ace9e8cee263.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -108,6 +108,7 @@ class HTTPClientAsyncResource {
 // listener (data/end/error/close/drain/timeout) inside it.
 const kClientAsyncContext = Symbol("kClientAsyncContext");
 const runInFrame = require("internal/async_context_frame").run;
+const captureFrame = require("internal/async_context_frame").capture;
 
 function closeRequest(req: $Node.ClientRequest) {
   if (req[kClientAsyncContext] !== undefined) req[kClientAsyncContext] = undefined;
@@ -1118,7 +1119,7 @@ function emitFreeNT(req: $Node.ClientRequest) {
 function tickOnSocket(req: $Node.ClientRequest, socket: $Node.HttpClientSocket) {
   const parser: $Node.HTTPParser = parsers.alloc();
   req.socket = socket;
-  req[kClientAsyncContext] = $getInternalField($asyncContext, 0);
+  req[kClientAsyncContext] = captureFrame();
   const lenientFlags = calculateLenientFlags(req.httpValidation, req.insecureHTTPParser);
   parser.initialize(
     HTTPParser.RESPONSE,
@@ -1198,7 +1199,7 @@ ClientRequest.prototype.onSocket = function onSocket(
     // Capture the frame here, not just in tickOnSocket: onSocket runs in the
     // request's context, and an error in the window before onSocketNT would
     // otherwise run socketErrorListener with no frame and clear the context.
-    this[kClientAsyncContext] = $getInternalField($asyncContext, 0);
+    this[kClientAsyncContext] = captureFrame();
     socket.on("error", socketErrorListener);
   }
   process.nextTick(onSocketNT, this, socket, err);

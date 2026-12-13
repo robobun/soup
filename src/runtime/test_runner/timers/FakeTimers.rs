@@ -53,6 +53,22 @@ unsafe extern "C" {
     ) -> JSValue;
 }
 
+// SchedulerBinding.cpp
+unsafe extern "C" {
+    /// False, with nothing changed, until a `scheduler` task of the realm has had a state other than the default one.
+    /// `replaced_context` stays empty where the async context had no scheduling state.
+    safe fn Bun__Scheduler__leaveTask(
+        global: &JSGlobalObject,
+        replaced_context: &mut JSValue,
+        running_state: &mut JSValue,
+    ) -> bool;
+    safe fn Bun__Scheduler__reenterTask(
+        global: &JSGlobalObject,
+        replaced_context: JSValue,
+        running_state: JSValue,
+    );
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 #[repr(u8)]
 enum Api {
@@ -391,6 +407,31 @@ impl Firing {
 impl Drop for Firing {
     fn drop(&mut self) {
         timer_all().fake_timers.firing.update(|firing| firing - 1);
+    }
+}
+
+/// Around a callback that the clock runs. It is part of no `scheduler` task, whatever moves the clock:
+/// until this drops, the async context has no scheduling state and no task counts as the running one.
+struct OutsideSchedulerTask<'a> {
+    global: &'a JSGlobalObject,
+    replaced_context: JSValue,
+    running_state: JSValue,
+}
+
+impl<'a> OutsideSchedulerTask<'a> {
+    fn enter(global: &'a JSGlobalObject) -> Option<Self> {
+        let (mut replaced_context, mut running_state) = (JSValue::ZERO, JSValue::ZERO);
+        Bun__Scheduler__leaveTask(global, &mut replaced_context, &mut running_state).then(|| Self {
+            global,
+            replaced_context,
+            running_state,
+        })
+    }
+}
+
+impl Drop for OutsideSchedulerTask<'_> {
+    fn drop(&mut self) {
+        Bun__Scheduler__reenterTask(self.global, self.replaced_context, self.running_state);
     }
 }
 
@@ -955,6 +996,7 @@ impl FakeTimers {
         let _firing = Firing::begin();
         let vm = VirtualMachine::get();
         let mut thrown = JSValue::ZERO;
+        let _outside_task = OutsideSchedulerTask::enter(vm.global());
         // SAFETY: `timer` was just popped from our heap.
         unsafe {
             match tag {
@@ -989,7 +1031,10 @@ impl FakeTimers {
             ran += 1;
             let (callback, arguments) = (tick.callback.get(), tick.arguments.get());
             drop(tick);
-            let thrown = call_catching(global, callback, arguments);
+            let thrown = {
+                let _outside_task = OutsideSchedulerTask::enter(global);
+                call_catching(global, callback, arguments)
+            };
             if global.has_exception() {
                 return Err(Stop::Vm(JsError::Thrown));
             }

@@ -180,12 +180,20 @@ jest.useFakeTimers({ doNotFake: ["performance"] }); // performance.now() stays r
 | `requestAnimationFrame`, `cancelAnimationFrame`              | Yes, with a DOM           |
 | `setImmediate`, `clearImmediate`                             | With `vi` from `"vitest"` |
 | `nextTick`, `queueMicrotask`                                 | No                        |
+| `scheduler`                                                  | No. Not a `toFake` name   |
 
 Vitest and Jest fake `setImmediate` by default. So does `vi` imported from `"vitest"`. With `vi` and `jest` from `"bun:test"`, it stays real unless you list it in `toFake`, because tests written for `bun:test` may wait for one while fake timers are on. Bun only fakes `requestAnimationFrame` when a DOM library has defined it on `globalThis`.
 
 As in Vitest and Jest, a fake `setTimeout()` without a delay is due right away, so `advanceTimersByTime(0)` runs it without moving the clock. If it's set while a fake timer's callback is running, it's due 1 ms later.
 
-`AbortSignal.timeout()`, `Bun.sleep()` and `Bun.cron()` follow the fake clock when `setTimeout` is faked. With `vi` imported from `"vitest"`, `AbortSignal.timeout()` stays on the real clock, as in Vitest.
+`AbortSignal.timeout()`, `Bun.sleep()`, `Bun.cron()` and the `delay` of [`scheduler.postTask()`](/runtime/web-apis#task-scheduling) follow the fake clock when `setTimeout` is faked. With `vi` imported from `"vitest"`, `AbortSignal.timeout()` stays on the real clock, as in Vitest.
+
+Bun does not fake `scheduler.yield()` or a `scheduler.postTask()` without a `delay`. Their tasks run in the real event loop while the fake clock stands still.
+
+Code written for browsers can call `scheduler.yield()` where it exists and `setTimeout(resolve, 0)` elsewhere. Node.js has no global `scheduler`, so in Jest and Vitest that code sets a timer, and the fake clock runs it. In `bun test`, the code finds `scheduler.yield()` and sets no timer. `advanceTimersByTime()` and `runAllTimers()` do not resume the code, and `useRealTimers()` does not stop it. To make the code set its timer in `bun test` too, hide `scheduler` from that code:
+
+- Run `delete globalThis.scheduler` in a [preload](/test/configuration#preload-scripts). Every test file then runs without the global.
+- Call `vi.stubGlobal("scheduler", undefined)` before the code looks for `scheduler`. `vi.unstubAllGlobals()` brings Bun's `scheduler` back. The stub leaves the name `scheduler` on `globalThis`. For code that checks `"scheduler" in globalThis`, or that looks when its module loads, use the preload.
 
 ### Wait for real time while fake timers are on
 

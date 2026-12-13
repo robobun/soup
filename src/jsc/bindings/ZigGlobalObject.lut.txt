@@ -17,6 +17,7 @@
   queueMicrotask                  functionQueueMicrotask                               Function 1
   removeEventListener             Bun::Bindgen::Generated::GlobalScope::jsRemoveEventListener Function 2
   reportError                     functionReportError                                  Function 1
+  scheduler                       schedulerGlobal                                      CustomAccessor
   setImmediate                    createSetImmediateFunction                           PropertyCallback
   setInterval                     createSetIntervalFunction                            PropertyCallback
   setTimeout                      createSetTimeoutFunction                             PropertyCallback
@@ -80,7 +81,11 @@
   ReadableStreamBYOBRequest       ReadableStreamBYOBRequestConstructorCallback         DontEnum|PropertyCallback
   ReadableStreamDefaultController ReadableStreamDefaultControllerConstructorCallback   DontEnum|PropertyCallback
   ReadableStreamDefaultReader     ReadableStreamDefaultReaderConstructorCallback       DontEnum|PropertyCallback
+  Scheduler                       schedulerConstructor                                 DontEnum|CustomAccessor
   SubtleCrypto                    SubtleCryptoConstructorCallback                      PropertyCallback
+  TaskController                  taskControllerConstructor                            DontEnum|CustomAccessor
+  TaskPriorityChangeEvent         taskPriorityChangeEventConstructor                   DontEnum|CustomAccessor
+  TaskSignal                      taskSignalConstructor                                DontEnum|CustomAccessor
   TextDecoderStream               TextDecoderStreamConstructorCallback                 PropertyCallback
   TextEncoder                     Bun::Bindgen::Generated::TextEncoder::getTextEncoderConstructor PropertyCallback
   TextEncoderStream               TextEncoderStreamConstructorCallback                 PropertyCallback

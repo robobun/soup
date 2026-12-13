@@ -2142,7 +2142,7 @@ function createHook(arg0: unknown, arg1: unknown): Hook {
   // Node validates hook options in the TestHook constructor and snapshots them.
   validateTimeoutAndSignal(options);
   const { signal, timeout } = options;
-  return { fn, timeout, signal, frame: AsyncContextFrame.current(), result: undefined };
+  return { fn, timeout, signal, frame: AsyncContextFrame.capture(), result: undefined };
 }
 
 // -----------------------------------------------------------------------------
@@ -2179,7 +2179,7 @@ function startTrace(node: TestNode) {
 function publishTraceStart(channel: { withStoreScope(message: unknown): Disposable }, node: TestNode, trace: Trace) {
   runWithNode(node, () => {
     const scope = channel.withStoreScope(contextOf(node, trace));
-    trace.frame = AsyncContextFrame.current();
+    trace.frame = AsyncContextFrame.capture();
     scope[Symbol.dispose]();
   });
 }

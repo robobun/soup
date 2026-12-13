@@ -174,6 +174,7 @@ use crate::test_runner::bun_test::{BunTest, clone_active_strong};
 use crate::timer::{DateHeaderTimer, EventLoopDelayMonitor, ImmediateObject};
 use bun_jsc::AbortSignalTimeout;
 use bun_jsc::garbage_collection_controller::GarbageCollectionController;
+use bun_jsc::{SchedulerDelay, SchedulerPermit};
 
 // ════════════════════════════════════════════════════════════════════════════
 // Task dispatch
@@ -386,6 +387,12 @@ pub(crate) fn run_task(
         task_tag::DeadContextStopAgain => DeadContextStopAgain::run(vm),
         task_tag::DomContext => payload!(task, DomContextTask).run(global)?,
         task_tag::AbortSteps => payload!(task, AbortStepsTask).run(global)?,
+        task_tag::SchedulerPermit => in_features!(
+            [Scheduler],
+            (vm: &VirtualMachine = vm, global: &JSGlobalObject = global) -> JsResult<()> {
+                SchedulerPermit::run(vm, global)
+            }
+        )?,
         task_tag::GraphContextStopAndFree => {
             let context = payload!(task, GraphContextStopAndFree);
             // SAFETY: no borrow of a released context outlasts a tick.
@@ -718,7 +725,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 87,
+    task_tag::COUNT == 88,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1169,6 +1176,11 @@ pub(crate) unsafe fn fire_timer(
                 |c, _now, vm| WorkerRoomTimer::run(c, vm)
             )
         }
+        EventLoopTimerTag::SchedulerDelay => {
+            feature_timer_arm!([Scheduler], SchedulerDelay, timer, |c, _now, vm| {
+                SchedulerDelay::run(c, vm)
+            })
+        }
         EventLoopTimerTag::GcRepeating => {
             timer_arm!(
                 GarbageCollectionController,
@@ -1511,6 +1523,7 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::DeadContextStopAgain => release!(DeadContextStopAgain),
         task_tag::DomContext => release!(DomContextTask),
         task_tag::AbortSteps => release!(AbortStepsTask),
+        task_tag::SchedulerPermit => release_in!([Scheduler], SchedulerPermit),
         task_tag::GraphContextStopAndFree => release!(GraphContextStopAndFree),
         task_tag::HTTPServerDeinit => release_in!([Serve], HTTPServer),
         task_tag::HTTPSServerDeinit => release_in!([TlsSockets], HTTPSServer),

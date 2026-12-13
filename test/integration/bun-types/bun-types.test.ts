@@ -376,6 +376,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "S3Stat.bind.ts": "{ S3Stat: Class<Bun.S3Stats> }",
   "S3UploadStream.bind.ts": null,
   "SSLConfig.bind.ts": null,
+  "Scheduler.bind.ts": null,
   "ScopeFunctions.bind.ts": null,
   "SecureContext.bind.ts": null,
   "SemverObject.bind.ts": "typeof Bun.semver",
@@ -1189,6 +1190,75 @@ describe("@types/bun integration test", () => {
 
       await using proc = Bun.spawn({
         cmd: [bunExe(), join(BASE_FIXTURE_DIR, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
+        env: bunEnv,
+        cwd: checkDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      expect(stderr.trim()).toBe("");
+      expect(stdout.trim()).toBe("");
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  // lib.dom.d.ts declares `scheduler`, `Scheduler`, `TaskController`, `TaskSignal`,
+  // `TaskPriorityChangeEvent` and `URLPattern` since TypeScript 6.0. With an older
+  // lib.dom.d.ts only bun-types declares them, and a declaration that takes its
+  // type from the global object would take it from itself. The global is then
+  // `any`, which only the last six checks refuse. TypeScript 5.9 is the compiler
+  // written in JavaScript: a debug build needs half a minute for it, so this
+  // runs on release builds only.
+  describe("Prioritized Task Scheduling with the lib.dom.d.ts of TypeScript 5.9", () => {
+    test.skipIf(isDebug)("bun-types declares the API, and URLPattern keeps its type", async () => {
+      const checkDir = join(TEMP_DIR, "typescript-5-9-dom-check");
+      const tsconfig = structuredClone(sourceTsconfig);
+      tsconfig.include = ["index.ts"];
+      tsconfig.compilerOptions.lib = ["ESNext", "DOM"];
+      await mkdir(checkDir, { recursive: true });
+      await makeTree(checkDir, {
+        "package.json": JSON.stringify({ name: "typescript-5-9-dom-check", private: true }),
+        "tsconfig.json": JSON.stringify(tsconfig, null, 2),
+        "index.ts": `const controller = new TaskController({ priority: "background" });
+           controller.signal.priority satisfies Bun.TaskPriority;
+           scheduler.postTask(() => 1) satisfies Promise<number>;
+           scheduler instanceof Scheduler;
+           TaskSignal.any([controller.signal], { priority: controller.signal }).onprioritychange = event => {
+             event.previousPriority satisfies Bun.TaskPriority;
+           };
+           new TaskPriorityChangeEvent("prioritychange", { previousPriority: "background" }) satisfies Event;
+           new URLPattern({ pathname: "/:id" }).test("http://localhost/1") satisfies boolean;
+           // @ts-expect-error scheduler is not any
+           scheduler satisfies number;
+           // @ts-expect-error Scheduler is not any
+           Scheduler satisfies number;
+           // @ts-expect-error TaskController is not any
+           TaskController satisfies number;
+           // @ts-expect-error TaskSignal is not any
+           TaskSignal satisfies number;
+           // @ts-expect-error TaskPriorityChangeEvent is not any
+           TaskPriorityChangeEvent satisfies number;
+           // @ts-expect-error URLPattern is not any
+           URLPattern satisfies number;`,
+      });
+      await $`cd ${checkDir} && bun add typescript@5.9 @types/node`.quiet();
+      await cp(join(BASE_FIXTURE_DIR, "node_modules", "bun-types"), join(checkDir, "node_modules", "bun-types"), {
+        recursive: true,
+      });
+      await cp(
+        join(BASE_FIXTURE_DIR, "node_modules", "@types", "bun"),
+        join(checkDir, "node_modules", "@types", "bun"),
+        { recursive: true },
+      );
+
+      // Guard against resolution drift silently checking a lib.dom.d.ts that declares the API.
+      const typescriptPkg = await Bun.file(join(checkDir, "node_modules", "typescript", "package.json")).json();
+      expect(typescriptPkg.version).toStartWith("5.9.");
+
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), join(checkDir, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
         env: bunEnv,
         cwd: checkDir,
         stdout: "pipe",

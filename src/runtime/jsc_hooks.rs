@@ -979,6 +979,24 @@ fn abort_signal_timeout_clock() -> timer::Clock {
     })
 }
 
+/// For the `delay` of `scheduler.postTask()`, which no function that fake timers replace arms.
+fn set_timeout_clock() -> (timer::Clock, bun_core::Timespec) {
+    match try_timer_all() {
+        Some(all) if all.fake_timers.set_timeout_clock() == timer::Clock::Fake => {
+            (timer::Clock::Fake, all.fake_timers.now())
+        }
+        _ => (
+            timer::Clock::Real,
+            bun_core::Timespec::now(bun_core::TimespecMockMode::ForceRealTime),
+        ),
+    }
+}
+
+/// See [`VirtualMachine::timer_hold`].
+fn timer_hold(vm: &VirtualMachine, delta: i32) {
+    timer_all_of(vm).increment_timer_ref(delta, vm.uws_loop());
+}
+
 fn timers_left() -> TimersLeft {
     let Some(all) = try_timer_all() else {
         return TimersLeft::default();
@@ -1262,6 +1280,8 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     timer_insert,
     timer_min_delay_ms,
     abort_signal_timeout_clock,
+    set_timeout_clock,
+    timer_hold,
     timers_left,
     ssl_ctx_cache_get_or_create,
     has_blob_url,

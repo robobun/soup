@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/process/tick_ring.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ff33ee4be597b763fd45e64008abd87f498378dcb95b2769f1b16989cb9be372.
+// Written against that file with the SHA-256 fd26a8fb37e1cf2323809bbc434759e9d80bb2e1c7dce22f885422c572a70d26.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // The ticks that wait are in a ring of nodes, from `ring.read` up to `ring.write`, which is always free.
@@ -151,7 +151,13 @@ function queueTickInFront(callback: TickCallback, count: number, first: unknown,
   }
   ring.beforeRead = before;
   free.callback = callback;
-  free.frame = $getInternalField(asyncContext, 0);
+  let frame: Frame = $getInternalField(asyncContext, 0);
+  // As in nextTick: without the scheduling state of a task.
+  if ($getInternalField(asyncContext, 1) !== undefined && frame !== undefined) {
+    ("unlikely");
+    frame = require("internal/async_context_frame").capture();
+  }
+  free.frame = frame;
   free.count = count;
   free.first = first;
   free.second = second;

@@ -2595,6 +2595,10 @@ pub struct RuntimeHooks {
     pub timer_min_delay_ms: fn() -> u32,
     /// `FakeTimers::abort_signal_timeout_clock()` of the calling thread's VM.
     pub abort_signal_timeout_clock: fn() -> bun_event_loop::EventLoopTimer::Clock,
+    /// `FakeTimers::set_timeout_clock()` of the calling thread's VM, and what that clock reads.
+    pub set_timeout_clock: fn() -> (bun_event_loop::EventLoopTimer::Clock, bun_core::Timespec),
+    /// `Timer::All::increment_timer_ref`: `delta` more of the timers that keep the event loop of `vm` alive.
+    pub timer_hold: fn(vm: &VirtualMachine, delta: i32),
     /// Reads the calling thread's `Timer::All`; see `timer_insert`.
     pub timers_left: fn() -> TimersLeft,
     /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — per-VM
@@ -2749,6 +2753,22 @@ impl VirtualMachine {
     #[inline]
     pub fn abort_signal_timeout_clock() -> bun_event_loop::EventLoopTimer::Clock {
         (runtime_hooks().abort_signal_timeout_clock)()
+    }
+
+    /// The clock that a `setTimeout()` armed now runs on, for a timer that script arms through no function fake timers replace.
+    /// With what that clock reads: `Timespec::now(AllowMockedTime)` is wrong once a fake clock is past 2^63 ns.
+    #[inline]
+    pub fn set_timeout_clock() -> (bun_event_loop::EventLoopTimer::Clock, bun_core::Timespec) {
+        let hooks = runtime_hooks();
+        (hooks.set_timeout_clock)()
+    }
+
+    /// Counts `delta` more of the timers that keep the event loop alive, as a `setTimeout()` that is not unref'd counts.
+    /// Fake timers know this count: a timer that only the fake clock fires is no work left.
+    #[inline]
+    pub fn timer_hold(&self, delta: i32) {
+        let hooks = runtime_hooks();
+        (hooks.timer_hold)(self, delta)
     }
 }
 
@@ -4335,6 +4355,9 @@ impl VirtualMachine {
         // What failed while the reload waited for `dispose()` callbacks counts too.
         let cancel = self.take_hot_run_failure().max(failed_before_dispose);
         (runtime_hooks().end_hot_run_timers)(self, cancel);
+        if let Some(queue) = crate::scheduler::SchedulerQueue::get_if_created(self) {
+            queue.end_hot_run(cancel);
+        }
         self.hot_reload_counter.update(|n| n + 1);
         // The first load has yet to start.
         if (self.debugger.get()).is_some_and(|it| it.must_block_until_connected.get()) {

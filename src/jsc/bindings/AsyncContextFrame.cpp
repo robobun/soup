@@ -3,6 +3,7 @@
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
 #include "ModuleGraph.h"
+#include "SchedulerBinding.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 
 #if ASSERT_ENABLED
@@ -38,7 +39,8 @@ JSC::Structure* AsyncContextFrame::createStructure(JSC::VM& vm, JSC::JSGlobalObj
 
 JSValue AsyncContextFrame::withAsyncContextIfNeeded(JSGlobalObject* globalObject, JSValue callback)
 {
-    JSValue context = globalObject->m_asyncContextData.get()->getInternalField(0);
+    auto* asyncContextData = globalObject->m_asyncContextData.get();
+    JSValue context = asyncContextData->getInternalField(0);
 
     // If there is no async context, do not snapshot the callback.
     if (context.isUndefined()) {
@@ -48,6 +50,14 @@ JSValue AsyncContextFrame::withAsyncContextIfNeeded(JSGlobalObject* globalObject
     // If already wrapped in an AsyncContextFrame, return as-is to avoid double-wrapping.
     if (dynamicDowncast<AsyncContextFrame>(callback)) {
         return callback;
+    }
+
+    // The callback does not continue a task of `scheduler`: its context has no scheduling state (SchedulerBinding.h).
+    // With nothing else in the context, it is stored as it is outside of a task.
+    if (JSValue stateStorage = asyncContextData->getInternalField(1); !stateStorage.isUndefined()) [[unlikely]] {
+        context = Bun::asyncContextWithoutFrameOf(globalObject, context, stateStorage);
+        if (context.isUndefined())
+            return callback;
     }
 
     // Construct a low-overhead wrapper
@@ -65,7 +75,7 @@ JSValue AsyncContextFrame::withGraphContextIfNeeded(JSGlobalObject* globalObject
     JSObject* graphFrame = Bun::currentModuleGraphFrame(zigGlobalObject);
     if (!graphFrame || dynamicDowncast<AsyncContextFrame>(callback))
         return callback;
-    return AsyncContextFrame::create(JSC::getVM(globalObject), zigGlobalObject->AsyncContextFrameStructure(), callback, graphFrame);
+    return AsyncContextFrame::create(JSC::getVM(globalObject), zigGlobalObject->AsyncContextFrameStructure(), callback, Bun::asyncContextWithoutSchedulingState(zigGlobalObject, graphFrame));
 }
 
 static void setCurrentAsyncContext(JSGlobalObject* globalObject, JSValue asyncContext)
@@ -153,7 +163,8 @@ extern "C" JSC::EncodedJSValue AsyncContextFrame__withAsyncContextIfNeeded(JSGlo
 
 extern "C" JSC::EncodedJSValue AsyncContextFrame__withAsyncContext(JSGlobalObject* globalObject, JSC::EncodedJSValue callback)
 {
-    return JSValue::encode(AsyncContextFrame::create(globalObject, JSValue::decode(callback), globalObject->m_asyncContextData.get()->getInternalField(0)));
+    JSValue context = Bun::asyncContextWithoutSchedulingState(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0));
+    return JSValue::encode(AsyncContextFrame::create(globalObject, JSValue::decode(callback), context));
 }
 
 extern "C" JSC::EncodedJSValue AsyncContextFrame__withGraphContextIfNeeded(JSGlobalObject* globalObject, JSC::EncodedJSValue callback)

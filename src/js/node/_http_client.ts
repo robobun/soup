@@ -103,6 +103,7 @@ class HTTPClientAsyncResource {
 // listener (data/end/error/close/drain/timeout) inside it.
 const kClientAsyncContext = Symbol("kClientAsyncContext");
 const runInFrame = require("internal/async_context_frame").run;
+const captureFrame = require("internal/async_context_frame").capture;
 
 function closeRequest(req) {
   if (req[kClientAsyncContext] !== undefined) req[kClientAsyncContext] = undefined;
@@ -999,7 +1000,7 @@ function emitFreeNT(req) {
 function tickOnSocket(req, socket) {
   const parser = parsers.alloc();
   req.socket = socket;
-  req[kClientAsyncContext] = $getInternalField($asyncContext, 0);
+  req[kClientAsyncContext] = captureFrame();
   const lenientFlags = calculateLenientFlags(req.httpValidation, req.insecureHTTPParser);
   parser.initialize(
     HTTPParser.RESPONSE,
@@ -1075,7 +1076,7 @@ ClientRequest.prototype.onSocket = function onSocket(socket, err) {
     // Capture the frame here, not just in tickOnSocket: onSocket runs in the
     // request's context, and an error in the window before onSocketNT would
     // otherwise run socketErrorListener with no frame and clear the context.
-    this[kClientAsyncContext] = $getInternalField($asyncContext, 0);
+    this[kClientAsyncContext] = captureFrame();
     socket.on("error", socketErrorListener);
   }
   process.nextTick(onSocketNT, this, socket, err);

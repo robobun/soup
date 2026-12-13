@@ -46,8 +46,13 @@ function bindAsyncResource(fn, type) {
 // True when an AsyncLocalStorage context is active (node's
 // AsyncContextFrame.current()) or createHook() hooks are enabled: eos() then
 // binds an AsyncResource so hooks see STREAM_END_OF_STREAM events.
+// The scheduling state of a `scheduler` task is no such context: an AsyncResource does not keep it.
 function hasAsyncContext() {
-  if ($getInternalField($asyncContext, 0) !== undefined) return true;
+  const kept =
+    $getInternalField($asyncContext, 1) === undefined
+      ? $getInternalField($asyncContext, 0)
+      : require("internal/async_context_frame").capture();
+  if (kept !== undefined) return true;
   enabledHooksExist ??= require("internal/async_hooks").enabledHooksExist;
   return enabledHooksExist();
 }

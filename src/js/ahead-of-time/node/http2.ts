@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 69143e8202e60e2659cf6005f2aa9eb646864affed9c5911455ae728050aa374.
+// Written against that file with the SHA-256 1900e4d87e9c5dcf37593c4cf8b9b726fb202272d78a52e711e42ced5834f4d0.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -377,6 +377,7 @@ const bunHTTP2SessionTeardownFrame = Symbol("::bunhttp2sessionteardownframe::");
 // undefined (the root context), so "no teardown in progress" needs its own value.
 const kNoSessionTeardown = Symbol("::bunhttp2noteardown::");
 const runInFrame = require("internal/async_context_frame").run;
+const captureFrame = require("internal/async_context_frame").capture;
 const moduleGraphOfFrame = require("internal/async_context_frame").graphOf;
 
 const ReflectGetPrototypeOf = Reflect.getPrototypeOf;
@@ -1916,7 +1917,7 @@ abstract class Http2Session extends EventEmitter {
   [bunHTTP2OriginSet]: Set<string> | undefined = undefined;
   // Session-level frame (Node's Http2Session AsyncWrap): destroy()'s emits
   // run inside it so 'close' doesn't inherit the last stream's frame.
-  [bunHTTP2AsyncContextFrame] = $getInternalField($asyncContext, 0);
+  [bunHTTP2AsyncContextFrame] = captureFrame();
   // process.nextTick or setImmediate.
   [kDeferWriteCallback]: (callback: $Node.ErrorCallback) => unknown = setImmediate;
   [kTransportClosed] = false;
@@ -1966,7 +1967,7 @@ function submitSettings(self, parser, pending: Array<PendingSettings | null>, se
   const socket = self[bunHTTP2Socket];
   // While the socket connects, node submits from a 'connect' listener, so the ACK runs in that event's context.
   const connecting = socket?.connecting || socket?.secureConnecting;
-  const frame = connecting ? self[bunHTTP2AsyncContextFrame] : $getInternalField($asyncContext, 0);
+  const frame = connecting ? self[bunHTTP2AsyncContextFrame] : captureFrame();
   const entry: PendingSettings = [callback || undefined, Date.now(), frame];
   parser.settings(settings, pending, entry);
   // Node schedules a write for every settings() call. A late frame could miss a session that closes at the next response.
@@ -2479,7 +2480,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
   // Read only by withStreamFrame; user-initiated emit() is untouched. The raw
   // frame is snapshotted directly so session.request() does not flip on
   // async-context tracking when no AsyncLocalStorage is in use.
-  [bunHTTP2AsyncContextFrame] = $getInternalField($asyncContext, 0);
+  [bunHTTP2AsyncContextFrame] = captureFrame();
 
   rstCode: number = 0;
   timeout: number | undefined = undefined;

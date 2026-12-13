@@ -147,7 +147,13 @@ function queueTickInFront(callback: TickCallback, count: number, first: unknown,
   }
   ring.beforeRead = before;
   free.callback = callback;
-  free.frame = $getInternalField(asyncContext, 0);
+  let frame: Frame = $getInternalField(asyncContext, 0);
+  // As in nextTick: without the scheduling state of a task.
+  if ($getInternalField(asyncContext, 1) !== undefined && frame !== undefined) {
+    ("unlikely");
+    frame = require("internal/async_context_frame").capture();
+  }
+  free.frame = frame;
   free.count = count;
   free.first = first;
   free.second = second;

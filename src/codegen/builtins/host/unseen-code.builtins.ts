@@ -290,6 +290,8 @@ const nativeFiles = [
   "NodeValidator.cpp",
   "Path.cpp",
   "ProcessBindingTTYWrap.cpp",
+  "Scheduler.bind.ts",
+  "SchedulerBinding.cpp",
   "StructuredClone.bind.ts",
   "TestEnvironment.cpp",
   "Undici.cpp",

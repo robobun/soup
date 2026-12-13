@@ -243,6 +243,17 @@ describe("vi.stubGlobal", () => {
     }
   });
 
+  // `scheduler` is a getter in the table of the global object, and loads its module when it is read.
+  test("a getter of Bun's is that getter again after unstubAllGlobals", () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, "scheduler");
+    vi.stubGlobal("scheduler", "stub");
+    expect(Object.getOwnPropertyDescriptor(globalThis, "scheduler")).toEqual({ value: "stub", ...stubbed });
+    expect<unknown>(scheduler).toBe("stub");
+    vi.unstubAllGlobals();
+    expect(Object.getOwnPropertyDescriptor(globalThis, "scheduler")).toEqual(original);
+    expect(scheduler).toBeInstanceOf(Scheduler);
+  });
+
   test("restoring does not read Object.prototype", () => {
     try {
       vi.stubGlobal("fetch", "stub");

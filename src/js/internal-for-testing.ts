@@ -108,6 +108,7 @@ const shellLex = $bindgen("shell_body.bind.ts", "shellLex");
 const shellParse = $bindgen("shell_body.bind.ts", "shellParse");
 
 export const sslCtxLiveCount = $bindgen("SecureContext.bind.ts", "liveCount");
+export const schedulerEntryLiveCount = $bindgen("Scheduler.bind.ts", "liveCount");
 
 export const napiThreadsafeFunctionLiveCount = $bindgen("napi_body.bind.ts", "threadsafeFunctionLiveCount");
 

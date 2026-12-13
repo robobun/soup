@@ -963,8 +963,12 @@ export default b.declarations(
     locked: { holder: "process.release", names: ["name"] },
   }),
   b.hostObject(featuresCell, { otherNames: [b.bool, b.string] }),
-  // `$asyncContext`: its field holds the frame of AsyncLocalStorage that is current, undefined from the start.
-  b.hostObject(asyncContextCell, { prototype: null, internalFields: { 0: [b.inspectedByHost] } }),
+  // `$asyncContext`: field 0 holds the frame of AsyncLocalStorage that is current, undefined from the start. Field 1 holds the storage of
+  // scheduling states once src/js/internal/scheduler.ts has put it in: native code compares the storage of a frame with it.
+  b.hostObject(asyncContextCell, {
+    prototype: null,
+    internalFields: { 0: [b.inspectedByHost], 1: [b.inspectedByHost] },
+  }),
   b.hostObject(nextTickQueueCell, {
     prototype: null,
     internalFields: { 2: [b.calledByHost({ times: "Repeatedly", this: b.undefined, args: [], result: b.dropped })] },

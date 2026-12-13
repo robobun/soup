@@ -150,6 +150,17 @@ export default b.declarations(
     ...nativeBindings("Cpp", "FileReaderBinding.cpp", "createFileReaderBinding"),
   ),
   extendAll(["Events"], "ProgressEvent"),
+  // src/js/internal/scheduler.ts: the queue of tasks, and the signals and the event that its classes are built on.
+  extendAll(
+    ["Scheduler", ...abortSignalFeatures],
+    "scheduler",
+    "Scheduler",
+    "TaskController",
+    "TaskPriorityChangeEvent",
+    "TaskSignal",
+    ...nativeBindings("Bindgen", "Scheduler.bind.ts", "enqueue", "setPriority"),
+    ...nativeBindings("Cpp", "SchedulerBinding.cpp", "createSchedulerBinding"),
+  ),
   extendAll(abortSignalFeatures, "AbortSignal", "AbortController"),
   extendAll(["Headers"], "Headers"),
   extendAll(["FormData", "Bodies"], "FormData"),
@@ -242,4 +253,5 @@ export default b.declarations(
     ...nativeBindings("Bindgen", "StructuredClone.bind.ts", "structuredCloneAdvanced"),
   ),
   extendAll(["InternalForTesting", "WebStreams"], ...nativeBindings("Bindgen", "ByteStream.bind.ts", "cancelOnDrain")),
+  extendAll(["InternalForTesting", "Scheduler"], ...nativeBindings("Bindgen", "Scheduler.bind.ts", "liveCount")),
 );

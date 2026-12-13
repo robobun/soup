@@ -363,7 +363,7 @@ Agent.prototype.createSocket = function createSocket(req, options, cb) {
   // its requester's: a proxy tunnel answers from the proxy connection's callbacks, which run as
   // the owner. When that is another Bun.ModuleGraph's context than the requester's (or the host's),
   // what follows runs in the requester's frame; otherwise wherever the answer came in, as in node.
-  const requesterFrame = AsyncContextFrame.current();
+  const requesterFrame = AsyncContextFrame.capture();
   const requesterGraph = AsyncContextFrame.currentGraph();
   const oncreate = once((err, s) =>
     requesterGraph === AsyncContextFrame.currentGraph()

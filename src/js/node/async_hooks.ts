@@ -67,6 +67,8 @@ function assertValidFrame(frame: unknown): boolean {
     // A Bun.ModuleGraph's context is a frame whose storage is the graph, and a module mock's
     // factory runs in one whose storage is the mock: made in ModuleGraph.cpp (null prototype),
     // or a copy of one made here. BundlerPlugin.ts makes one like them for each request.
+    // internal/scheduler.ts makes the frame of a scheduling state the same way, and
+    // internal/async_context_frame.ts the copies that leave that frame out.
     $assert(
       f instanceof Frame || Object.getPrototypeOf(f) === null,
       "AsyncContextData must be a Frame chain or undefined, got",
@@ -74,7 +76,7 @@ function assertValidFrame(frame: unknown): boolean {
     );
     $assert(
       $isObject((f as Frame).storage),
-      "Frame.storage must be an AsyncLocalStorage, a ModuleGraph, a module mock, a bundler plugin's requests, or (leaving a graph's context) the global object",
+      "Frame.storage must be an AsyncLocalStorage, a ModuleGraph, a module mock, a bundler plugin's requests, the storage of scheduling states, or (leaving a graph's context) the global object",
     );
     $assert((f as Frame).masked === undefined || $isJSArray((f as Frame).masked), "Frame.masked must be an array");
     $assert(n < 10000, "AsyncContextData chain is unreasonably long (cycle?)");
@@ -99,6 +101,12 @@ let frameMutations = 0;
 function get(): Frame | undefined {
   $debug("get", debugFormatContextValue($getInternalField(asyncContext, 0)));
   return $getInternalField(asyncContext, 0);
+}
+
+// What a snapshot and an AsyncResource keep for later: get() without the scheduling state of a `scheduler` task.
+// Field 1 is set once a task has had one.
+function capture(): Frame | undefined {
+  return $getInternalField($asyncContext, 1) === undefined ? get() : require("internal/async_context_frame").capture();
 }
 
 // Until a frame is put in place for the first time, every context that a job could capture is undefined, and the engine captures and restores nothing.
@@ -262,7 +270,7 @@ class AsyncLocalStorage<T = any> {
   }
 
   static snapshot() {
-    var context = get();
+    var context = capture();
     return <R extends unknown>(fn: (...args: any[]) => R, ...args: unknown[]): R => {
       var prev = get();
       set(context);
@@ -406,7 +414,7 @@ class AsyncResource {
 
     if (!IS_COMPILED_AHEAD_OF_TIME) setAsyncHooksEnabled(true);
     this.type = type;
-    this.#snapshot = get();
+    this.#snapshot = capture();
     this.#triggerAsyncId = triggerAsyncId;
   }
 
