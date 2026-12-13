@@ -191,9 +191,65 @@ pub(crate) fn html<'a>(
 ) -> JsResult<Box<[u8]>> {
     reject_oversized_buffer(cx.global(), input.to_js())?;
     let input = input.get_or_copy_if_buffer(&cx.heap)?;
+    let input = document(&input, options.and_then(|it| it.frontmatter));
     let input_len = input.len();
-    md::render_to_html_with_options(&input, parser_options!(options))
+    md::render_to_html_with_options(input, parser_options!(options))
         .map_err(|err| parser_err_to_js(cx.global(), err, input_len))
+}
+
+/// `Bun.markdown.frontmatter(text)`: `{ data, content }`. `data` is the front matter that `text` starts with, as
+/// `Bun.YAML.parse` or `Bun.TOML.parse` reads it, and `content` is the document behind it.
+pub(crate) fn frontmatter<'a>(cx: &mut JsScope<'a>, input: JsBytes<'a>) -> JsResult<JSValue> {
+    use md::front_matter::Language;
+    // SAFETY: a string of a copy of the bytes is made, which runs no JavaScript.
+    let global = unsafe { cx.heap.global() };
+    let text = input.get_or_copy_if_buffer(&cx.heap)?;
+    let found = md::front_matter::find(&text);
+    let behind = found.as_ref().map_or(0, |found| found.end);
+    let content = bun_string_jsc::create_utf8_for_js(global, &text[behind..])?;
+    // The block is copied out of `text`, which `cx` cannot lend while it runs JavaScript: a key of YAML that is not
+    // a string is converted by it.
+    let block = found.map(|found| (found.language, text[found.value].to_vec()));
+    let data =
+        match block {
+            None => JSValue::create_empty_object(global, 0),
+            Some((language, block)) => {
+                let parsed = match language {
+                    Language::Yaml => super::yaml_object::parse_bytes(cx, &block)?,
+                    Language::Toml => super::toml_object::parse_bytes(&cx.heap, &block)?,
+                };
+                let global = cx.global();
+                if parsed.is_null() {
+                    // Nothing but comments and blank lines.
+                    JSValue::create_empty_object(global, 0)
+                } else if parsed.is_object() && !parsed.is_array() {
+                    parsed
+                } else {
+                    // A sequence or a scalar of YAML. A document of TOML is a table.
+                    return Err(global.throw_value(global.create_syntax_error_instance(
+                        format_args!("Front matter must be a mapping of keys to values"),
+                    )));
+                }
+            }
+        };
+    let result = JSValue::create_object2(
+        cx.global(),
+        &bun_core::EncodedSlice::latin1(b"data"),
+        &bun_core::EncodedSlice::latin1(b"content"),
+        data,
+        content,
+    );
+    data.ensure_still_alive();
+    content.ensure_still_alive();
+    result
+}
+
+/// `input`, without the front matter that it starts with if `frontmatter: true` is among the options.
+fn document(input: &[u8], frontmatter: Option<bool>) -> &[u8] {
+    match frontmatter {
+        Some(true) => md::front_matter::content(input),
+        _ => input,
+    }
 }
 
 /// `Bun.markdown.render(text, callbacks, options?)` — render markdown with custom callbacks.
@@ -221,7 +277,7 @@ pub(crate) fn render<'a>(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     };
 
-    let input = buffer.slice();
+    let input = document(buffer.slice(), options.and_then(|it| it.frontmatter));
 
     let options = parser_options!(options);
 
@@ -263,6 +319,7 @@ pub(crate) fn react<'a>(
             input.to_js(),
             components,
             parser_options!(options),
+            options.and_then(|it| it.frontmatter),
             marked_args,
             Some(react_version),
         )?;
@@ -285,6 +342,7 @@ fn render_ast(
     input_value: JSValue,
     components: Option<&ComponentOverrides<'_>>,
     options: md::Options,
+    frontmatter: Option<bool>,
     marked_args: &mut MarkedArgumentBuffer,
     react_version: Option<u8>,
 ) -> JsResult<JSValue> {
@@ -299,7 +357,7 @@ fn render_ast(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     };
 
-    let input = buffer.slice();
+    let input = document(buffer.slice(), frontmatter);
 
     let mut renderer = match ParseRenderer::init(
         global_this,

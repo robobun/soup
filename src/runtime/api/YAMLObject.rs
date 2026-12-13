@@ -1030,17 +1030,32 @@ pub(crate) fn parse<'a>(cx: &mut JsScope<'a>, input: JsBytes<'a>) -> JsResult<JS
         let global = unsafe { cx.heap.global() };
         let input = super::text_format_bytes(global, &cx.heap, input)?;
         let result = parse_to_values(global, &input, roots, &mut pending)?;
-        let global = cx.global();
-        for PendingProperty {
-            mapping,
-            key,
-            value,
-        } in pending
-        {
-            mapping.put_may_be_index(global, &key.to_bun_string(global)?, value)?;
-        }
+        put_pending(cx.global(), pending)?;
         Ok(result)
     })
+}
+
+/// [`parse`] of bytes that are no value's: the front matter of a Markdown document.
+pub(crate) fn parse_bytes(cx: &mut JsScope<'_>, input: &[u8]) -> JsResult<JSValue> {
+    MarkedArgumentBuffer::new(|roots| {
+        let mut pending = Vec::new();
+        let global = cx.global();
+        let result = parse_to_values(global, input, roots, &mut pending)?;
+        put_pending(global, pending)?;
+        Ok(result)
+    })
+}
+
+fn put_pending(global: &JSGlobalObject, pending: Vec<PendingProperty>) -> JsResult<()> {
+    for PendingProperty {
+        mapping,
+        key,
+        value,
+    } in pending
+    {
+        mapping.put_may_be_index(global, &key.to_bun_string(global)?, value)?;
+    }
+    Ok(())
 }
 
 /// A property that waits for the tree to be gone. Its key is a sequence or a mapping, or it comes after one that is.

@@ -2203,3 +2203,178 @@ test("a line does not look through the block quotes and list items that are open
   expect(Number(stdout)).toBeLessThan(15);
   expect(exitCode).toBe(0);
 }, 90_000);
+
+describe("front matter", () => {
+  const yamlDocument = `---
+title: "Hello World"
+tags: [bun, markdown]
+draft: false
+---
+
+# Heading
+
+Text.
+`;
+  const rendered = "<h1>Heading</h1>\n<p>Text.</p>\n";
+
+  test("frontmatter() returns a YAML block as the data, and what is behind it as the content", () => {
+    expect(Markdown.frontmatter(yamlDocument)).toEqual({
+      data: { title: "Hello World", tags: ["bun", "markdown"], draft: false },
+      content: "\n# Heading\n\nText.\n",
+    });
+  });
+
+  test("the content is a document for html()", () => {
+    const { data, content } = Markdown.frontmatter(yamlDocument);
+    expect(`<title>${data.title}</title>\n${Markdown.html(content)}`).toBe(`<title>Hello World</title>\n${rendered}`);
+  });
+
+  test("a document without front matter is its own content", () => {
+    for (const document of ["", "# Heading\n", "text\n---\ntitle: a\n---\n"]) {
+      expect(Markdown.frontmatter(document)).toEqual({ data: {}, content: document });
+    }
+  });
+
+  test("a block between +++ lines is TOML", () => {
+    const document = '+++\ntitle = "Hello"\nweight = 3\n\n[author]\nname = "Bun"\n+++\n# Heading\n';
+    expect(Markdown.frontmatter(document)).toEqual({
+      data: { title: "Hello", weight: 3, author: { name: "Bun" } },
+      content: "# Heading\n",
+    });
+  });
+
+  test("the first line can name the language", () => {
+    const expected = { data: { title: "a" }, content: "b\n" };
+    expect(Markdown.frontmatter('---toml\ntitle = "a"\n---\nb\n')).toEqual(expected);
+    expect(Markdown.frontmatter("--- yaml \ntitle: a\n---\nb\n")).toEqual(expected);
+    expect(Markdown.frontmatter("+++yaml\ntitle: a\n+++\nb\n")).toEqual(expected);
+  });
+
+  test("a block with no key is an empty object", () => {
+    expect(Markdown.frontmatter("---\n---\nb\n")).toEqual({ data: {}, content: "b\n" });
+    expect(Markdown.frontmatter("---\n# only a comment\n\n---\nb\n")).toEqual({ data: {}, content: "b\n" });
+    expect(Markdown.frontmatter("+++\n+++\nb\n")).toEqual({ data: {}, content: "b\n" });
+    expect(Markdown.frontmatter("---\n---")).toEqual({ data: {}, content: "" });
+  });
+
+  test("a line of three dots ends YAML, and not TOML", () => {
+    expect(Markdown.frontmatter("---\ntitle: a\n...\nb\n")).toEqual({ data: { title: "a" }, content: "b\n" });
+    const toml = '+++\ntitle = "a"\n...\nb\n';
+    expect(Markdown.frontmatter(toml)).toEqual({ data: {}, content: toml });
+  });
+
+  test("spaces and tabs can follow a delimiter", () => {
+    expect(Markdown.frontmatter("--- \t\ntitle: a\n---\t \nb\n")).toEqual({ data: { title: "a" }, content: "b\n" });
+  });
+
+  test("only the block that the document starts with is front matter", () => {
+    expect(Markdown.frontmatter("---\ntitle: a\n---\nb\n\n---\ntitle: c\n---\n")).toEqual({
+      data: { title: "a" },
+      content: "b\n\n---\ntitle: c\n---\n",
+    });
+  });
+
+  test.each([
+    ["a fourth dash", "----\ntitle: a\n----\n"],
+    ["text on the first line", "--- title\ntitle: a\n---\n"],
+    ["a language that is not YAML or TOML", "---js\nexports.title = 'a'\n---\n"],
+    ["a line in front of the block", "\n---\ntitle: a\n---\n"],
+    ["a space in front of the block", " ---\ntitle: a\n---\n"],
+    ["no closing line", "---\ntitle: a\n"],
+    ["a closing line that is indented", "---\ntitle: a\n ---\n"],
+    ["a closing line with text behind the delimiter", "---\ntitle: a\n--- b\n"],
+    ["a closing line of the other delimiter", "---\ntitle: a\n+++\n"],
+    ["one line", "---"],
+  ])("%s is not front matter", (_, document) => {
+    expect(Markdown.frontmatter(document)).toEqual({ data: {}, content: document });
+    expect(Markdown.html(document, { frontmatter: true })).toBe(Markdown.html(document));
+  });
+
+  test("lines can end with CRLF", () => {
+    expect(Markdown.frontmatter("---\r\ntitle: a\r\ntags:\r\n  - b\r\n---\r\n\r\n# Heading\r\n")).toEqual({
+      data: { title: "a", tags: ["b"] },
+      content: "\r\n# Heading\r\n",
+    });
+  });
+
+  test("a byte order mark can be in front of the block", () => {
+    expect(Markdown.frontmatter("\uFEFF---\ntitle: a\n---\nb\n")).toEqual({ data: { title: "a" }, content: "b\n" });
+    // Without a block the content is the input.
+    expect(Markdown.frontmatter("\uFEFFb\n")).toEqual({ data: {}, content: "\uFEFFb\n" });
+  });
+
+  test("the input can be a buffer", () => {
+    const expected = { data: { title: "héllo" }, content: "# Ünïcode\n" };
+    const bytes = new TextEncoder().encode("---\ntitle: héllo\n---\n# Ünïcode\n");
+    expect(Markdown.frontmatter(bytes)).toEqual(expected);
+    expect(Markdown.frontmatter(Buffer.from(bytes))).toEqual(expected);
+    expect(Markdown.frontmatter(bytes.buffer)).toEqual(expected);
+    expect(Markdown.html(Buffer.from(yamlDocument), { frontmatter: true })).toBe(rendered);
+  });
+
+  test("the values are those of Bun.YAML.parse and Bun.TOML.parse", () => {
+    const yaml = "date: 2026-12-13\ncount: 0x10\nnothing: ~\nnested:\n  list: [1, two, 3.5]\n";
+    expect(Markdown.frontmatter(`---\n${yaml}---\n`).data).toEqual(Bun.YAML.parse(yaml) as object);
+    const toml = 'date = 2026-12-13\ncount = 0x10\n[nested]\nlist = [1, "two", 3.5]\n';
+    expect(Markdown.frontmatter(`+++\n${toml}+++\n`).data).toEqual(Bun.TOML.parse(toml));
+  });
+
+  test("a key of YAML that is not a string is converted when the buffer is no longer read", () => {
+    const bytes = Buffer.from("---\n? [a, b]\n: 1\nlast: 2\n---\ncontent stays\n");
+    const join = Array.prototype.join;
+    let calls = 0;
+    Array.prototype.join = function (this: unknown[], ...args: [string?]) {
+      calls++;
+      bytes.fill(0x58);
+      return join.apply(this, args);
+    };
+    try {
+      expect(Markdown.frontmatter(bytes)).toEqual({ data: { "a,b": 1, last: 2 }, content: "content stays\n" });
+    } finally {
+      Array.prototype.join = join;
+    }
+    expect(calls).toBeGreaterThan(0);
+  });
+
+  test("YAML that is not a mapping is a SyntaxError", () => {
+    for (const block of ["- a\n- b\n", "just text\n", "42\n"]) {
+      expect(() => Markdown.frontmatter(`---\n${block}---\n`)).toThrow(
+        expect.objectContaining({ name: "SyntaxError", message: "Front matter must be a mapping of keys to values" }),
+      );
+    }
+  });
+
+  test("a block that does not parse is the SyntaxError of its parser", () => {
+    expect(() => Markdown.frontmatter("---\ntitle: [a\n---\n")).toThrow(
+      expect.objectContaining({ name: "SyntaxError", message: expect.stringMatching(/^YAML Parse error/) }),
+    );
+    expect(() => Markdown.frontmatter("+++\ntitle = \n+++\n")).toThrow(
+      expect.objectContaining({ name: "SyntaxError", message: expect.stringMatching(/^TOML Parse error/) }),
+    );
+  });
+
+  test("what is not a string or a buffer is a TypeError", () => {
+    for (const input of [undefined, null, 5, {}, Symbol("a")]) {
+      // @ts-expect-error
+      expect(() => Markdown.frontmatter(input)).toThrow(
+        expect.objectContaining({
+          name: "TypeError",
+          code: "ERR_INVALID_ARG_TYPE",
+          message: "Expected a string or buffer to read the front matter of",
+        }),
+      );
+    }
+  });
+
+  test("html() renders the block as Markdown without the option, and leaves it out with it", () => {
+    // CommonMark: a thematic break, and a line with a setext underline.
+    expect(Markdown.html("---\ntitle: a\n---\n\n# Heading\n")).toBe("<hr />\n<h2>title: a</h2>\n<h1>Heading</h1>\n");
+    expect(Markdown.html(yamlDocument, { frontmatter: false })).toBe(Markdown.html(yamlDocument));
+    expect(Markdown.html(yamlDocument, { frontmatter: true })).toBe(rendered);
+  });
+
+  test("html() leaves out a TOML block, and a block that would not parse", () => {
+    expect(Markdown.html('+++\ntitle = "a"\n+++\n# Heading\n\nText.\n', { frontmatter: true })).toBe(rendered);
+    expect(Markdown.html("---\n- not: [a mapping\n---\n# Heading\n\nText.\n", { frontmatter: true })).toBe(rendered);
+  });
+});

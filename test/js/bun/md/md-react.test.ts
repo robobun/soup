@@ -668,3 +668,22 @@ describe("Bun.markdown.react renderToString with component overrides", () => {
     expect(html).toBe('<h1 class="big">Title</h1><p>Paragraph</p>');
   });
 });
+
+describe("Bun.markdown.react with frontmatter: true", () => {
+  const types = (md: string, opts?: Bun.markdown.ReactOptions) =>
+    (Markdown.react(md, undefined, opts).props as { children: { type: string }[] }).children.map(el => el.type);
+
+  test("leaves the block out", () => {
+    const md = "---\ntitle: Hello\n---\n\n# Heading\n\nText.\n";
+    expect(types(md, { frontmatter: true })).toEqual(["h1", "p"]);
+    expect(types(md)).toEqual(["hr", "h2", "h1", "p"]);
+    expect(reactRender(md, undefined, { frontmatter: true })).toBe("<h1>Heading</h1><p>Text.</p>");
+  });
+
+  test("reads the language of a code block from behind the block", () => {
+    const md = "---\ntitle: Hello\n---\n```ts\nlet a = 1;\n```\n";
+    const [pre]: any[] = (Markdown.react(md, undefined, { frontmatter: true }).props as { children: any[] }).children;
+    expect(pre.type).toBe("pre");
+    expect(pre.props.language).toBe("ts");
+  });
+});

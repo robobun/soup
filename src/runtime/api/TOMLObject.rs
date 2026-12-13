@@ -12,7 +12,14 @@ pub(crate) fn parse<'a>(heap: &JsHeap<'a>, input: JsBytes<'a>) -> JsResult<JSVal
     // returns without reading `input` again.
     let global = unsafe { heap.global() };
     let input = super::text_format_bytes(global, heap, input)?;
-    super::with_text_format_source(global, &input, b"input.toml", |arena, log, source| {
+    parse_bytes(heap, &input)
+}
+
+/// [`parse`] of bytes that are no value's: the front matter of a Markdown document.
+pub(crate) fn parse_bytes(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
+    // SAFETY: as in `parse`.
+    let global = unsafe { heap.global() };
+    super::with_text_format_source(global, input, b"input.toml", |arena, log, source| {
         let root =
             match TOML::parse(source, log, arena, false) {
                 Ok(v) => v,

@@ -13,6 +13,8 @@ Bun includes a fast, built-in Markdown parser written in Rust. It supports GitHu
 - `Bun.markdown.render()` — render Markdown with custom callbacks for each element
 - `Bun.markdown.react()` — render Markdown to React JSX elements
 
+A fourth function, [`Bun.markdown.frontmatter()`](#bun-markdown-frontmatter), reads the YAML or TOML front matter that a document starts with.
+
 ---
 
 ## `Bun.markdown.html()`
@@ -59,6 +61,7 @@ All available options:
 | `tasklists`            | `true`  | GFM task lists (`- [x] item`)                               |
 | `autolinks`            | `false` | Enable autolinks — see [Autolinks](#autolinks)              |
 | `headings`             | `false` | Heading IDs and autolinks — see [Heading IDs](#heading-ids) |
+| `frontmatter`          | `false` | Leave out front matter (see [Front matter](#front-matter))  |
 | `hardSoftBreaks`       | `false` | Treat soft line breaks as hard breaks                       |
 | `wikiLinks`            | `false` | Enable `[[wiki links]]`                                     |
 | `underline`            | `false` | `__text__` renders as `<u>` instead of `<strong>`           |
@@ -96,6 +99,92 @@ Bun.markdown.html("## Hello World", { headings: true });
 // Enable only heading IDs (no autolink)
 Bun.markdown.html("## Hello World", { headings: { ids: true } });
 // '<h2 id="hello-world">Hello World</h2>\n'
+```
+
+#### Front matter
+
+Without this option, a front matter block is Markdown like the rest of the document, which CommonMark reads as a thematic break and a heading. Pass `frontmatter: true` to leave the block out:
+
+```ts
+const post = `---
+title: Hello
+---
+
+# Heading
+`;
+
+Bun.markdown.html(post);
+// "<hr />\n<h2>title: Hello</h2>\n<h1>Heading</h1>\n"
+
+Bun.markdown.html(post, { frontmatter: true });
+// "<h1>Heading</h1>\n"
+```
+
+The option does not parse the block. To read it, use [`Bun.markdown.frontmatter()`](#bun-markdown-frontmatter).
+
+---
+
+## `Bun.markdown.frontmatter()`
+
+Read the front matter of a document: the metadata at its start, between two `---` lines (YAML) or two `+++` lines (TOML).
+
+```ts
+const { data, content } = Bun.markdown.frontmatter(`---
+title: Hello World
+tags: [bun, markdown]
+draft: false
+---
+
+# Heading
+`);
+
+data; // { title: "Hello World", tags: ["bun", "markdown"], draft: false }
+content; // "\n# Heading\n"
+
+const html = Bun.markdown.html(content);
+// "<h1>Heading</h1>\n"
+```
+
+- `data` is the block as [`Bun.YAML.parse()`](/runtime/yaml) or [`Bun.TOML.parse()`](/runtime/toml) reads it. It is `{}` for a document without front matter and for a block without keys.
+- `content` is the document behind the block, starting after the line of the closing delimiter. For a document without front matter it is the whole input.
+
+The input is a string or a buffer, like the input of `Bun.markdown.html()`.
+
+### What counts as front matter
+
+The delimiters are the ones that Prettier and `bun fmt` recognize:
+
+- The block starts on the first line of the document. Only a byte order mark can come before it.
+- The opening line is `---` or `+++`. A block between `---` lines is YAML, and a block between `+++` lines is TOML. `yaml` or `toml` after the opening delimiter names the language, so `---toml` starts a TOML block that `---` ends.
+- The block ends at the next line that is the same delimiter. A line of `...` also ends a YAML block.
+- A delimiter is exactly three characters, and only spaces and tabs can follow it on its line. `----` is a thematic break.
+- A block without a closing line is not front matter, and neither is a block in another language, such as `---js`.
+
+```ts
+Bun.markdown.frontmatter(`+++
+title = "Hello"
+
+[author]
+name = "Bun"
++++
+# Heading
+`);
+// { data: { title: "Hello", author: { name: "Bun" } }, content: "# Heading\n" }
+
+Bun.markdown.frontmatter("# Only a heading\n");
+// { data: {}, content: "# Only a heading\n" }
+```
+
+### Errors
+
+A block that is not valid YAML or TOML throws the `SyntaxError` of its parser. A YAML block also has to be a mapping of keys to values: a list or a single value throws a `SyntaxError`.
+
+```ts
+try {
+  Bun.markdown.frontmatter("---\n- not\n- a mapping\n---\n");
+} catch (error) {
+  console.log(error.message); // "Front matter must be a mapping of keys to values"
+}
 ```
 
 ---

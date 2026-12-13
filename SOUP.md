@@ -16814,8 +16814,8 @@ container, without and with this commit (`--profile=release`, linux x64):
   instructions of the JS thread without the commit and 15,986 or 16,010 with it, from run to
   run. The 31 are the call. The settle path has one test of a field that is `None`.
 - Memory: `Request` is 120 bytes without and 128 with, which is one size class of mimalloc (a
-  `const` asserts it). `FetchTasklet` gets the 8 bytes of the pointer: it is 912 bytes in a
-  release build on linux x64, in the class of 1,024 bytes that it is in without them. (This
+  `const` asserts it). `FetchTasklet` gets the 8 bytes of the pointer: it is 904 bytes without
+  and 912 with in the release profile on linux x64, in the class of 1,024 bytes both ways. (This
   entry had it at 896 bytes without and with, by a `url_len` that was a `u32` and a `const` that
   asserted the size. Upstream's tasklet has changed since, and both are gone since the rebase
   of 2026-12-13.)
@@ -17257,6 +17257,138 @@ Files: `src/bunfig/bunfig.rs`, `src/options_types/context.rs` (`timeout_from_cli
 `docs/guides/test/timeout.mdx`, `docs/guides/test/migrate-from-jest.mdx`,
 `docs/lint/rules/bun-test/require-test-timeout.mdx`, `test/cli/bunfig-test-options.test.ts`,
 `test/cli/watch/watch.test.ts`, `test/cli/inspect/test-reporter.test.ts`.
+
+### 2026-12-13: `Bun.markdown.frontmatter()` and `frontmatter: true`, the YAML or TOML block that a Markdown document starts with
+
+A post of a blog, a page of documentation and the files that an agent reads for its skills, rules
+and commands are Markdown with a block of YAML in front of it. `Bun.markdown` did not know the
+block. `html()` rendered it as a thematic break and a heading, which is what CommonMark says of
+those lines (oven-sh/bun#26605), and to read it a program took `gray-matter` or `front-matter`
+from npm, and a YAML parser with it, next to the `Bun.YAML.parse()` that Bun has. Now:
+
+```ts
+const post = `---
+title: Hello World
+tags: [bun, markdown]
+---
+
+# Heading
+`;
+
+const { data, content } = Bun.markdown.frontmatter(post);
+data; // { title: "Hello World", tags: ["bun", "markdown"] }
+content; // "\n# Heading\n"
+
+Bun.markdown.html(content); // "<h1>Heading</h1>\n"
+Bun.markdown.html(post, { frontmatter: true }); // the same, with no call in between
+Bun.markdown.html(post); // as before: "<hr />\n<h2>title: Hello World\ntags: [bun, markdown]</h2>\n<h1>Heading</h1>\n"
+```
+
+The rules:
+
+- What front matter is. The block starts on the first line of the document, and only a byte
+  order mark can be in front of it. The first line is `---` for YAML or `+++` for TOML, and
+  `yaml` or `toml` behind the delimiter names the language, so `---toml` starts a block of TOML
+  that `---` ends. The block ends at the next line that is the same delimiter, and a line of
+  `...` also ends YAML. A delimiter is three characters with only spaces and tabs behind it:
+  `----` is a thematic break. These are the delimiters of Prettier and of `bun fmt`
+  (`src/format/front_matter.rs`), which keep a block in any language as it is. Here a block has
+  to be parsed, so a first line of `---js` or `---json` starts no front matter, and neither does
+  a block that no line ends.
+- `data` is what `Bun.YAML.parse()` or `Bun.TOML.parse()` returns for the block: a date of YAML
+  is a string, and a date of TOML is a `Temporal` value. It is `{}` for a document without front
+  matter and for a block without a key. YAML that is a sequence or one value throws a
+  `SyntaxError` ("Front matter must be a mapping of keys to values"), and a block that does not
+  parse throws the `SyntaxError` of its parser.
+- `content` is the document behind the line of the closing delimiter, with its line breaks as
+  they are. For a document without front matter it is the whole input.
+- `frontmatter: true` is an option of `html()`, `render()` and `react()`. It leaves the block
+  out and does not parse it, so a block that would not parse is left out too. The default is
+  `false`: a document that starts with a thematic break and a heading with a setext underline is
+  CommonMark, and `Bun.markdown` renders CommonMark as it did.
+- The input is a string or a buffer, as for `html()`.
+
+How it is built. `src/md/front_matter.rs` is one scan over the lines of the block, about 80
+lines with no allocation, and the parser of `src/md` is not changed. The renderers of `render()`
+and `react()` read the language of a code block from the source text at an offset of the
+parser, so the binding gives one slice, the document behind the block, to both. `frontmatter()`
+makes the string of `content` before it parses the block: a key of YAML that is not a string is
+converted by JavaScript (`Array.prototype.join` for `? [a, b]`), which can change or free a
+buffer that is the input. `Bun.YAML.parse()` got a range for that (`parse_within`). A call
+without the option costs one test of an `Option<bool>`. There is one new host function.
+
+What it is not:
+
+- `ansi()` has no such option. Its second argument is a theme. `frontmatter(text).content` is
+  the document to give it.
+- `import html from "./post.md"` renders the block as before: the loader of `.md` files calls
+  the renderer with its defaults. To leave the block out there, and to export the data, is a
+  change of the loader and a day of its own.
+- No front matter in JSON (`---json`, or `{` on the first line as in Hugo), no delimiters of the
+  caller's own, no `excerpt` and no function that writes a block. `gray-matter` has these.
+- `bun fmt` reads front matter with its own function, which keeps a block in a language that it
+  does not format.
+
+The rebase of the day, onto 58 commits of upstream. Two changes there are under many patches.
+oven-sh/bun#50241 gives an HTTP request a typed owner and splits its state by thread:
+`FetchTasklet` is shared and its fields are cells, an S3 request is sent by one `send()`, and the
+HTTP client reads its proxy and its URL through functions. oven-sh/bun#50550 and nine pull
+requests after it replace flags and optional fields with enums in every crate.
+
+- 23 of the 101 patches had conflicts. Two were ported by hand. The gate of `integrity` in
+  `fetch()` takes the metadata out of its cell and puts it back when the promise has to wait,
+  and it puts the promise back too, which upstream now takes before it settles it. The condition
+  of an S3 write is an argument of the new `send()`. The others follow a type that changed: the
+  walker of `Bun.Glob` takes its options as one value (`ignore`, the lists of patterns), the
+  write functions of `Bun.write` return an `Option` (`append`), a command substitution of the
+  shell has `quoted` in its state, which the state of its jobs carries now (arithmetic, the
+  empty `"$VAR"`, `cmd &`, parameter expansion), the `Requirement` of a dependency is an enum
+  (`path:`, `#semver:`), the extractor of a tarball has an `Origin` (`path:`), an
+  `UpdateRequest` has no `is_aliased` field (`jsr:`), and the web login of `bun publish` is an
+  enum (`bun pm login`). The rest is two changes next to each other: SOCKS5, the response
+  compression of `Bun.serve`, `Bun.INI.parse()`, `publishConfig`, the watch mode and `clean` of
+  `Bun.build`, `--filter '[rev]'`, in-source tests, the metadata of S3 and `for` loops.
+- 13 more patches merged and did not build, and 7 of the 23 had another place that did not. All
+  are a call that changed: `has_any_matches()` of the plugins takes a `PluginHook` (`inject`,
+  the `data:` URLs), `Version::parse()` has `is_valid()` (`Bun.semver.inc()`, `#semver:`, the
+  merge of a `bun.lock`), a walk of the lockfile takes a `Skip` (`bun pm sbom`), the role of a
+  file in `bun test` is a `TestRunRole` (`collectCoverageFrom`), `reload_process()` takes an
+  `OnReloadFailure` (the `.env` restart), and `S3Credentials` has a `scheme` (presigned POST).
+  `push_code_loading_argv()` of `globalSetup` had taken in a line of upstream that forwards
+  runtime flags to the workers, and reads them from the options of the test run now. Each fix is
+  in the patch that it belongs to. Only the tip of the stack was built.
+- `FetchTasklet` is 912 bytes in the release profile on linux x64 and 904 without the pointer of
+  the `integrity` patch, which is the size class of 1,024 bytes both ways. The patch had kept the
+  struct at 896 bytes with a `u32` for `url_len` and a `const` that asserted the size. Upstream's
+  struct is past 896 bytes now, and the `const` stopped `cargo check --release`. The field is a
+  `usize` again and the `const` is gone. The commit message and the entry of 2026-12-08 say so.
+- Nothing was dropped.
+- `cargo check` of the workspace passes for linux x64, `x86_64-pc-windows-msvc`,
+  `aarch64-apple-darwin` and `x86_64-unknown-freebsd`. Nothing ran on macOS or Windows.
+- The 166 test files that the stack touches besides the types test ran on a debug build of the
+  rebased stack, one process at a time: 21,323 tests pass and 19 fail. The failures are those of
+  the entry of 2026-12-10: ten tests of `sql.test.ts` (PostgreSQL), three of `sql-debug.test.ts`
+  (MySQL), and one each of `test-aot.test.ts`, `plugins.test.ts`, `snapshot.test.ts`,
+  `serve.test.ts`, `serve-types.test.ts` and `process.test.js`. The five files of Node.js pass.
+  No build of upstream alone was made today to compare with. `semver.test.ts` needed a
+  `bun install` in `test/` first: the `semver` package of the tests was not in the container.
+- The source lints (263) pass with the released Bun, which is how their workflow runs them. On
+  the debug build 260 pass and three reach the 5 seconds of a test. The types test (30) passes
+  with `AOT_ENGINE_DIRECTORY` set to the folder of the engine in the WebKit that the build
+  downloads. Without it the check of the bindgen schemas does not start in the container.
+- GitHub Actions is still off for the fork: the last runs are of 2026-12-10, and a dispatch is
+  answered with "Actions has been disabled for this repository". To turn it on again is a
+  decision for a person, because the fork has the release and deploy workflows of bun too. The
+  lints and the types test above ran in the container.
+- With this commit: the 33 new tests pass on the debug build, and all 33 fail on the released
+  1.4.3 (`USE_SYSTEM_BUN=1`). The six files of `test/js/bun/md` pass (1,236 tests).
+
+Files: `src/md/front_matter.rs`, `src/md/lib.rs`, `src/md/root.rs`,
+`src/runtime/api/MarkdownObject.rs`, `src/runtime/api/MarkdownObject.bind.ts`,
+`src/runtime/api/YAMLObject.rs` (`parse_within`), `packages/bun-types/bun.d.ts`,
+`docs/runtime/markdown.mdx`, `test/js/bun/md/md-edge-cases.test.ts`,
+`test/js/bun/md/md-render-callback.test.ts`, `test/js/bun/md/md-react.test.ts`,
+`test/integration/bun-types/fixture/bun.ts`.
 
 ## Dropped
 
