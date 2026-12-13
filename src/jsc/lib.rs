@@ -415,6 +415,9 @@ mod process_env;
 #[path = "WorkerRoomTimer.rs"]
 mod worker_room_timer;
 pub use worker_room_timer::WorkerRoomTimer;
+#[path = "webcore/scheduler.rs"]
+mod scheduler;
+pub use scheduler::{SchedulerDelay, SchedulerPermit};
 #[path = "btjs.rs"]
 pub mod btjs;
 #[path = "CppTask.rs"]

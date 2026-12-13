@@ -258,6 +258,27 @@ const eventHandlerAttributeKeptIn = (cell: string, eventTarget: b.TableType) => 
 const receiver = b.operand("this");
 const globalObject = b.builtin("globalThis");
 
+// ZigGlobalObject.lut.txt: five CustomAccessor rows of one module of the library (src/js/internal/scheduler.ts). The getter loads it at the first read and answers what it holds under the name.
+// The setter defines a data property of that name on the object that it is called on, as setProcessPpid does: what a program stores there is what a read answers from then on.
+// Called on undefined, null or another primitive it defines nothing. WebIDL would have undefined and null stand for the global object, and no row can say that: a definition stands under the operand that gets it.
+const loadedWithScheduler = (name: string) =>
+  ({
+    this: b.any,
+    getter: b.any,
+    capability: "js",
+    throws: true,
+    uses: { this: b.inspected },
+    implementation: b.generic,
+    setter: {
+      value: b.any,
+      capability: "js",
+      throws: true,
+      runsOnlyOperandCode: true,
+      uses: { this: [b.definesName([name], b.operand("value")), ...b.ownPropertyTraps], value: [b.retained] },
+      implementation: b.generic,
+    },
+  }) satisfies b.GetterField;
+
 // PromiseRejectionEvent.rs: what native code makes for the `unhandledrejection` and `rejectionhandled` listeners of the global object, and for nothing else. The row of addEventListener says that an Event is made.
 const eventOfRejections = b.createdIn(b.instance("PromiseRejectionEvent"), b.nativeMemory);
 // The other events that native code dispatches on the global object. A listener that is added for one of them by name is handed no event of rejections.
@@ -1986,6 +2007,9 @@ export default b.declarations(
   // Two classes of one module of the library (src/js/internal/file_reader.ts), loaded the same way.
   b.static("FileReader", b.property(b.any)),
   b.static("ProgressEvent", b.property(b.any)),
+  ...["scheduler", "Scheduler", "TaskController", "TaskPriorityChangeEvent", "TaskSignal"].flatMap(name =>
+    b.static(name, loadedWithScheduler(name)),
+  ),
   b.fn("addEventListener", [
     listenerRegistration(globalObject, eventsOfGlobalObjectWithoutRejections),
     listenerRegistration(globalObject),

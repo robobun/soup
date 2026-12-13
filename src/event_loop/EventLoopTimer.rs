@@ -144,6 +144,8 @@ pub enum Tag {
     /// An N-API addon's `uv_timer_t`.
     UvTimer,
     WorkerWaitsForRoom,
+    /// The `delay` of a `scheduler.postTask()`.
+    SchedulerDelay,
 }
 
 impl Tag {
@@ -152,7 +154,10 @@ impl Tag {
     pub fn is_js_timer(self) -> bool {
         matches!(
             self,
-            Tag::TimeoutObject | Tag::ImmediateObject | Tag::AbortSignalTimeout
+            Tag::TimeoutObject
+                | Tag::ImmediateObject
+                | Tag::AbortSignalTimeout
+                | Tag::SchedulerDelay
         )
     }
 
@@ -184,7 +189,8 @@ impl Tag {
             | Tag::FakeTimersTick
             | Tag::ViWait
             | Tag::UvTimer
-            | Tag::WorkerWaitsForRoom => false,
+            | Tag::WorkerWaitsForRoom
+            | Tag::SchedulerDelay => false,
         }
     }
 }
@@ -309,7 +315,12 @@ mod tests {
 
     #[test]
     fn an_immediate_wins_a_tie() {
-        for tag in [Tag::TimeoutObject, Tag::AbortSignalTimeout, Tag::CronJob] {
+        for tag in [
+            Tag::TimeoutObject,
+            Tag::AbortSignalTimeout,
+            Tag::SchedulerDelay,
+            Tag::CronJob,
+        ] {
             assert_fires_in_order(&armed_second(Tag::ImmediateObject), &armed_first(tag));
         }
     }

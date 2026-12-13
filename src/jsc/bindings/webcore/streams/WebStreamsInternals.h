@@ -369,9 +369,17 @@ void readableStreamDefaultReaderErrorReadRequests(JSC::JSGlobalObject*, JSReadab
 // a promise of one.
 // Restores the stream's construction-time async-context snapshot around a user
 // source callback (pull/cancel and the direct pull). Defined in WebStreamsMisc.cpp.
+// The snapshot has no scheduling state of a task of `scheduler` (SchedulerBinding.h). A stream without
+// a snapshot runs the callback in the current context, and the scope leaves that state out of it.
 class StreamAsyncContextScope : public AsyncContextScope {
 public:
     StreamAsyncContextScope(JSC::JSGlobalObject*, JSReadableStream*);
+    ~StreamAsyncContextScope();
+
+private:
+    // Set where the scope left the scheduling state out of the current context: the context to put back.
+    JSC::JSGlobalObject* m_globalObjectToRestoreIn { nullptr };
+    JSC::JSValue m_contextToRestore;
 };
 
 enum class ConsumerFillStep : uint8_t { Done,

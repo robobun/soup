@@ -88,6 +88,20 @@ new TextEncoder().encode("a") instanceof Uint8Array; // true (false in Vitest)
 (await new Response("a").arrayBuffer()) instanceof ArrayBuffer; // true
 ```
 
+Neither window has the [task scheduling](/runtime/web-apis#task-scheduling) API, so `scheduler`, `TaskController`, `TaskSignal` and `TaskPriorityChangeEvent` are Bun's in both environments. `Event`, `EventTarget` and `DOMException` are the window's, and with happy-dom `AbortController` and `AbortSignal` are too:
+
+```ts
+const controller = new TaskController();
+controller.signal instanceof TaskSignal; // true
+controller.signal instanceof AbortSignal; // true with jsdom, false with happy-dom
+controller.signal.onprioritychange = event => {
+  event instanceof TaskPriorityChangeEvent; // true
+  event instanceof Event; // false
+};
+```
+
+`scheduler.postTask()` takes a signal of the window as well as one of Bun's. `TaskSignal.any()` takes Bun's signals only.
+
 With jsdom and happy-dom, `reportError()` dispatches an `error` event at `window`, as in a browser. React 19 reports what a component throws through it, so an `error` listener on `window` hears those errors too.
 
 ## Registering happy-dom in a preload

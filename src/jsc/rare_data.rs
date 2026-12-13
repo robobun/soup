@@ -218,6 +218,8 @@ pub struct RareData {
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
     spawn_sync_event_loop_: OnceCell<Box<SpawnSyncEventLoop>>,
+    /// The queues of `scheduler.postTask()` and `scheduler.yield()`, from the first call of either.
+    pub(crate) scheduler: OnceCell<Box<crate::scheduler::SchedulerQueue>>,
 
     pub path_buf: JsCell<PathBuf>,
     pub(crate) last_ropes: LastRopes,
@@ -258,6 +260,7 @@ impl RareData {
             tls_default_ciphers: JsCell::new(None),
             tls_default_ca: JsCell::new(None),
             spawn_sync_event_loop_: OnceCell::new(),
+            scheduler: OnceCell::new(),
             path_buf: JsCell::default(),
             last_ropes: LastRopes::default(),
             last_base_url: Default::default(),

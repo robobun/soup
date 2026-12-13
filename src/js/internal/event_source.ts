@@ -19,6 +19,14 @@ const {
 ];
 const nativeFetch = Bun.fetch;
 
+// The async context that an EventSource keeps for its connections. Field 1 is set once a task of `scheduler` has had a
+// state. Only then is the helper loaded, which leaves that state out.
+function contextToKeep() {
+  return $getInternalField($asyncContext, 1) === undefined
+    ? $getInternalField($asyncContext, 0)
+    : require("internal/async_context_frame").capture();
+}
+
 // A WebSocket has a CLOSING state before CLOSED, so these are not the numbers of its states.
 const enum ReadyState {
   CONNECTING = 0,
@@ -66,6 +74,10 @@ class EventSource extends EventTarget {
   #controller: AbortController | null = null;
   #reconnectTimer: Timer | null = null;
 
+  // The async context of `new EventSource()`. Every connection is requested in it, and the promise jobs of the request
+  // run the listeners. They are no part of a `scheduler` task that makes the EventSource: see contextToKeep().
+  #asyncContext: unknown;
+
   // Parser state of the current event stream.
   #origin = "";
   #dataBuffer = "";
@@ -110,6 +122,7 @@ class EventSource extends EventTarget {
     this.#url = parsed.href;
     this.#withCredentials = withCredentials;
     this.#headers = headers;
+    this.#asyncContext = contextToKeep();
     this.#connect();
   }
 
@@ -190,6 +203,14 @@ class EventSource extends EventTarget {
       headers.set("last-event-id", this.#lastEventId);
     }
 
+    const asyncContext = this.#asyncContext;
+    // These are equal in every program without AsyncLocalStorage, Bun.ModuleGraph and a `scheduler` task that has a
+    // state, which never loads the helper.
+    if (asyncContext === $getInternalField($asyncContext, 0)) this.#request(controller, headers);
+    else require("internal/async_context_frame").run(asyncContext, () => this.#request(controller, headers));
+  }
+
+  #request(controller: AbortController, headers: Headers): void {
     nativeFetch(this.#url, { method: "GET", headers, redirect: "follow", signal: controller.signal }).then(
       response => this.#onResponse(controller, response),
       () => this.#onNetworkError(controller),

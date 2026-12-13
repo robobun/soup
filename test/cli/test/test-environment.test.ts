@@ -2838,6 +2838,173 @@ describe.concurrent("test environment with the real", () => {
     expect(exitCode).toBe(0);
   });
 
+  // Neither window has a scheduler: the five names are Bun's in both. Event, EventTarget and DOMException are the
+  // window's, and with happy-dom AbortController and AbortSignal are too.
+  const scheduling = `
+    import { test, expect } from "bun:test";
+
+    function countAbortListeners(signal) {
+      const counts = { added: 0, removed: 0 };
+      const { addEventListener, removeEventListener } = signal;
+      signal.addEventListener = function (type, ...rest) {
+        if (type === "abort") counts.added++;
+        return addEventListener.call(this, type, ...rest);
+      };
+      signal.removeEventListener = function (type, ...rest) {
+        if (type === "abort") counts.removed++;
+        return removeEventListener.call(this, type, ...rest);
+      };
+      return counts;
+    }
+
+    // jsdom leaves Bun's AbortController on globalThis. Its own is the window's.
+    const WindowAbortController = typeof jsdom === "object" ? jsdom.window.AbortController : AbortController;
+
+    test("a signal of the window aborts tasks through one listener", async () => {
+      const controller = new WindowAbortController();
+      const counts = countAbortListeners(controller.signal);
+      // The listener is for every task of the signal. It stays when a task has run, until the signal aborts.
+      expect(await scheduler.postTask(() => "ran", { signal: controller.signal })).toBe("ran");
+      expect(counts).toEqual({ added: 1, removed: 0 });
+      const ran = [];
+      const tasks = [1, 2, 3].map(i => scheduler.postTask(() => ran.push(i), { signal: controller.signal }));
+      const reason = new Error("stop");
+      controller.abort(reason);
+      const settled = await Promise.allSettled(tasks);
+      expect(settled.map(it => it.reason === reason)).toEqual([true, true, true]);
+      expect(counts).toEqual({ added: 1, removed: 1 });
+
+      // Aborted before the call: nothing listens.
+      const late = countAbortListeners(controller.signal);
+      expect(await scheduler.postTask(() => ran.push(4), { signal: controller.signal }).catch(error => error)).toBe(reason);
+      expect(late).toEqual({ added: 0, removed: 0 });
+
+      // A background task is the last to run: none of the four was left in the queue.
+      await scheduler.postTask(() => {}, { priority: "background" });
+      expect(ran).toEqual([]);
+    });
+
+    test("yield() inherits a signal of the window from its task", async () => {
+      const controller = new WindowAbortController();
+      const counts = countAbortListeners(controller.signal);
+      const result = await scheduler.postTask(
+        async () => {
+          await scheduler.yield();
+          const continuation = scheduler.yield();
+          controller.abort("stop");
+          return continuation.catch(reason => "rejected with " + reason);
+        },
+        { signal: controller.signal },
+      );
+      expect(result).toBe("rejected with stop");
+      // The task and its two continuations had the one listener, and the abort took it off the signal.
+      expect(counts).toEqual({ added: 1, removed: 1 });
+    });
+
+    test("a TaskController ranks its tasks and aborts them without a listener", async () => {
+      const controller = new TaskController({ priority: "background" });
+      const { signal } = controller;
+      const counts = countAbortListeners(signal);
+      const events = [];
+      let thrown;
+      signal.addEventListener("prioritychange", event => {
+        events.push([event instanceof TaskPriorityChangeEvent, event.previousPriority, signal.priority]);
+        try {
+          controller.setPriority("user-visible");
+        } catch (error) {
+          thrown = error;
+        }
+      });
+      signal.onprioritychange = event => void events.push(["handler", event.previousPriority, event.target === signal]);
+      controller.setPriority("user-blocking");
+      expect(events).toEqual([
+        [true, "background", "user-blocking"],
+        ["handler", "background", true],
+      ]);
+      expect(thrown.name).toBe("NotAllowedError");
+
+      const order = [];
+      await Promise.all([
+        scheduler.postTask(() => order.push("user-visible")),
+        scheduler.postTask(() => order.push("user-blocking"), { signal }),
+        scheduler.postTask(() => order.push("follows the controller"), { signal: TaskSignal.any([], { priority: signal }) }),
+      ]);
+      expect(order).toEqual(["user-blocking", "follows the controller", "user-visible"]);
+
+      const queued = scheduler.postTask(() => "unreachable", { signal });
+      controller.abort("stop");
+      expect(await queued.catch(reason => reason)).toBe("stop");
+      // A TaskSignal is an AbortSignal of Bun's, whatever AbortSignal is on globalThis: the scheduler has no listener on it.
+      expect(counts).toEqual({ added: 0, removed: 0 });
+    });
+
+    test("which classes the objects of the scheduler are instances of", () => {
+      const controller = new TaskController();
+      let event;
+      controller.signal.onprioritychange = it => void (event = it);
+      controller.setPriority("background");
+      let error;
+      try {
+        TaskSignal.any([new WindowAbortController().signal]);
+      } catch (thrown) {
+        error = thrown;
+      }
+      console.log(
+        JSON.stringify({
+          "signal instanceof TaskSignal": controller.signal instanceof TaskSignal,
+          "signal instanceof AbortSignal": controller.signal instanceof AbortSignal,
+          "controller instanceof AbortController": controller instanceof AbortController,
+          "signal instanceof EventTarget": controller.signal instanceof EventTarget,
+          "event instanceof TaskPriorityChangeEvent": event instanceof TaskPriorityChangeEvent,
+          "event instanceof Event": event instanceof Event,
+          "TaskSignal.any() of a signal of the window": error?.constructor?.name,
+        }),
+      );
+    });
+  `;
+  // Bun makes jsdom's addEventListener() take a signal of Bun's. happy-dom 17 has no signal option.
+  const schedulingWithJSDOM = `
+    test("a listener of the document takes a TaskSignal", () => {
+      let pings = 0;
+      const controller = new TaskController();
+      document.addEventListener("ping", () => pings++, { signal: controller.signal });
+      document.dispatchEvent(new Event("ping"));
+      controller.abort();
+      document.dispatchEvent(new Event("ping"));
+      expect(pings).toBe(1);
+    });
+  `;
+
+  test.each(["jsdom", "happy-dom"] as const)(
+    "%s: the scheduler is Bun's and takes a signal of the window",
+    async name => {
+      const isJSDOM = name === "jsdom";
+      using dir = project({
+        "scheduler.test.js": `// ${VITEST} ${name}\n${scheduling}${isJSDOM ? schedulingWithJSDOM : ""}`,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir));
+      expect(stdout).toEqual([
+        JSON.stringify({
+          "signal instanceof TaskSignal": true,
+          "signal instanceof AbortSignal": isJSDOM,
+          "controller instanceof AbortController": isJSDOM,
+          "signal instanceof EventTarget": false,
+          "event instanceof TaskPriorityChangeEvent": true,
+          "event instanceof Event": false,
+          "TaskSignal.any() of a signal of the window": "TypeError",
+        }),
+      ]);
+      expect(verdicts(stderr)).toEqual({
+        "a signal of the window aborts tasks through one listener": "pass",
+        "yield() inherits a signal of the window from its task": "pass",
+        "a TaskController ranks its tasks and aborts them without a listener": "pass",
+        "which classes the objects of the scheduler are instances of": "pass",
+        ...(isJSDOM && { "a listener of the document takes a TaskSignal": "pass" }),
+      });
+      expect(exitCode).toBe(0);
+    },
+  );
+
   // React 19 calls reportError() where there is one. Node has none, so under vitest React dispatches the event itself.
   test.each(["jsdom", "happy-dom"])("%s: reportError() dispatches an error event at the window", async name => {
     using dir = project({

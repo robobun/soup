@@ -527,6 +527,164 @@ declare module "bun" {
   }
 
   /**
+   * The priority of a task of the global `scheduler`. Bun runs `"user-blocking"`
+   * tasks first, then `"user-visible"` tasks, then `"background"` tasks. The
+   * order is strict: a task waits for as long as tasks of a higher priority
+   * are queued.
+   */
+  type TaskPriority = "user-blocking" | "user-visible" | "background";
+
+  /** The options of `scheduler.postTask()`. */
+  interface SchedulerPostTaskOptions {
+    /**
+     * Cancels the task. If the signal aborts before the callback returns, the
+     * promise of the task rejects with `signal.reason`. A callback that has
+     * not started never runs.
+     *
+     * Without a `priority` option, a `TaskSignal` also gives the task its
+     * priority, and `TaskController.setPriority()` changes it while the task
+     * waits.
+     */
+    signal?: AbortSignal | undefined;
+    /**
+     * A priority that does not change. It wins over the priority of a
+     * `TaskSignal` passed as `signal`.
+     *
+     * @default "user-visible"
+     */
+    priority?: TaskPriority | undefined;
+    /**
+     * The least number of milliseconds to wait before the task is queued.
+     * When `bun test` fakes `setTimeout`, the wait follows the fake clock.
+     *
+     * @default 0
+     */
+    delay?: number | undefined;
+  }
+
+  /** The options of `new TaskController()`. */
+  interface TaskControllerInit {
+    /**
+     * The priority that the signal of the controller starts with.
+     *
+     * @default "user-visible"
+     */
+    priority?: TaskPriority | undefined;
+  }
+
+  /** The options of `new TaskPriorityChangeEvent()`. */
+  interface TaskPriorityChangeEventInit extends EventInit {
+    /** The priority that the signal had before the change. */
+    previousPriority: TaskPriority;
+  }
+
+  /** The options of `TaskSignal.any()`. */
+  interface TaskSignalAnyInit {
+    /**
+     * A priority that does not change, or a `TaskSignal` whose priority the
+     * new signal follows.
+     *
+     * @default "user-visible"
+     */
+    priority?: TaskPriority | TaskSignal | undefined;
+  }
+
+  interface TaskSignalEventMap {
+    abort: Event;
+    prioritychange: TaskPriorityChangeEvent;
+  }
+
+  /** Queues tasks by priority. The global `scheduler` is the only instance. */
+  interface BunScheduler {
+    /**
+     * Queues `callback` as a task and returns a promise for what it returns.
+     * The promise rejects with what `callback` throws, and with a `TypeError`
+     * for an argument that is not valid: `postTask()` itself does not throw.
+     *
+     * Bun runs the queued tasks one at a time: the highest priority first,
+     * and the oldest first within a priority. Promise callbacks run between
+     * two tasks.
+     *
+     * @example
+     * ```ts
+     * const controller = new TaskController({ priority: "background" });
+     * const sum = await scheduler.postTask(() => 1 + 1, { signal: controller.signal });
+     * ```
+     */
+    postTask<T>(callback: () => T, options?: SchedulerPostTaskOptions): Promise<Awaited<T>>;
+    /**
+     * Returns a promise that resolves in a later task. Until then Bun can run
+     * tasks of a higher priority, timers and I/O callbacks.
+     *
+     * Inside a `postTask()` callback, and after an `await` in one, the
+     * continuation keeps the priority and the signal of that task. It runs
+     * before the tasks of the same priority that `postTask()` queued, and the
+     * promise rejects with `signal.reason` if the signal aborts. Outside of a
+     * task the priority is `"user-visible"`.
+     *
+     * @example
+     * ```ts
+     * for (let i = 0; i < 1_000_000; i++) {
+     *   if (i % 10_000 === 0) await scheduler.yield();
+     * }
+     * ```
+     */
+    yield(): Promise<void>;
+  }
+
+  /** An `AbortController` whose signal also has a priority. */
+  interface BunTaskController extends AbortController {
+    readonly signal: TaskSignal;
+    /**
+     * Changes the priority of the signal, and of the queued tasks that take
+     * their priority from it. The tasks keep their order. Then fires
+     * `prioritychange` at the signal, and at the signals that follow it.
+     * Nothing happens if the signal has that priority already.
+     *
+     * Throws a `NotAllowedError` when a `prioritychange` listener of the same
+     * signal calls it.
+     */
+    setPriority(priority: TaskPriority): void;
+  }
+
+  /**
+   * An `AbortSignal` that also has a priority. It is the `signal` of a
+   * `TaskController`, and what `TaskSignal.any()` returns.
+   */
+  interface BunTaskSignal extends AbortSignal {
+    /** The priority of the signal. */
+    readonly priority: TaskPriority;
+    /** The priority has changed. `event.previousPriority` is what it was before. */
+    onprioritychange: ((this: TaskSignal, ev: TaskPriorityChangeEvent) => any) | null;
+    addEventListener<K extends keyof TaskSignalEventMap>(
+      type: K,
+      listener: (this: TaskSignal, ev: TaskSignalEventMap[K]) => any,
+      options?: boolean | AddEventListenerOptions,
+    ): void;
+    addEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ): void;
+    removeEventListener<K extends keyof TaskSignalEventMap>(
+      type: K,
+      listener: (this: TaskSignal, ev: TaskSignalEventMap[K]) => any,
+      options?: boolean | EventListenerOptions,
+    ): void;
+    removeEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | EventListenerOptions,
+    ): void;
+  }
+
+  /** The event of `prioritychange`. In Bun its `isTrusted` is `false`. */
+  interface BunTaskPriorityChangeEvent extends Event {
+    /** The priority that the signal had before the change. The new one is `event.target.priority`. */
+    readonly previousPriority: TaskPriority;
+  }
+
+  /**
    * The parts of a URL. `new URLPattern()` takes a pattern for each part, and
    * a part without one matches anything. `test()` and `exec()` take the parts
    * of the URL to match.

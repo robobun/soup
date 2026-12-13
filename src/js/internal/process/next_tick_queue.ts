@@ -57,7 +57,12 @@ function nextTick(cb: TickCallback, ...args: unknown[]) {
   if (tickingProcess._exiting) return;
 
   const count = args.length | 0;
-  const frame: Frame = $getInternalField(asyncContext, 0);
+  let frame: Frame = $getInternalField(asyncContext, 0);
+  // Field 1 is set once a task of `scheduler` has had a state. A tick is no part of the task that queues it.
+  if ($getInternalField(asyncContext, 1) !== undefined && frame !== undefined) {
+    ("unlikely");
+    frame = require("internal/async_context_frame").capture();
+  }
   if (tickInitHooks.length !== 0) {
     ("unlikely");
     (whileHooked.push ?? ring.pushWithInitHooks)!(cb, count !== 0 ? listOf(...args) : undefined, frame);
@@ -82,7 +87,11 @@ function nextTick(cb: TickCallback, ...args: unknown[]) {
 function enqueueTick(callback: TickCallback, count: number, first: unknown, second: unknown, third: unknown): void {
   if (!isSetUp) setUp();
   if (tickingProcess._exiting) return;
-  const frame: Frame = $getInternalField(asyncContext, 0);
+  let frame: Frame = $getInternalField(asyncContext, 0);
+  if ($getInternalField(asyncContext, 1) !== undefined && frame !== undefined) {
+    ("unlikely");
+    frame = require("internal/async_context_frame").capture();
+  }
   if (tickInitHooks.length !== 0) {
     ("unlikely");
     ring.pushWithInitHooks!(

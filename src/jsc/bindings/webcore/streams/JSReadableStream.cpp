@@ -19,6 +19,7 @@
 #include "JSReadableStreamBYOBReader.h"
 #include "JSReadableStreamDefaultReader.h"
 #include "JSWritableStream.h"
+#include "SchedulerBinding.h"
 #include "WebCoreJSBuiltins.h"
 #include "WebCoreJSClientData.h"
 #include "WebStreamsHeapAnalyzer.h"
@@ -400,8 +401,10 @@ void JSReadableStream::finishCreation(VM& vm)
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
     // Bun snapshots the ambient AsyncContext at construction; source callbacks restore it.
+    // They are no part of a task of `scheduler`: the snapshot has no scheduling state (SchedulerBinding.h), and where
+    // there is no snapshot to restore, StreamAsyncContextScope leaves that state out of the context of the caller.
     if (auto* asyncContextData = globalObject()->m_asyncContextData.get())
-        m_asyncContext.set(vm, this, asyncContextData->getInternalField(0));
+        m_asyncContext.set(vm, this, Bun::asyncContextWithoutSchedulingState(globalObject(), asyncContextData->getInternalField(0)));
 }
 
 JSReadableStream* JSReadableStream::create(VM& vm, Structure* structure)

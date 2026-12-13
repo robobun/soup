@@ -219,6 +219,7 @@ impl EventLoopDelayMonitor {
 }
 
 pub(crate) use crate::jsc::AbortSignalTimeout;
+use crate::jsc::SchedulerDelay;
 
 /// Ends a timer that script set, without running it. Runs no JS, and frees nothing but its owner.
 ///
@@ -231,6 +232,11 @@ pub(crate) unsafe fn discard_js_timer(node: *const EventLoopTimer) {
             EventLoopTimerTag::ImmediateObject => (*ImmediateObject::from_timer_ptr(node)).cancel(),
             EventLoopTimerTag::AbortSignalTimeout => {
                 AbortSignalTimeout::discard(AbortSignalTimeout::from_timer_ptr(node))
+            }
+            EventLoopTimerTag::SchedulerDelay => {
+                bun_removable_features::removable_body_behind_value!(Scheduler, {
+                    SchedulerDelay::discard(SchedulerDelay::from_timer_ptr(node))
+                })
             }
             tag => debug_assert!(false, "{} has no release path", <&'static str>::from(tag)),
         }
@@ -642,6 +648,9 @@ impl All {
                         let timeout = &*AbortSignalTimeout::from_timer_ptr(node);
                         all && timeout.hot_reload_counter == vm.hot_reload_counter.get()
                     }
+                    // The delay of a `scheduler.postTask()` goes with its entry.
+                    // `SchedulerQueue::end_hot_run` drops the entries of a failed run.
+                    EventLoopTimerTag::SchedulerDelay => false,
                     _ => false,
                 };
                 if is_cancelled {

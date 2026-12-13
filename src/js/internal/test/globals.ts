@@ -71,7 +71,13 @@ function restoreListeners() {
 // The first call takes the snapshot. Later calls restore it.
 export default function restoreGlobals() {
   if (!env) {
-    restoreProperties = saveProperties([globalThis], isTracked, isReplacedByWindow);
+    // `scheduler` and its classes are getters on globalThis, which the walk does not call. These are what they return.
+    const { scheduler, Scheduler, TaskController, TaskSignal, TaskPriorityChangeEvent } = require("internal/scheduler");
+    restoreProperties = saveProperties(
+      [globalThis, scheduler, Scheduler, TaskController, TaskSignal, TaskPriorityChangeEvent],
+      isTracked,
+      isReplacedByWindow,
+    );
     env = new Map();
     const keys = getOwnPropertyNames(process.env);
     for (let i = 0; i < keys.length; i++) env.$set(keys[i], process.env[keys[i]]);

@@ -229,7 +229,7 @@ function debugQuery(this: Client, query: Query, pooledConnection: PooledConnecti
 /// `debug` runs in the async context of the code that ran the query. A query that waits for a connection is
 /// resumed from a socket or release event, so the context is taken where the query is handed over.
 function debugFrameOf(client: Client) {
-  return client.debug !== undefined ? AsyncContextFrame.current() : undefined;
+  return client.debug !== undefined ? AsyncContextFrame.capture() : undefined;
 }
 
 function runOn(
@@ -291,7 +291,7 @@ function dispatchCursorToPool(query: Query, handle: QueryHandle) {
   query[_waiter] =
     client.debug === undefined
       ? connected
-      : AsyncContextFrame.run.bind(undefined, AsyncContextFrame.current(), connected, undefined);
+      : AsyncContextFrame.run.bind(undefined, AsyncContextFrame.capture(), connected, undefined);
   pool.connect(query[_waiter], true);
 }
 
@@ -803,7 +803,7 @@ function inCallerContext<Rest extends unknown[]>(
   // A transaction that runs as a disposed Bun.ModuleGraph never ends, and keeps the connection.
   return AsyncContextFrame.currentGraph() !== undefined
     ? fn.bind(undefined, scope, callback)
-    : AsyncContextFrame.run.bind(undefined, AsyncContextFrame.current(), fn, undefined, scope, callback);
+    : AsyncContextFrame.run.bind(undefined, AsyncContextFrame.capture(), fn, undefined, scope, callback);
 }
 
 function begin(this: Client | Scope, distributed: boolean, optionsOrFn: unknown, fn?: unknown) {

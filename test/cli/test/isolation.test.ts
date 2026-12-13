@@ -2004,6 +2004,55 @@ describe.concurrent("bun test --isolate=modules", () => {
     expect(lines).toEqual(Array(2).fill(JSON.stringify(["function", "function", "object", 1])));
   });
 
+  // The five names are getters that load a module, and the snapshot calls no getter: it walks what they return.
+  test("what a file did to scheduler, Scheduler, TaskController, TaskSignal and TaskPriorityChangeEvent is undone", async () => {
+    const state = `JSON.stringify([
+      Object.hasOwn(scheduler, "postTask"), "extra" in scheduler, scheduler.postTask.name, scheduler.yield.name, "added" in Scheduler.prototype,
+      TaskController.prototype.setPriority.name, TaskSignal.any.name, new TaskController({ priority: "background" }).signal.priority,
+      typeof Object.getOwnPropertyDescriptor(TaskPriorityChangeEvent.prototype, "previousPriority")?.get, "fixed" in TaskSignal.prototype,
+      "added" in TaskPriorityChangeEvent, await scheduler.postTask(() => "ran"),
+      ["scheduler", "Scheduler"].map(name => {
+        const { get, set, value, ...flags } = Object.getOwnPropertyDescriptor(globalThis, name) ?? {};
+        return [typeof get, typeof set, typeof value, flags];
+      }),
+      Object.keys(globalThis).includes("scheduler"),
+    ])`;
+    const change = [
+      `scheduler.postTask = function fake() {}; scheduler.extra = 1; Scheduler.prototype.yield = function fakeYield() {}; Scheduler.prototype.added = 1;
+       TaskController.prototype.setPriority = function fakeSetPriority() {}; TaskSignal.any = function fakeAny() {}; TaskPriorityChangeEvent.added = 1;
+       Object.defineProperty(TaskSignal.prototype, "priority", { get: () => "patched" }); Object.defineProperty(TaskSignal.prototype, "fixed", { value: 1 });
+       delete TaskPriorityChangeEvent.prototype.previousPriority;`,
+      // A store turns the getter into a value, and a delete takes the name away. The next file has both names as getters again.
+      `globalThis.scheduler = "stored"; delete globalThis.Scheduler;`,
+      `delete globalThis.scheduler; globalThis.Scheduler = class Mine {};`,
+      ``,
+    ];
+    const files = Object.fromEntries(
+      change.map((code, i) => [`${i}.test.js`, `test("${i}", async () => { console.log(${state}); ${code} });`]),
+    );
+    const lines = (await passes(files, change.length)).split("\n").filter(line => line.startsWith("["));
+    expect(lines).toEqual(Array(change.length).fill(lines[0]));
+    expect(JSON.parse(lines[0])).toEqual([
+      false,
+      false,
+      "postTask",
+      "yield",
+      false,
+      "setPriority",
+      "any",
+      "background",
+      "function",
+      false,
+      false,
+      "ran",
+      [
+        ["function", "function", "undefined", { enumerable: true, configurable: true }],
+        ["function", "function", "undefined", { enumerable: false, configurable: true }],
+      ],
+      true,
+    ]);
+  });
+
   // If this fails, load the module before the snapshot in src/js/internal/test/globals.ts.
   test("no other builtin module patches a global class when it loads", async () => {
     const files = {

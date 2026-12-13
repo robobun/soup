@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fbedec28f199e60f6012ae473a5ece336a7eb37871465023788d721fb0af42bd.
+// Written against that file with the SHA-256 8b64bbe820feea0b09ad55f428e042a19b371179c6543719874c2ad049c87ce5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -456,7 +456,11 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
     if (process._exiting) return;
     const hooked = tickInitHooks.length !== 0;
     const count = args.length | 0;
-    const frame: TickFrame = $getInternalField(asyncContext, 0);
+    let frame: TickFrame = $getInternalField(asyncContext, 0);
+    // Field 1 is set once a task of `scheduler` has had a state. A tick is no part of the task that queues it.
+    if ($getInternalField(asyncContext, 1) !== undefined && frame !== undefined) {
+      frame = require("internal/async_context_frame").capture();
+    }
     if (count > 3 || hooked) {
       const tock = { callback: cb, args: count !== 0 ? args : undefined, frame };
       if (hooked) {

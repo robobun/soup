@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 27ba3e10b153bf5e63b90a610587e9ac7540813b2a96f0491ae2edebbe522302.
+// Written against that file with the SHA-256 7874c84e329212f0f2e256473026f0ebddd26f5383e6a2187051ac2c55562894.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
@@ -462,7 +462,7 @@ Agent.prototype.createSocket = function createSocket(
   // its requester's: a proxy tunnel answers from the proxy connection's callbacks, which run as
   // the owner. When that is another Bun.ModuleGraph's context than the requester's (or the host's),
   // what follows runs in the requester's frame; otherwise wherever the answer came in, as in node.
-  const requesterFrame = AsyncContextFrame.current();
+  const requesterFrame = AsyncContextFrame.capture();
   const requesterGraph = AsyncContextFrame.currentGraph();
   const oncreate = once((err: Error | null, s?: $Node.HttpClientSocket | null) =>
     requesterGraph === AsyncContextFrame.currentGraph()

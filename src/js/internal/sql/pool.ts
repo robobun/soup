@@ -572,7 +572,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     this.ownerGraphFrame = AsyncContextFrame.currentGraphFrame();
     this.callbackAsyncContext =
       $getByIdDirect(connectionInfo, "onconnect") || $getByIdDirect(connectionInfo, "onclose")
-        ? AsyncContextFrame.current()
+        ? AsyncContextFrame.capture()
         : undefined;
     if (this.generation !== -1) {
       hotPools.add(this);

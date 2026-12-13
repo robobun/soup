@@ -1456,7 +1456,7 @@ Server.prototype[kRealListen] = function (
       nativeClosed: false,
       drainedAtClose: false,
       // The async context of listen(), until close().
-      frame: $getInternalField($asyncContext, 0),
+      frame: AsyncContextFrame.capture(),
     };
     this[kListenerGeneration] = listenerGeneration;
     applyServerCustomOptions(this);
@@ -1501,7 +1501,7 @@ function applyServerCustomOptions(server: Server) {
     attachUnparsedConnection,
   );
   // The native side keeps the async context it's called in for every handler. What a socket emits runs in nobody's AsyncLocalStorage store, as in Node.
-  const frame = AsyncContextFrame.current();
+  const frame = AsyncContextFrame.capture();
   const socketFrame = AsyncContextFrame.currentGraphFrame();
   AsyncContextFrame.run(
     socketFrame,
@@ -1949,7 +1949,7 @@ function connectionListenerInternal(server, socket) {
     outgoingData: 0,
     onPendingData: undefined,
     // Node's parser is an AsyncResource made here, so its callbacks run in this context whatever delivers the bytes.
-    frame: AsyncContextFrame.current(),
+    frame: AsyncContextFrame.capture(),
   };
   state.onData = socketOnData.bind(undefined, server, socket, parser, state);
   state.onEnd = socketOnEnd.bind(undefined, server, socket, parser, state);

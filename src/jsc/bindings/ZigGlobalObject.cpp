@@ -219,6 +219,7 @@
 #include "NodeFSStatFSBinding.h"
 #include "NodeDirent.h"
 #include "BunMessagePack.h"
+#include "ObjectBindings.h"
 #include "../../runtime/webview/JSWebView.h"
 
 #if !OS(WINDOWS)
@@ -2031,6 +2032,78 @@ JSC_DEFINE_CUSTOM_GETTER(getProgressEventConstructor, (JSGlobalObject * lexicalG
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     return JSValue::encode(BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalFileReader, "ProgressEvent", "ProgressEvent"_s));
+}
+
+// CustomAccessor rows of the static table for src/js/internal/scheduler.ts: no cell per realm, and a descriptor read calls no getter.
+// A read defines nothing, so a name stays an accessor until a program stores to it.
+JSC_DEFINE_CUSTOM_GETTER(schedulerGlobal, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue, PropertyName))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return JSValue::encode(BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalScheduler, "scheduler", "scheduler"_s));
+}
+
+JSC_DEFINE_CUSTOM_GETTER(schedulerConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue, PropertyName))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return JSValue::encode(BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalScheduler, "Scheduler", "Scheduler"_s));
+}
+
+JSC_DEFINE_CUSTOM_GETTER(taskControllerConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue, PropertyName))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return JSValue::encode(BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalScheduler, "TaskController", "TaskController"_s));
+}
+
+JSC_DEFINE_CUSTOM_GETTER(taskSignalConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue, PropertyName))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return JSValue::encode(BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalScheduler, "TaskSignal", "TaskSignal"_s));
+}
+
+JSC_DEFINE_CUSTOM_GETTER(taskPriorityChangeEventConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue, PropertyName))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return JSValue::encode(BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalScheduler, "TaskPriorityChangeEvent", "TaskPriorityChangeEvent"_s));
+}
+
+// [Replaceable]: a store defines a data property on the receiver and loads nothing. On this global object it keeps the row's enumerability.
+// A receiver that is no object gets nothing: the rows in globals.builtins.ts declare a definition on `this` alone. A bare call hands over the scope that holds its callee, and toThis() answers undefined for a scope. `scheduler = x` hands over this global object, a scope too.
+static bool replaceSchedulerGlobal(JSGlobalObject* lexicalGlobalObject, EncodedJSValue encodedThis, EncodedJSValue encodedValue, PropertyName propertyName, unsigned attributesOnGlobalObject)
+{
+    JSValue thisValue = JSValue::decode(encodedThis);
+    JSObject* receiver = thisValue == lexicalGlobalObject ? lexicalGlobalObject : thisValue.toThis(lexicalGlobalObject, ECMAMode::strict()).getObject();
+    if (!receiver)
+        return false;
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
+    auto* proxy = dynamicDowncast<JSGlobalProxy>(receiver);
+    JSObject* target = proxy ? proxy->target() : receiver;
+    unsigned attributes = target == lexicalGlobalObject ? attributesOnGlobalObject : 0;
+    RELEASE_AND_RETURN(scope, Bun::defineOwnDataProperty(lexicalGlobalObject, receiver, propertyName, JSValue::decode(encodedValue), attributes));
+}
+
+JSC_DEFINE_CUSTOM_SETTER(setSchedulerGlobal, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
+{
+    return replaceSchedulerGlobal(lexicalGlobalObject, thisValue, value, propertyName, 0);
+}
+
+JSC_DEFINE_CUSTOM_SETTER(setSchedulerConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
+{
+    return replaceSchedulerGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
+}
+
+JSC_DEFINE_CUSTOM_SETTER(setTaskControllerConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
+{
+    return replaceSchedulerGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
+}
+
+JSC_DEFINE_CUSTOM_SETTER(setTaskSignalConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
+{
+    return replaceSchedulerGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
+}
+
+JSC_DEFINE_CUSTOM_SETTER(setTaskPriorityChangeEventConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
+{
+    return replaceSchedulerGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
 }
 
 // `localStorage` is a property of the global object only when `--localstorage-file` names the

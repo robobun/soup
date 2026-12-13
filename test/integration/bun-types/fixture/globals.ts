@@ -378,6 +378,51 @@ const writableStream = new WritableStream();
   };
   onrejectionhandled = null;
 }
+{
+  expectType<Scheduler>(scheduler);
+  scheduler instanceof Scheduler;
+  // lib.dom.d.ts declares the result of postTask() as Promise<any>.
+  type PostTaskResult<T> = Bun.__internal.LibDomIsLoaded extends true ? Promise<any> : Promise<T>;
+  expectType(scheduler.postTask(() => 1)).is<PostTaskResult<number>>();
+  expectType(scheduler.postTask(async () => "a", { priority: "background", delay: 10 })).is<PostTaskResult<string>>();
+  expectType<Promise<void>>(scheduler.yield());
+
+  const controller = new TaskController({ priority: "user-blocking" });
+  expectType(controller.signal).is<TaskSignal>();
+  const signal = controller.signal;
+  expectType<Bun.TaskPriority>(signal.priority);
+  controller.setPriority("background");
+  controller.abort(new Error("stop"));
+  scheduler.postTask(() => {}, { signal });
+  scheduler.postTask(() => {}, { signal: AbortSignal.timeout(10), priority: "user-visible" });
+  signal.onprioritychange = event => {
+    expectType<TaskPriorityChangeEvent>(event);
+    expectType<Bun.TaskPriority>(event.previousPriority);
+  };
+  signal.addEventListener("prioritychange", event => event.previousPriority);
+  signal.addEventListener("abort", () => {}, { once: true });
+  fetch("http://localhost:3000", { signal });
+  AbortSignal.any([signal]);
+
+  expectType<TaskSignal>(TaskSignal.any([signal], { priority: signal }));
+  TaskSignal.any([], { priority: "background" });
+  TaskSignal.any([AbortSignal.timeout(10)]);
+
+  const change = new TaskPriorityChangeEvent("prioritychange", { previousPriority: "user-visible" });
+  expectType<Bun.TaskPriority>(change.previousPriority);
+  expectType<string>(change.type);
+
+  // @ts-expect-error "high" is not a priority
+  scheduler.postTask(() => {}, { priority: "high" });
+  // @ts-expect-error the callback is required
+  scheduler.postTask();
+  // @ts-expect-error "low" is not a priority
+  controller.setPriority("low");
+  // @ts-expect-error previousPriority is required
+  new TaskPriorityChangeEvent("prioritychange", {});
+  // @ts-expect-error the priority is a string or a TaskSignal
+  TaskSignal.any([], { priority: AbortSignal.timeout(10) });
+}
 
 atob("asf");
 btoa("asdf");

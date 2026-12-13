@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/end-of-stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20b231d3ac06f49b0bc42d984313e9160654655c50e9808bf8a5f60a08ae1e82.
+// Written against that file with the SHA-256 5cd78c471a6c3a3ff1807cdb1279ad9f3942b5497e3efce97504adf94c09f686.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/end-of-stream with
@@ -88,8 +88,13 @@ function bindAsyncResource(fn: $Node.ErrorCallback, type: string): $Node.ErrorCa
 // True when an AsyncLocalStorage context is active (node's
 // AsyncContextFrame.current()) or createHook() hooks are enabled: eos() then
 // binds an AsyncResource so hooks see STREAM_END_OF_STREAM events.
+// The scheduling state of a `scheduler` task is no such context: an AsyncResource does not keep it.
 function hasAsyncContext() {
-  if ($getInternalField($asyncContext, 0) !== undefined) return true;
+  const kept =
+    $getInternalField($asyncContext, 1) === undefined
+      ? $getInternalField($asyncContext, 0)
+      : require("internal/async_context_frame").capture();
+  if (kept !== undefined) return true;
   enabledHooksExist ??= require("internal/async_hooks").enabledHooksExist;
   return enabledHooksExist();
 }

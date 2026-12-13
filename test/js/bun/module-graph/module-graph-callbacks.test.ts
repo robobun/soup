@@ -45,6 +45,22 @@ const dir = String(
         awaitTimer: async seen => { await new Promise(resolve => setTimeout(resolve, 1)); seen("after await"); },
         timersPromises: async seen => { await timersPromises.setTimeout(1); seen("after await"); for await (const _ of timersPromises.setInterval(1)) { seen("interval iteration"); break; } },
         bunSleep: async seen => { await Bun.sleep(1); seen("after await"); },
+        schedulerPostTask: async seen => {
+          await scheduler.postTask(() => seen("callback")); seen("after await");
+          await scheduler.postTask(() => seen("delayed callback"), { delay: 1 });
+          const controller = new TaskController({ priority: "background" });
+          controller.signal.addEventListener("prioritychange", () => seen("prioritychange listener"));
+          const moved = scheduler.postTask(() => seen("callback after setPriority()"), { signal: controller.signal });
+          controller.setPriority("user-blocking");
+          await moved;
+          const aborted = scheduler.postTask(() => {}, { signal: controller.signal, delay: 60_000 });
+          controller.abort();
+          await aborted.catch(() => seen("rejection after abort()"));
+        },
+        schedulerYield: async seen => {
+          await scheduler.yield(); seen("after yield()");
+          await scheduler.postTask(async () => { await scheduler.yield(); seen("after yield() in a task"); }, { priority: "user-blocking" });
+        },
 
         eventTarget: seen => { const target = new EventTarget(); target.addEventListener("go", () => seen("listener")); target.dispatchEvent(new Event("go")); },
         eventEmitter: async seen => { const emitter = new EventEmitter(); const heard = once(emitter, "go"); setTimeout(() => emitter.emit("go"), 1); await heard; seen("once"); },

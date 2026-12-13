@@ -2,6 +2,7 @@
 
 #include "AsyncContextFrame.h"
 #include "ModuleGraph.h"
+#include "SchedulerBinding.h"
 #include "WebCoreJSBuiltins.h"
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSPromisePrototype.h>
@@ -189,11 +190,12 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__webSocketDiagnostics
     return JSValue::encode(defaultGlobalObject(globalObject)->diagnosticsHook(DiagnosticsHook::WebSocket));
 }
 
-// Holding on to it does not keep a Bun.ModuleGraph alive.
+// Holding on to it does not keep a Bun.ModuleGraph alive. What runs in it later is no part of a `scheduler` task (SchedulerBinding.h).
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__currentAsyncLocalStores(JSC::JSGlobalObject* lexicalGlobalObject)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    return JSValue::encode(asyncContextWithoutModuleGraphs(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0)));
+    JSValue stores = asyncContextWithoutModuleGraphs(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0));
+    return JSValue::encode(asyncContextWithoutSchedulingState(globalObject, stores));
 }
 
 // Returns the map, a new one if `maybeMap` is none.

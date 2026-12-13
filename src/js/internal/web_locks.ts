@@ -243,7 +243,7 @@ class LockManager {
         callback: callback as LockGrantedCallback,
         resolve,
         reject,
-        frame: AsyncContextFrame.current(),
+        frame: AsyncContextFrame.capture(),
         signal,
         onAbort: undefined,
         settled: false,

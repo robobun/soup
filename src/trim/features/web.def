@@ -64,6 +64,8 @@ feature Events "Event, CustomEvent, ErrorEvent, MessageEvent, CloseEvent and Pro
 
 feature AbortSignal "AbortController and AbortSignal"
 
+feature Scheduler "scheduler.postTask, scheduler.yield, TaskController, TaskSignal and TaskPriorityChangeEvent"
+
 feature Headers "Headers"
 
 feature FormData "FormData and .formData()"

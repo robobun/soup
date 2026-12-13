@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/process/next_tick_queue.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6bfa15a49147ccbe51dbb47cec2c272d31f177c679c57e8c929c49ab78d6b56b.
+// Written against that file with the SHA-256 3699b3b5ef45eef7e81faff076772c61308b86e6f5122002fcec7949293d0fdd.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // process.nextTick, and what a built-in module calls in its place.
@@ -61,7 +61,12 @@ function nextTick(cb: TickCallback, ...args: unknown[]) {
   if (tickingProcess._exiting) return;
 
   const count = args.length | 0;
-  const frame: Frame = $getInternalField(asyncContext, 0);
+  let frame: Frame = $getInternalField(asyncContext, 0);
+  // Field 1 is set once a task of `scheduler` has had a state. A tick is no part of the task that queues it.
+  if ($getInternalField(asyncContext, 1) !== undefined && frame !== undefined) {
+    ("unlikely");
+    frame = require("internal/async_context_frame").capture();
+  }
   if (tickInitHooks.length !== 0) {
     ("unlikely");
     (whileHooked.push ?? ring.pushWithInitHooks)!(cb, count !== 0 ? listOf(...args) : undefined, frame);
@@ -86,7 +91,11 @@ function nextTick(cb: TickCallback, ...args: unknown[]) {
 function enqueueTick(callback: TickCallback, count: number, first: unknown, second: unknown, third: unknown): void {
   if (!isSetUp) setUp();
   if (tickingProcess._exiting) return;
-  const frame: Frame = $getInternalField(asyncContext, 0);
+  let frame: Frame = $getInternalField(asyncContext, 0);
+  if ($getInternalField(asyncContext, 1) !== undefined && frame !== undefined) {
+    ("unlikely");
+    frame = require("internal/async_context_frame").capture();
+  }
   if (tickInitHooks.length !== 0) {
     ("unlikely");
     ring.pushWithInitHooks!(
