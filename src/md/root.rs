@@ -208,6 +208,7 @@ pub fn render_with_extensions<'a>(
 
 pub use crate::types;
 
+pub use crate::front_matter;
 pub use crate::helpers;
 
 pub use crate::ansi_renderer as ansi;

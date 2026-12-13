@@ -409,6 +409,35 @@ describe("Bun.markdown.render", () => {
   });
 });
 
+describe("Bun.markdown.render with frontmatter: true", () => {
+  test("does not call back for the block", () => {
+    const seen: string[] = [];
+    const output = Markdown.render(
+      "---\ntitle: Hello\n---\n\n# Heading\n\nText.\n",
+      {
+        heading: (children: string, { level }: { level: number }) => {
+          seen.push(`h${level}:${children}`);
+          return `<h${level}>${children}</h${level}>`;
+        },
+        hr: () => {
+          seen.push("hr");
+          return "<hr>";
+        },
+        paragraph: (children: string) => `<p>${children}</p>`,
+      },
+      { frontmatter: true },
+    );
+    expect(seen).toEqual(["h1:Heading"]);
+    expect(output).toBe("<h1>Heading</h1><p>Text.</p>");
+  });
+
+  test("reads the language of a code block from behind the block", () => {
+    const document = "---\ntitle: Hello\n---\n```ts\nlet a = 1;\n```\n";
+    const code = (children: string, meta?: { language?: string }) => `${meta?.language}:${children}`;
+    expect(Markdown.render(document, { code }, { frontmatter: true })).toBe("ts:let a = 1;\n");
+  });
+});
+
 describe("Bun.markdown buffer input", () => {
   test("the input buffer stays attached while a callback runs and is released after", () => {
     const input = new TextEncoder().encode("# Hello\n\nworld\n");

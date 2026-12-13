@@ -144,3 +144,13 @@ tsd.expectType(Bun.unescapeHTML("&lt;b&gt;")).is<string>();
 tsd.expectType(Bun.unescapeHTML("/search?q=1&copy=2", { attribute: true })).is<string>();
 // @ts-expect-error options is an object
 Bun.unescapeHTML("&amp;", true);
+
+tsd.expectType(Bun.markdown.frontmatter("---\ntitle: a\n---\n# b\n")).is<Bun.markdown.Frontmatter>();
+tsd.expectType(Bun.markdown.frontmatter(new Uint8Array()).data).is<Record<string, unknown>>();
+tsd.expectType(Bun.markdown.frontmatter("").content).is<string>();
+tsd.expectType(Bun.markdown.html("# b", { frontmatter: true })).is<string>();
+Bun.markdown.react("# b", undefined, { frontmatter: true, reactVersion: 18 });
+// @ts-expect-error frontmatter is a boolean
+Bun.markdown.html("# b", { frontmatter: "yaml" });
+// @ts-expect-error the input is a string or a buffer
+Bun.markdown.frontmatter(1);

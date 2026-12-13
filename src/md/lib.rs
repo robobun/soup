@@ -7,6 +7,7 @@ pub(crate) mod blocks;
 pub(crate) mod compat;
 pub(crate) mod containers;
 pub mod entity;
+pub mod front_matter;
 pub mod helpers;
 pub mod html_renderer;
 pub mod inlines;

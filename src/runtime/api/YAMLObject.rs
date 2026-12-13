@@ -1023,12 +1023,22 @@ fn is_inf_suffix(str: &BunString, i: usize) -> bool {
 }
 
 pub(crate) fn parse<'a>(cx: &mut JsScope<'a>, input: JsBytes<'a>) -> JsResult<JSValue> {
+    parse_within(cx, input, ..)
+}
+
+/// [`parse`] of the bytes of `input` that `range` has: the front matter of a Markdown document.
+pub(crate) fn parse_within<'a>(
+    cx: &mut JsScope<'a>,
+    input: JsBytes<'a>,
+    range: impl core::slice::SliceIndex<[u8], Output = [u8]>,
+) -> JsResult<JSValue> {
     MarkedArgumentBuffer::new(|roots| {
         let mut pending = Vec::new();
         // SAFETY: parsing runs no JavaScript. Nor does making the values: what would is left in `pending`. What throws
         // returns without reading `input` again.
         let global = unsafe { cx.heap.global() };
-        let result = parse_to_values(global, input.get(&cx.heap), roots, &mut pending)?;
+        let input = input.get(&cx.heap).get(range).unwrap_or_default();
+        let result = parse_to_values(global, input, roots, &mut pending)?;
         let global = cx.global();
         for PendingProperty {
             mapping,

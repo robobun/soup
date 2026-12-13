@@ -18,6 +18,7 @@ export const Headings = b.union({ all: b.bool, each: HeadingOptions });
 const options = {
   autolinks: Autolinks.optional,
   headings: Headings.optional,
+  frontmatter: flag,
   tables: flag,
   strikethrough: flag,
   tasklists: flag,
@@ -110,6 +111,13 @@ const js = { capability: "js", throws: true } as const;
 
 export const markdown = b.namespace({
   html: { args: { input, options: MarkdownOptions.otherAsNull }, returns: b.string.utf8, expected, ...js },
+  /** A key of YAML that is not a string is converted to one, which can run JavaScript, once the block is parsed. */
+  frontmatter: {
+    args: { input },
+    returns: b.any,
+    expected: { input: "Expected a string or buffer to read the front matter of" },
+    ...js,
+  },
   ansi: { args: { input, theme: AnsiTheme.default({}) }, returns: b.string.utf8, expected, length: 2, ...js },
   /** The callbacks run while `input` is read. */
   render: {

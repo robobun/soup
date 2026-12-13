@@ -2257,6 +2257,10 @@ declare module "bun" {
    *
    * // With component overrides
    * const element = Bun.markdown.react("# Hello", { h1: MyHeadingComponent });
+   *
+   * // Read the front matter of a document
+   * const { data, content } = Bun.markdown.frontmatter("---\ntitle: Hello\n---\n# Heading\n");
+   * // data: { title: "Hello" }, content: "# Heading\n"
    * ```
    */
   namespace markdown {
@@ -2321,6 +2325,35 @@ declare module "bun" {
        * ```
        */
       headings?: boolean | { ids?: boolean; autolink?: boolean };
+      /**
+       * Leave out the front matter that the document starts with: the block
+       * between two `---` lines (YAML) or two `+++` lines (TOML). Without
+       * this, the block is Markdown like the rest, which renders as a
+       * thematic break and a heading. Default: `false`.
+       *
+       * {@link frontmatter Bun.markdown.frontmatter()} reads the block.
+       *
+       * @example
+       * ```ts
+       * Bun.markdown.html("---\ntitle: Hello\n---\n# Heading\n", { frontmatter: true });
+       * // "<h1>Heading</h1>\n"
+       * ```
+       */
+      frontmatter?: boolean;
+    }
+
+    /** What {@link frontmatter Bun.markdown.frontmatter()} returns. */
+    interface Frontmatter {
+      /**
+       * The front matter, parsed as `Bun.YAML.parse()` or `Bun.TOML.parse()`
+       * does. `{}` for a document that has none, and for a block with no key.
+       */
+      data: Record<string, unknown>;
+      /**
+       * The document behind the front matter: what follows the line of the
+       * closing delimiter. The whole input for a document that has none.
+       */
+      content: string;
     }
 
     /** A component that accepts props `P`: a function, class, or HTML tag name. */
@@ -2553,6 +2586,37 @@ declare module "bun" {
       input: string | NodeJS.TypedArray | DataView<ArrayBufferLike> | ArrayBufferLike,
       options?: Options,
     ): string;
+
+    /**
+     * Read the front matter of a markdown document: the metadata that a
+     * document starts with, between two `---` lines (YAML) or two `+++`
+     * lines (TOML).
+     *
+     * The block has to start on the first line. `yaml` or `toml` after the
+     * opening `---` or `+++` names the language, and `...` also ends a YAML
+     * block. A document without such a block has no front matter.
+     *
+     * @param input The markdown string or buffer to read
+     * @returns The parsed front matter as `data`, and the document without the block as `content`
+     * @throws {SyntaxError} If the block is not valid YAML or TOML, or if it is YAML that is not a mapping
+     *
+     * @example
+     * ```ts
+     * const { data, content } = Bun.markdown.frontmatter(`---
+     * title: Hello
+     * tags: [bun, markdown]
+     * ---
+     * # Heading
+     * `);
+     * data; // { title: "Hello", tags: ["bun", "markdown"] }
+     * content; // "# Heading\n"
+     *
+     * const html = Bun.markdown.html(content);
+     * ```
+     */
+    export function frontmatter(
+      input: string | NodeJS.TypedArray | DataView<ArrayBufferLike> | ArrayBufferLike,
+    ): Frontmatter;
 
     /**
      * Theme for ANSI terminal rendering.
