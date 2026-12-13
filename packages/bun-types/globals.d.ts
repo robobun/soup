@@ -57,6 +57,30 @@ declare module "bun" {
     type LibEmptyOrBunProgressEvent<T extends EventTarget> = LibDomIsLoaded extends true ? {} : Bun.BunProgressEvent<T>;
     type LibEmptyOrBunFileReader = LibDomIsLoaded extends true ? {} : Bun.BunFileReader;
 
+    /**
+     * lib.dom.d.ts declares `scheduler` and `URLPattern` since TypeScript 6.0. With an older one,
+     * {@link UseLibDomIfAvailable} would read the type of such a global from its own declaration,
+     * and every global that is declared with it would be `any`. Only lib.dom.d.ts declares `Window`.
+     */
+    type LibDomHasScheduler = typeof globalThis extends { Window: { prototype: { scheduler: any } } } ? true : false;
+    type UseLibDomSchedulerIfAvailable<Name extends PropertyKey, Otherwise> = LibDomHasScheduler extends true
+      ? typeof globalThis extends { [K in Name]: infer T }
+        ? T
+        : Otherwise
+      : Otherwise;
+
+    /**
+     * bun-types takes every version of `@types/node`, and `node:url` has no `URLPattern` in the older
+     * ones, such as 22. There, and without the lib.dom.d.ts of TypeScript 6.0, only bun-types declares
+     * the global `URLPattern`. Its instances are a {@link Bun.BunURLPattern}.
+     */
+    type NodeURLPatternOr<Otherwise> = typeof import("node:url") extends { URLPattern: infer T } ? T : Otherwise;
+    type LibEmptyOrBunURLPattern = LibDomHasScheduler extends true
+      ? {}
+      : typeof import("node:url") extends { URLPattern: any }
+        ? {}
+        : Bun.BunURLPattern;
+
     type LibEmptyOrReadableByteStreamController = LibDomIsLoaded extends true
       ? {}
       : import("node:stream/web").ReadableByteStreamController;
@@ -2046,6 +2070,43 @@ declare var FileReader: Bun.__internal.UseLibDomIfAvailable<
     readonly LOADING: 1;
     readonly DONE: 2;
   }
+>;
+
+// `@types/node` reads the global `scheduler` to tell whether lib.dom.d.ts declares `URLPattern`. With a
+// `scheduler` from anywhere else, its own declaration of `URLPattern` would refer to itself. This one comes
+// first: TypeScript reads the globals of a script file, as this one, before those of a `declare global`.
+interface URLPattern extends Bun.__internal.LibEmptyOrBunURLPattern {}
+/**
+ * Matches URLs against a pattern for each of their parts, as in a browser. A
+ * pattern can have named groups (`:id`), wildcards (`*`) and regular
+ * expressions (`(\d+)`).
+ *
+ * @example
+ * ```ts
+ * const pattern = new URLPattern({ pathname: "/users/:id" });
+ * pattern.test("https://example.com/users/1"); // true
+ * pattern.exec("https://example.com/users/1")?.pathname.groups.id; // "1"
+ * ```
+ *
+ * [MDN Reference](https://developer.mozilla.org/docs/Web/API/URLPattern)
+ */
+declare var URLPattern: Bun.__internal.UseLibDomSchedulerIfAvailable<
+  "URLPattern",
+  Bun.__internal.NodeURLPatternOr<{
+    prototype: URLPattern;
+    /**
+     * @param input The patterns of a URL in one string, such as `"/users/:id"`.
+     * @param baseURL What `URLPatternInit.baseURL` is, for a string `input`.
+     * With a `URLPatternInit` the constructor throws a `TypeError`.
+     */
+    new (input: string | Bun.URLPatternInit, baseURL: string, options?: Bun.URLPatternOptions): URLPattern;
+    /**
+     * @param input The patterns of a URL in one string, such as
+     * `"https://example.com/users/:id"`, or a pattern for each part. Without
+     * it the pattern matches every URL.
+     */
+    new (input?: string | Bun.URLPatternInit, options?: Bun.URLPatternOptions): URLPattern;
+  }>
 >;
 
 interface Performance extends Bun.__internal.LibPerformanceOrNodePerfHooksPerformance {}

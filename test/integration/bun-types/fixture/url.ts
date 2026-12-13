@@ -19,3 +19,7 @@ urlUrl.searchParams.toJSON();
 
 const urlSearchParams = new UrlURLSearchParams("hello");
 urlSearchParams.toJSON();
+
+new URLPattern({ pathname: "/users/:id" }).test("https://example.com/users/1") satisfies boolean;
+// @ts-expect-error URLPattern is a class, not `any`
+URLPattern satisfies number;

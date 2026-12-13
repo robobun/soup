@@ -1115,6 +1115,94 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  // Also runs on debug builds, like the @types/node@24 check above. The base
+  // fixture installs the latest @types/node, whose `node:url` declares
+  // `URLPattern`, so in the other checks the global has the type of `node:url`
+  // or of lib.dom.d.ts. The `node:url` of @types/node@22 declares none. There,
+  // and without the lib.dom.d.ts of TypeScript 6.0, only bun-types declares
+  // the global, and its instances are a `Bun.BunURLPattern`.
+  describe("URLPattern with @types/node@22", () => {
+    test("the global is the one that bun-types declares", async () => {
+      const checkDir = join(TEMP_DIR, "types-node-22-check");
+      const tsconfig = structuredClone(sourceTsconfig);
+      tsconfig.include = ["index.ts"];
+      await mkdir(checkDir, { recursive: true });
+      await cp(join(FIXTURE_SOURCE_DIR, "utilities.ts"), join(checkDir, "utilities.ts"));
+      await makeTree(checkDir, {
+        "package.json": JSON.stringify({ name: "types-node-22-check", private: true }),
+        "tsconfig.json": JSON.stringify(tsconfig, null, 2),
+        "index.ts": `import { expectType } from "./utilities.ts";
+
+           // node:url declares no URLPattern here, so the global is not the one of node:url.
+           expectType<typeof import("node:url") extends { URLPattern: any } ? true : false>().is<false>();
+
+           const init: Bun.URLPatternInit = { pathname: "/users/:id", baseURL: "https://example.com" };
+           const options: Bun.URLPatternOptions = { ignoreCase: true };
+           const pattern = new URLPattern(init, options);
+           expectType(pattern).is<URLPattern>();
+           expectType<URLPattern>().is<Bun.BunURLPattern>();
+           expectType(URLPattern.prototype).is<URLPattern>();
+           expectType(new URLPattern("/users/:id", "https://example.com", options)).is<URLPattern>();
+           expectType(new URLPattern("/users/:id", "https://example.com")).is<URLPattern>();
+           expectType(new URLPattern("https://example.com/users/:id")).is<URLPattern>();
+           expectType(new URLPattern()).is<URLPattern>();
+
+           expectType(pattern.test("https://example.com/users/1")).is<boolean>();
+           expectType(pattern.test("/users/1", "https://example.com")).is<boolean>();
+           expectType(pattern.test({ pathname: "/users/1" })).is<boolean>();
+           expectType(pattern.test()).is<boolean>();
+
+           const result = pattern.exec("/users/1", "https://example.com");
+           expectType(result).is<Bun.URLPatternResult | null>();
+           expectType(pattern.exec({ pathname: "/users/1" })).is<Bun.URLPatternResult | null>();
+           if (result) {
+             expectType(result.inputs).is<(string | Bun.URLPatternInit)[]>();
+             expectType(result.pathname).is<Bun.URLPatternComponentResult>();
+             expectType(result.pathname.input).is<string>();
+             expectType(result.pathname.groups).is<Record<string, string | undefined>>();
+             const { protocol, username, password, hostname, port, search, hash } = result;
+             expectType([protocol, username, password, hostname, port, search, hash]).is<Bun.URLPatternComponentResult[]>();
+           }
+
+           expectType(pattern.hasRegExpGroups).is<boolean>();
+           const { protocol, username, password, hostname, port, pathname, search, hash } = pattern;
+           expectType([protocol, username, password, hostname, port, pathname, search, hash]).is<string[]>();
+           // @ts-expect-error the parts of a pattern are read-only
+           pattern.pathname = "/";
+
+           // @ts-expect-error URLPattern is not any
+           URLPattern satisfies number;`,
+      });
+      await $`cd ${checkDir} && bun add @types/node@22`.quiet();
+      await cp(join(BASE_FIXTURE_DIR, "node_modules", "bun-types"), join(checkDir, "node_modules", "bun-types"), {
+        recursive: true,
+      });
+      await cp(
+        join(BASE_FIXTURE_DIR, "node_modules", "@types", "bun"),
+        join(checkDir, "node_modules", "@types", "bun"),
+        { recursive: true },
+      );
+
+      // Guard against resolution drift silently checking a node:url that declares URLPattern.
+      const nodeTypesPkg = await Bun.file(join(checkDir, "node_modules", "@types", "node", "package.json")).json();
+      expect(nodeTypesPkg.version).toStartWith("22.");
+
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), join(BASE_FIXTURE_DIR, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
+        env: bunEnv,
+        cwd: checkDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      expect(stderr.trim()).toBe("");
+      expect(stdout.trim()).toBe("");
+      expect(exitCode).toBe(0);
+    });
+  });
+
   // Runs on debug builds too: one install plus tsc over a single file.
   // With the isolated linker and the global store, bun-types lives under
   // <cache>/links/ and its imports resolve only through the dependencies it
