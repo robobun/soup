@@ -17,6 +17,8 @@ pub(crate) mod compression_stream_coder;
 pub(crate) mod cookie;
 #[path = "webcore/CookieMap.rs"]
 pub(crate) mod cookie_map;
+#[path = "webcore/CookieSignature.rs"]
+pub(crate) mod cookie_signature;
 #[path = "webcore/Crypto.rs"]
 pub(crate) mod crypto;
 #[path = "webcore/DOMFormData.rs"]

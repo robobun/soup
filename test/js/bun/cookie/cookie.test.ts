@@ -1,6 +1,8 @@
 import { jscDescribe } from "bun:jsc";
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
+import { serializeSigned } from "hono/utils/cookie";
+import { createRequire } from "node:module";
 
 describe("Bun.Cookie validation tests", () => {
   describe("expires validation", () => {
@@ -710,4 +712,128 @@ test.each(["Cookie", "CookieMap"] as const)("Bun.%s is a function like any other
   const constructor = Bun[name];
   expect(Object.getPrototypeOf(constructor)).toBe(Function.prototype);
   expect(constructor).toBeInstanceOf(Function);
+});
+
+describe("Bun.Cookie.sign and Bun.Cookie.unsign", () => {
+  const secret = "keyboard cat";
+  // What `sign(value, secret)` of the cookie-signature package returns.
+  const signatureOf = (value: string, key: string | Uint8Array) =>
+    new Bun.CryptoHasher("sha256", key).update(value).digest("base64").replace(/=+$/, "");
+
+  test("sign appends the HMAC-SHA256 of the value, in base64 without padding", () => {
+    expect(Bun.Cookie.sign("hello", secret)).toBe("hello.xz6khi6+oL1pnNhBgjk3Nr1CX2sxTjJiO9pKXaHZ33E");
+    for (const value of ["", "a", "user-42", "with.dots.in.it", "héllo ☃ 👋", "a".repeat(5000)]) {
+      expect(Bun.Cookie.sign(value, secret)).toBe(`${value}.${signatureOf(value, secret)}`);
+    }
+  });
+
+  test("unsign returns the value that was signed with the secret", () => {
+    for (const value of ["", "a", "user-42", "with.dots.in.it", "héllo ☃ 👋", "a".repeat(5000)]) {
+      expect(Bun.Cookie.unsign(Bun.Cookie.sign(value, secret), secret)).toBe(value);
+    }
+  });
+
+  test("unsign returns null for a value that the secret did not sign", () => {
+    const signed = Bun.Cookie.sign("user-42", secret);
+    const [, signature] = signed.split(".");
+    expect({
+      otherSecret: Bun.Cookie.unsign(signed, "keyboard dog"),
+      otherValue: Bun.Cookie.unsign(`user-43.${signature}`, secret),
+      longerValue: Bun.Cookie.unsign(`admin.${signed}`, secret),
+      changedSignature: Bun.Cookie.unsign(signed.slice(0, -1) + (signed.endsWith("A") ? "B" : "A"), secret),
+      shorterSignature: Bun.Cookie.unsign(signed.slice(0, -1), secret),
+      longerSignature: Bun.Cookie.unsign(signed + "A", secret),
+      noSignature: Bun.Cookie.unsign("user-42", secret),
+      emptySignature: Bun.Cookie.unsign("user-42.", secret),
+      onlySignature: Bun.Cookie.unsign(signature, secret),
+      empty: Bun.Cookie.unsign("", secret),
+    }).toEqual({
+      otherSecret: null,
+      otherValue: null,
+      longerValue: null,
+      changedSignature: null,
+      shorterSignature: null,
+      longerSignature: null,
+      noSignature: null,
+      emptySignature: null,
+      onlySignature: null,
+      empty: null,
+    });
+  });
+
+  test("unsign returns null for no value", () => {
+    expect(Bun.Cookie.unsign(null, secret)).toBeNull();
+    expect(Bun.Cookie.unsign(undefined, secret)).toBeNull();
+    expect(Bun.Cookie.unsign(new Bun.CookieMap().get("session"), secret)).toBeNull();
+  });
+
+  test("unsign reads the signatures of other libraries", () => {
+    // "+" and "/" are in these two signatures.
+    const value = "v0";
+    const signature = signatureOf(value, secret);
+    expect(signature).toContain("+");
+    expect(signature).toContain("/");
+    const urlSafe = signature.replaceAll("+", "-").replaceAll("/", "_");
+    expect(Bun.Cookie.unsign(`${value}.${signature}=`, secret)).toBe(value);
+    expect(Bun.Cookie.unsign(`${value}.${urlSafe}`, secret)).toBe(value);
+    expect(Bun.Cookie.unsign(`${value}.${urlSafe}=`, secret)).toBe(value);
+    expect(Bun.Cookie.unsign(`${value}.${signature}==`, secret)).toBeNull();
+  });
+
+  test("the secret is a string or the bytes of a buffer", () => {
+    const bytes = new Uint8Array(32).map((_, index) => index * 7);
+    const signed = Bun.Cookie.sign("value", bytes);
+    expect(signed).toBe(`value.${signatureOf("value", bytes)}`);
+    expect(Bun.Cookie.unsign(signed, bytes.buffer)).toBe("value");
+    expect(Bun.Cookie.unsign(signed, new DataView(bytes.buffer))).toBe("value");
+    expect(Bun.Cookie.unsign(signed, Buffer.from(bytes))).toBe("value");
+    expect(Bun.Cookie.unsign(signed, bytes.subarray(1))).toBeNull();
+    // A string is its UTF-8.
+    expect(Bun.Cookie.sign("value", "sécret")).toBe(Bun.Cookie.sign("value", new TextEncoder().encode("sécret")));
+  });
+
+  test("cookie-signature signs and verifies the same values", () => {
+    // The copy that Express depends on.
+    const cookieSignature = createRequire(require.resolve("express"))("cookie-signature");
+    for (const value of ["", "user-42", "with.dots.in.it", "héllo ☃ 👋"]) {
+      const signed = cookieSignature.sign(value, secret);
+      expect(Bun.Cookie.sign(value, secret)).toBe(signed);
+      expect(Bun.Cookie.unsign(signed, secret)).toBe(value);
+      expect(cookieSignature.unsign(Bun.Cookie.sign(value, secret), secret)).toBe(value);
+      expect(cookieSignature.unsign(Bun.Cookie.sign(value, "keyboard dog"), secret)).toBe(false);
+    }
+  });
+
+  test("a cookie that Hono signed is read", async () => {
+    const pair = await serializeSigned("session", "user-42", secret);
+    expect(pair).toEndWith("%3D");
+    expect(new Bun.CookieMap(pair).getSigned("session", secret)).toBe("user-42");
+    expect(new Bun.CookieMap(pair).getSigned("session", "keyboard dog")).toBeNull();
+  });
+
+  test("a rotated secret is tried after the new one", () => {
+    const [previous, next] = ["old secret", "new secret"];
+    const old = Bun.Cookie.sign("user-42", previous);
+    expect(Bun.Cookie.unsign(old, next) ?? Bun.Cookie.unsign(old, previous)).toBe("user-42");
+  });
+
+  test("invalid arguments throw", () => {
+    expect(() => Bun.Cookie.sign("value", "")).toThrow("secret must not be empty");
+    expect(() => Bun.Cookie.sign("value", new Uint8Array(0))).toThrow("secret must not be empty");
+    expect(() => Bun.Cookie.unsign("value.signature", "")).toThrow("secret must not be empty");
+    // @ts-expect-error
+    expect(() => Bun.Cookie.sign("value")).toThrow(expect.objectContaining({ code: "ERR_MISSING_ARGS" }));
+    // @ts-expect-error
+    expect(() => Bun.Cookie.unsign("value.signature")).toThrow(expect.objectContaining({ code: "ERR_MISSING_ARGS" }));
+    // @ts-expect-error
+    expect(() => Bun.Cookie.sign(42, secret)).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+    // @ts-expect-error
+    expect(() => Bun.Cookie.sign("value", 42)).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+    // @ts-expect-error
+    expect(() => Bun.Cookie.unsign(42, secret)).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+    // @ts-expect-error
+    expect(() => Bun.Cookie.unsign("value.signature", {})).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
+    );
+  });
 });

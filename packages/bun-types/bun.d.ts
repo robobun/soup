@@ -14926,6 +14926,44 @@ declare module "bun" {
      * Creates a cookie from a name, value, and optional attributes
      */
     static from(name: string, value: string, options?: CookieInit): Cookie;
+
+    /**
+     * Signs a cookie value, so that a client cannot change it without the server noticing.
+     *
+     * The result is the value, a `.`, and the HMAC-SHA256 of the value in base64 without padding.
+     * This is the format of the `cookie-signature` package, which Express uses.
+     * The value stays readable: signing is not encryption.
+     *
+     * @param value - The value to sign
+     * @param secret - The key of the HMAC: a string, or the bytes of a buffer. Must not be empty
+     * @returns `value` followed by `.` and its signature
+     *
+     * @example
+     * ```ts
+     * const signed = Bun.Cookie.sign("user-42", "keyboard cat");
+     * // "user-42.WBqVuXOWVCMbLi4+DojS08tckgPH9UvrySXAd6OYYHw"
+     * cookies.set("session", signed, { httpOnly: true });
+     * ```
+     */
+    static sign(value: string, secret: StringOrBuffer | DataView): string;
+
+    /**
+     * Verifies a value that {@link Cookie.sign} made, and returns the value without its signature.
+     *
+     * The comparison takes the same time whether the signature is right or wrong. To rotate a
+     * secret, try the new one first: `Cookie.unsign(value, next) ?? Cookie.unsign(value, previous)`.
+     *
+     * @param value - A signed value. `null` and `undefined` are returned as `null`, so the result of `cookies.get()` can be passed as it is
+     * @param secret - The secret that the value was signed with
+     * @returns The original value, or `null` if the signature is missing or was not made with `secret`
+     *
+     * @example
+     * ```ts
+     * const userId = Bun.Cookie.unsign(req.cookies.get("session"), process.env.COOKIE_SECRET!);
+     * if (userId === null) return new Response("Unauthorized", { status: 401 });
+     * ```
+     */
+    static unsign(value: string | null | undefined, secret: StringOrBuffer | DataView): string | null;
   }
 
   /**
@@ -14982,6 +15020,29 @@ declare module "bun" {
      * @param options - Cookie options including name and value
      */
     set(options: CookieInit): void;
+
+    /**
+     * Gets the value of a cookie that was signed with `secret`, without its signature.
+     *
+     * The same as `Bun.Cookie.unsign(cookies.get(name), secret)`.
+     *
+     * @param name - The name of the cookie to retrieve
+     * @param secret - The secret that the cookie was signed with
+     * @returns The original value, or `null` if the cookie does not exist, is not signed, or was not signed with `secret`
+     */
+    getSigned(name: string, secret: StringOrBuffer | DataView): string | null;
+
+    /**
+     * Adds or updates a cookie whose value is signed with `secret`.
+     *
+     * The same as `cookies.set(name, Bun.Cookie.sign(value, secret), options)`.
+     *
+     * @param name - The name of the cookie
+     * @param value - The value to sign
+     * @param secret - The key of the HMAC: a string, or the bytes of a buffer. Must not be empty
+     * @param options - Optional cookie attributes
+     */
+    setSigned(name: string, value: string, secret: StringOrBuffer | DataView, options?: CookieInit): void;
 
     /**
      * Removes a cookie from the map.

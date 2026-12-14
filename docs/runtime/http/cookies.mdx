@@ -55,6 +55,31 @@ Bun.serve({
 });
 ```
 
+## Signed cookies
+
+A client can change the cookies that it stores. To notice a value that the server did not set, sign it: `setSigned()` appends an HMAC-SHA256 signature to the value, and `getSigned()` returns the value only if its signature was made with the same secret.
+
+```ts
+const secret = process.env.COOKIE_SECRET!;
+
+Bun.serve({
+  routes: {
+    "/login": req => {
+      req.cookies.setSigned("session", "user-42", secret, { httpOnly: true, secure: true });
+      return new Response("Login successful");
+    },
+    "/me": req => {
+      // null for no cookie, and for one that the client changed
+      const session = req.cookies.getSigned("session", secret);
+      if (session === null) return new Response("Unauthorized", { status: 401 });
+      return new Response(`Hello, ${session}`);
+    },
+  },
+});
+```
+
+The value stays readable by the client: signing is not encryption. See [`Bun.Cookie.sign()`](/runtime/cookies#static-methods) for the format and for the rotation of a secret.
+
 ## Deleting cookies
 
 To delete a cookie, use the `delete` method on the `request.cookies` (`CookieMap`) object:

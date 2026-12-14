@@ -17773,6 +17773,141 @@ of them under `src/js/ahead-of-time/`), `src/js/builtins.d.ts`,
 `test/js/bun/module-graph/module-graph-callbacks.test.ts`, `test/internal/trim/features.test.ts`,
 `test/integration/bun-types/bun-types.test.ts`, `test/integration/bun-types/fixture/globals.ts`.
 
+### 2026-12-14: `Bun.Cookie.sign()`, `Bun.Cookie.unsign()`, `cookies.setSigned()` and `cookies.getSigned()`, a cookie that a client cannot change
+
+A cookie is stored by the client, and the client can send back anything. A session id, a user id or
+a "remember me" flag in a cookie is safe only if the server can tell that it wrote the value, and
+every framework has a helper for that: `cookie-parser` of Express, `@fastify/cookie`,
+`setSignedCookie()` of Hono, the `cookie: { secrets }` of Elysia. `Bun.serve` has `req.cookies`, a
+`Bun.CookieMap`, and it had no such helper: a program wrote the HMAC itself or took
+`cookie-signature` from npm. Now:
+
+```ts
+const secret = process.env.COOKIE_SECRET!;
+
+Bun.serve({
+  routes: {
+    "/login": req => {
+      req.cookies.setSigned("session", "user-42", secret, {
+        httpOnly: true,
+        secure: true,
+      });
+      return new Response("Logged in");
+    },
+    "/me": req => {
+      const session = req.cookies.getSigned("session", secret); // null: no cookie, or not ours
+      if (session === null)
+        return new Response("Unauthorized", { status: 401 });
+      return new Response(`Hello, ${session}`);
+    },
+  },
+});
+
+Bun.Cookie.sign("user-42", "keyboard cat"); // "user-42.WBqVuXOWVCMbLi4+DojS08tckgPH9UvrySXAd6OYYHw"
+Bun.Cookie.unsign(
+  "user-42.WBqVuXOWVCMbLi4+DojS08tckgPH9UvrySXAd6OYYHw",
+  "keyboard cat",
+); // "user-42"
+Bun.Cookie.unsign(
+  "admin.WBqVuXOWVCMbLi4+DojS08tckgPH9UvrySXAd6OYYHw",
+  "keyboard cat",
+); // null
+Bun.Cookie.unsign(value, newSecret) ?? Bun.Cookie.unsign(value, oldSecret); // a rotated secret
+```
+
+The rules:
+
+- A signed value is the value, a `.`, and the HMAC-SHA256 of the value in base64 without padding.
+  This is the format of the `cookie-signature` package, byte for byte: a test signs with the copy
+  that Express 4.18 depends on and verifies with Bun, and the other way. A cookie of Express has
+  `s:` in front of it, which a program removes. The value stays readable: this is a signature, not
+  encryption.
+- The secret is a string, which is its UTF-8, or the bytes of a `TypedArray`, a `DataView` or an
+  `ArrayBuffer`. An empty secret throws, because it signs for anyone. Anything else throws
+  `ERR_INVALID_ARG_TYPE`.
+- `unsign()` returns the value, or `null`: for `null` and `undefined` (so the result of
+  `cookies.get()` goes in as it is), for a value without a `.`, and for a signature that the
+  secret did not make. The signature is what follows the last `.`, so a value can have dots.
+- `unsign()` also reads a signature in the URL-safe alphabet and one with the `=` at its end, which
+  is what Hono 4.7 writes: a test reads a cookie of its `serializeSigned()`. Hono does not read a
+  signature without the `=`, so this goes one way. `sign()` writes one form only.
+- The two signatures are compared by `CRYPTO_memcmp` of BoringSSL, so the time of a call does not
+  tell how much of a forged signature is right.
+- `cookies.setSigned(name, value, secret, options)` is `cookies.set(name, Bun.Cookie.sign(value,
+secret), options)`, and `cookies.getSigned(name, secret)` is `Bun.Cookie.unsign(cookies.get(name),
+secret)`. Each is one call into native code.
+- A secret is one secret. To rotate, a program tries the new one and then the old one with `??`:
+  an array of secrets would be a second way to write the same line.
+
+How it is built. `src/runtime/webcore/CookieSignature.rs` is 50 lines without `unsafe`: an HMAC
+through `bun_sha_hmac`, as `Bun.CSRF` makes its tokens, and a comparison of the 43 characters of
+the signature. The four functions are rows of `Cookie.bind.ts`. The table of built-ins of the
+ahead-of-time compiler describes `Bun.CookieMap` by hand, so it has a row for each of the two
+methods, and `own-properties.txt` lists the four names. A program that signs nothing pays nothing:
+`set()` calls the same five lines as before, now as a function that `setSigned()` calls too.
+
+What it is not:
+
+- No encryption. `Bun.Cookie.seal()` with an AEAD is a day of its own.
+- No secret in `Bun.serve({ ... })` that signs every cookie. Which cookies are signed is said where
+  they are set and read.
+- No `s:` prefix and no `signedCookies` object, which are conventions of Express.
+
+The rebase of the day, onto 43 commits of upstream (oven-sh/bun@56aa79995e3). It was the widest
+so far, because six of the 43 change a shape that many patches stand on.
+
+- 28 of the 104 patches had conflicts, and all were ported by hand. By the commit of upstream:
+  - oven-sh/bun#50680 passes the lockfile and the fields of the package manager as separate
+    borrows. `parse_checking_engines()` (`engines.bun`, `devEngines`) takes the
+    `PackageParseContext`, which got two flags, `check_engines` and `runtime_auto_install` (the
+    second is for `jsr:`). The loader of `bun.lock` takes the options and not the manager, so the
+    merge of a conflicted `bun.lock` is `Lockfile::load_from_dir_merging()`, and
+    `load_lockfile_from_cwd_for_install()` is safe code now. A `jsr:` argument is read in the new
+    `UpdateRequest::parse_positional()`, and the helpers of `--catalog` take the lockfile. The
+    migration of `package-lock.json` has the cache of package.json files as a field.
+  - oven-sh/bun#50659 reads a `Resolution` through `kind()`. `#semver:`, `path:`,
+    `blockExoticSubdeps`, `bun pm sbom` and `bun pm ls --json` match on it, and no patch calls
+    `repository()` or `github()` any more.
+  - oven-sh/bun#50666 splits `ChunkOutput` from `Chunk`. The `.LEGAL.txt` text of a chunk
+    (`legalComments`) is a field of the output, and `clean` reads it there.
+  - oven-sh/bun#50608 removes arms that cannot run. The file tests of `[[ ]]` are a function
+    pointer over the two `stat` results, as upstream made `-f`, `-d` and `-c` one over the mode.
+    `$((...))` and `${...}` come out of `expand_simple_no_io()` as an enum, where upstream
+    returns the command substitution.
+  - oven-sh/bun#50672 gives the parser a borrowed host. The loaders `bytes`, `dataurl` and `base64`
+    take the `define` of the caller, and `inject` asks the worker for its `define` by target before
+    the host borrows the transpiler.
+  - oven-sh/bun#50607 and oven-sh/bun#50689: `bun upgrade <version>`, presigned POST, conditional
+    writes of S3 (the flag of a precondition is in the state of the HTTP thread), `%c`, `needsRehash`.
+  - Both sides took bit 23 of the import record flags (`inject` has bit 24 now) and version 55 of
+    the transpiler cache (`import.meta.hot` has 56).
+- 19 more patches merged and did not build: a `Blob` is made without a global object (`integrity`,
+  S3 copy, `node:sea`), the input of a shell builtin is the `Blob` itself (`wc`, `head`, `tail`,
+  `sort`, `uniq`, `cut`), a `JsCell` is gone (cursors), `runtime_hooks()` is no `Option`
+  (`scheduler`), and eight more of one line. Each fix is in the patch that it belongs to.
+- Nothing was dropped. The stack has 105 patches.
+- A debug build of the tip was made. The 176 test files that the stack touches ran on it, three at
+  a time: 22,419 tests pass. 39 reached the 5 seconds of a test while the machine built this
+  commit, in `test-environment.test.ts` and the two `module-graph` files, and those files pass
+  alone (119, 301 and 421). 19 fail as on the days before: ten of `sql.test.ts`, three of
+  `sql-debug.test.ts`, and one each of `test-aot.test.ts`, `plugins.test.ts`, `snapshot.test.ts`,
+  `serve.test.ts`, `serve-types.test.ts` and `process.test.js`. No build of upstream alone was made
+  to compare with.
+- GitHub Actions is still off for the fork (a dispatch answers "Actions has been disabled for this
+  repository"). The source lints (264) and the types test (32) ran in the container and pass.
+- With this commit: the 16 new tests pass on the debug build, and all 16 fail on the released 1.4.3
+  (`USE_SYSTEM_BUN=1`). The three files they are in pass (142), and so do `cookie.test.js` and
+  `request-cookies.test.ts` (103) and the two tests of the table of built-ins (`own-properties`,
+  `rows-of-the-host-are-held-by-calls-written-by-hand`). No release build was made, so the programs
+  under `test/aot` that need one did not run. Nothing ran on macOS or Windows.
+
+Files: `src/runtime/webcore/CookieSignature.rs` (new), `src/runtime/webcore/Cookie.rs`,
+`src/runtime/webcore/CookieMap.rs`, `src/runtime/webcore/Cookie.bind.ts`, `src/runtime/webcore.rs`,
+`src/codegen/builtins/host/web-values.builtins.ts`, `src/codegen/builtins/data/own-properties.txt`,
+`packages/bun-types/bun.d.ts`, `docs/runtime/cookies.mdx`, `docs/runtime/http/cookies.mdx`,
+`test/js/bun/cookie/cookie.test.ts`, `test/js/bun/cookie/cookie-map.test.ts`,
+`test/js/bun/http/bun-serve-cookies.test.ts`, `test/integration/bun-types/fixture/bun.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

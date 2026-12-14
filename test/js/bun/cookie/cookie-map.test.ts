@@ -620,3 +620,75 @@ describe.each([
       expect(new Bun.CookieMap(store(`a=${before}${value}`)).get("a")).toBe(before + expected);
   });
 });
+
+describe("signed cookies", () => {
+  const secret = "keyboard cat";
+
+  test("setSigned sets the value with its signature, and the options of set", () => {
+    const map = new Bun.CookieMap();
+    map.setSigned("session", "user-42", secret, { httpOnly: true, maxAge: 60 });
+    expect(map.get("session")).toBe(Bun.Cookie.sign("user-42", secret));
+    expect(map.toSetCookieHeaders()).toEqual([
+      `session=${encodeURIComponent(Bun.Cookie.sign("user-42", secret))}; Path=/; Max-Age=60; HttpOnly; SameSite=Lax`,
+    ]);
+  });
+
+  test("getSigned returns the value of a cookie that the secret signed", () => {
+    const map = new Bun.CookieMap({ plain: "user-42" });
+    map.setSigned("session", "user-42", secret);
+    map.setSigned("other", "héllo ☃.with.dots", new Uint8Array([1, 2, 3]));
+    expect({
+      session: map.getSigned("session", secret),
+      wrongSecret: map.getSigned("session", "keyboard dog"),
+      other: map.getSigned("other", new Uint8Array([1, 2, 3])),
+      plain: map.getSigned("plain", secret),
+      missing: map.getSigned("missing", secret),
+    }).toEqual({
+      session: "user-42",
+      wrongSecret: null,
+      other: "héllo ☃.with.dots",
+      plain: null,
+      missing: null,
+    });
+  });
+
+  test("getSigned reads a signed cookie of a Cookie header", () => {
+    // "+" and "/" are in this signature, and a client sends them as they are or escaped.
+    const signed = Bun.Cookie.sign("v0", secret);
+    expect(signed).toMatch(/\+.*\/|\/.*\+/);
+    expect(new Bun.CookieMap(`a=1; session=${signed}; b=2`).getSigned("session", secret)).toBe("v0");
+    expect(new Bun.CookieMap(`session=${encodeURIComponent(signed)}`).getSigned("session", secret)).toBe("v0");
+    // What a client made of another value does not verify.
+    const forged = signed.replace("v0", "v1");
+    expect(new Bun.CookieMap(`session=${forged}`).getSigned("session", secret)).toBeNull();
+  });
+
+  test("a signed cookie replaces a cookie of the same name, and set replaces it", () => {
+    const map = new Bun.CookieMap("session=client");
+    map.setSigned("session", "server", secret);
+    expect(map.size).toBe(1);
+    expect(map.getSigned("session", secret)).toBe("server");
+    map.set("session", "plain");
+    expect(map.getSigned("session", secret)).toBeNull();
+    map.delete("session");
+    expect(map.getSigned("session", secret)).toBeNull();
+  });
+
+  test("invalid arguments throw and change nothing", () => {
+    const map = new Bun.CookieMap();
+    expect(() => map.setSigned("session", "value", "")).toThrow("secret must not be empty");
+    expect(() => map.getSigned("session", "")).toThrow("secret must not be empty");
+    // @ts-expect-error
+    expect(() => map.setSigned("session", "value")).toThrow(expect.objectContaining({ code: "ERR_MISSING_ARGS" }));
+    // @ts-expect-error
+    expect(() => map.getSigned("session")).toThrow(expect.objectContaining({ code: "ERR_MISSING_ARGS" }));
+    // @ts-expect-error
+    expect(() => map.setSigned("session", "value", 42)).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
+    );
+    expect(() => map.setSigned("session", "value", secret, { sameSite: "sideways" as any })).toThrow();
+    expect(() => map.setSigned("", "value", secret)).toThrow();
+    expect(map.size).toBe(0);
+    expect(map.toSetCookieHeaders()).toEqual([]);
+  });
+});

@@ -19,6 +19,7 @@ use bun_jsc::{ErrorCode, JSGlobalObject, JSObject, JSString, JsResult};
 use bun_ptr::{CellExt as _, CellRefCounted, RefPtr};
 use bun_url::uri_component::{self, URI_COMPONENT};
 
+use super::cookie_signature;
 use crate::generated_bindgen::cookie::{
     CookieJSON, CookieOption, CookieSameSite as SameSite, js_Cookie as js,
 };
@@ -71,6 +72,14 @@ fn is_cookie_value(value: EncodedSlice<'_>) -> bool {
         value
     };
     octets.is_made_of(&COOKIE_OCTET)
+}
+
+/// An empty key signs, and so would let anyone sign.
+pub(super) fn require_secret<'a>(heap: &JsHeap<'a>, secret: &[u8]) -> Result<'a, ()> {
+    if secret.is_empty() {
+        return Err(heap.invalid_arguments(format_args!("secret must not be empty")));
+    }
+    Ok(())
 }
 
 fn validate_path(path: &WTFString) -> core::result::Result<(), Invalid> {
@@ -601,6 +610,21 @@ impl Cookie {
         let options = options.unwrap_or(JsLocal::UNDEFINED);
         let data = CookieData::with_options(cx, (name, value), options)?;
         Ok(Self { data }.into_js(&cx.heap))
+    }
+
+    pub(crate) fn sign<'a>(heap: &JsHeap<'a>, value: &[u8], secret: &[u8]) -> Result<'a, Vec<u8>> {
+        require_secret(heap, secret)?;
+        Ok(cookie_signature::sign(value, secret).ok_or(AllocError)?)
+    }
+
+    /// `None` for no value, and for one that `secret` did not sign.
+    pub(crate) fn unsign<'a>(
+        heap: &JsHeap<'a>,
+        value: Option<&'a [u8]>,
+        secret: &[u8],
+    ) -> Result<'a, Option<&'a [u8]>> {
+        require_secret(heap, secret)?;
+        Ok(value.and_then(|signed| cookie_signature::unsign(signed, secret)))
     }
 
     pub(crate) fn get_name<'a>(&self, heap: &JsHeap<'a>) -> Text<'a> {
