@@ -17,8 +17,9 @@ use bun_url::uri_component;
 use bun_uws::AnyResponse;
 
 use super::cookie::{
-    Cookie, CookieData, CookieRef, Scope, get_option, options_are_no_object, trim,
+    Cookie, CookieData, CookieRef, Scope, get_option, options_are_no_object, require_secret, trim,
 };
+use super::cookie_signature;
 use crate::generated_bindgen::cookie::{CookieOption, js_CookieMapIterator};
 
 type Text<'a> = JsLocal<'a, JSString>;
@@ -286,11 +287,47 @@ impl CookieMap {
             let value = StringType::Usv.convert(cx, value)?;
             CookieData::with_options(cx, (name, value), options)?
         };
+        self.put(cx, cookie)
+    }
+
+    fn put<'a>(&self, cx: &mut JsScope<'a>, cookie: CookieRef) -> Result<'a, ()> {
         let mut cookies = self.cookies.borrow_mut();
         let removed = cookies.remove(&cookie.name);
         cookies.push_modified(cookie);
         drop(cookies);
         Ok(cx.heap.release(removed)?)
+    }
+
+    /// The value of the cookie that [`set_signed`](Self::set_signed) wrote with `secret`.
+    /// `None` for no cookie, and for one that `secret` did not sign.
+    pub(crate) fn get_signed<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        name: Text<'a>,
+        secret: &[u8],
+    ) -> Result<'a, Option<Vec<u8>>> {
+        require_secret(heap, secret)?;
+        let name = name.resolve(heap)?;
+        let value = self.cookies.borrow().find(&name, |signed| {
+            cookie_signature::unsign(&signed.to_utf8(), secret).map(<[u8]>::to_vec)
+        });
+        Ok(value.flatten())
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // copies: the options are read by script
+    pub(crate) fn set_signed<'a>(
+        &self,
+        cx: &mut JsScope<'a>,
+        name: WTFString,
+        value: WTFString,
+        secret: Vec<u8>,
+        options: JsLocal<'a>,
+    ) -> Result<'a, ()> {
+        require_secret(&cx.heap, &secret)?;
+        let signed = cookie_signature::sign(&value.to_utf8(), &secret).ok_or(AllocError)?;
+        let signed = WTFString::try_from_utf8(&signed)?;
+        let cookie = CookieData::with_options(cx, (name, signed), options)?;
+        self.put(cx, cookie)
     }
 
     pub(crate) fn delete<'a>(

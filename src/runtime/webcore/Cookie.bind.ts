@@ -32,6 +32,8 @@ const convertsItself = { ...accessor, ...heap, setter: { capability: "js" } } as
 const serialize = { returns: b.string.local, rustName: "to_js_string", ...heap } as const;
 const toJSON = { returns: b.object, rustName: "to_json", calledFromCpp: true, ...heap } as const;
 const creates = { returns: b.self, configurable: false } as const;
+/** The key of the HMAC: a string as its UTF-8, or the bytes of a buffer. */
+const secret = b.bytes({ from: ["string", "buffer"] });
 
 export const Cookie = b.class({
   rustPath: "crate::webcore::Cookie",
@@ -55,6 +57,13 @@ export const Cookie = b.class({
       length: 3,
       ...creates,
       ...js,
+    },
+    sign: { args: { value: b.string.utf8, secret }, requiredArguments: 2, returns: b.string.utf8, ...heap },
+    unsign: {
+      args: { value: b.string.utf8.nullable, secret },
+      requiredArguments: 2,
+      returns: b.string.utf8.nullable,
+      ...heap,
     },
   },
   proto: {
@@ -90,6 +99,23 @@ export const CookieMap = b.class({
     toSetCookieHeaders: { returns: b.jsArray, ...heap },
     has: { ...lookUp, returns: b.bool },
     set: { args: { first: b.any.ifPassed, value: b.any.ifPassed, options: b.any }, length: 2, ...js },
+    getSigned: {
+      args: { name: b.string.usv.local, secret },
+      requiredArguments: 2,
+      returns: b.string.utf8.nullable,
+      ...heap,
+    },
+    setSigned: {
+      args: {
+        name: b.string.usv.wtf,
+        value: b.string.usv.wtf,
+        secret: b.bytes({ from: ["string", "buffer"], held: "copied" }),
+        options: b.any,
+      },
+      requiredArguments: 3,
+      length: 3,
+      ...js,
+    },
     delete: { args: { first: b.any.ifPassed, options: b.any.ifPassed }, length: 1, ...js },
     entries: iterates,
     keys: iterates,

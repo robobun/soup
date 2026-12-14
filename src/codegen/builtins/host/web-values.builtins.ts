@@ -544,6 +544,31 @@ export default b.declarations(
         implementation: b.hostCall,
       },
     ],
+    // The value that a key signed, or null. The key is a string or the bytes of a buffer, and anything else throws.
+    getSigned: {
+      ...stateRead,
+      ...operandCodeOnly,
+      args: { name: b.any.optional, secret: b.any.optional },
+      returns: stringOrNull,
+      throws: true,
+      uses: { this: readsState, name: convertedToCharacters, secret: [b.everything] },
+      implementation: b.hostCall,
+    },
+    // As `set` with a name and a value, which is signed with the key first.
+    setSigned: {
+      ...stateChanged,
+      ...operandCodeOnly,
+      args: { name: b.any.optional, value: b.any.optional, secret: b.any.optional, options: b.any.optional },
+      throws: true,
+      uses: {
+        this: changesState,
+        name: convertedToCharacters,
+        value: convertedToCharacters,
+        secret: [b.everything],
+        options: [b.everything],
+      },
+      implementation: b.hostCall,
+    },
     // A name, with options or without, or the options alone. An overload that left the options out would take the calls that have them and say that nobody reads them.
     delete: [
       {

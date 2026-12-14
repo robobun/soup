@@ -113,6 +113,34 @@ const cookie = new Bun.Cookie("visited", "true");
 cookies.set(cookie);
 ```
 
+#### `setSigned(name: string, value: string, secret: string | BufferSource, options?: CookieInit): void`
+
+#### `getSigned(name: string, secret: string | BufferSource): string | null`
+
+A cookie is stored by the client, and the client can change it. A signed cookie carries a signature that only the holder of the secret can make, so the server notices a value that it did not set.
+
+`setSigned()` sets a cookie to the value followed by `.` and its signature. `getSigned()` returns the value without the signature. It returns `null` when the cookie does not exist, has no signature, or was not signed with `secret`.
+
+```ts title="signed-cookies.ts" icon="/icons/typescript.svg"
+const secret = process.env.COOKIE_SECRET!;
+
+const server = Bun.serve({
+  routes: {
+    "/login": req => {
+      req.cookies.setSigned("session", "user-42", secret, { httpOnly: true, secure: true });
+      return new Response("Logged in");
+    },
+    "/me": req => {
+      const session = req.cookies.getSigned("session", secret);
+      if (session === null) return new Response("Unauthorized", { status: 401 });
+      return new Response(`Hello, ${session}`);
+    },
+  },
+});
+```
+
+The value of a signed cookie stays readable: signing is not encryption. Do not put a secret into the value. See [`Cookie.sign()`](#static-methods) for the format.
+
 #### `delete(name: string): void`
 
 #### `delete(options: CookieStoreDeleteOptions): void`
@@ -415,6 +443,39 @@ const cookie = Bun.Cookie.from("session", "abc123", {
 });
 ```
 
+#### `Cookie.sign(value: string, secret: string | BufferSource): string`
+
+Signs a value. The result is the value, a `.`, and the HMAC-SHA256 of the value under `secret`, in base64 without padding.
+
+```ts title="cookie-sign.ts" icon="/icons/typescript.svg"
+const signed = Bun.Cookie.sign("user-42", "a secret of at least 32 random bytes");
+console.log(signed); // "user-42.36ONDaYnhGOwOTFhC8lMBQwe50S+QW7zpJq0ktUfYDE"
+```
+
+`secret` is a string or the bytes of a `TypedArray`, `DataView` or `ArrayBuffer`. An empty secret throws. Use a long random secret, for example `crypto.randomBytes(32)`, and keep it out of the source code.
+
+This is the format of the [`cookie-signature`](https://www.npmjs.com/package/cookie-signature) package, which Express signs its cookies with. Express writes `s:` in front of a signed value: remove it before `unsign()`. `unsign()` also accepts a signature in the URL-safe alphabet, and one with `=` at its end, as Hono writes it.
+
+#### `Cookie.unsign(value: string | null | undefined, secret: string | BufferSource): string | null`
+
+Verifies a signed value and returns the value without its signature. It returns `null` when the signature is missing or was not made with `secret`. The comparison takes the same time for a right and for a wrong signature.
+
+```ts title="cookie-unsign.ts" icon="/icons/typescript.svg"
+const secret = "a secret of at least 32 random bytes";
+const signed = Bun.Cookie.sign("user-42", secret);
+
+Bun.Cookie.unsign(signed, secret); // "user-42"
+Bun.Cookie.unsign(signed, "another secret"); // null
+Bun.Cookie.unsign("admin." + signed.split(".")[1], secret); // null
+Bun.Cookie.unsign(null, secret); // null
+```
+
+To replace a secret without signing every client out, sign with the new secret and accept both for a while:
+
+```ts title="rotate-secret.ts" icon="/icons/typescript.svg"
+const session = Bun.Cookie.unsign(value, newSecret) ?? Bun.Cookie.unsign(value, oldSecret);
+```
+
 ## Types
 
 ```ts title="types.ts" icon="/icons/typescript.svg"
@@ -470,6 +531,8 @@ class Cookie {
 
   static parse(cookieString: string): Cookie;
   static from(name: string, value: string, options?: CookieInit): Cookie;
+  static sign(value: string, secret: string | BufferSource): string;
+  static unsign(value: string | null | undefined, secret: string | BufferSource): string | null;
 }
 
 class CookieMap implements Iterable<[string, string]> {
@@ -482,6 +545,8 @@ class CookieMap implements Iterable<[string, string]> {
   has(name: string): boolean;
   set(name: string, value: string, options?: CookieInit): void;
   set(options: CookieInit): void;
+  getSigned(name: string, secret: string | BufferSource): string | null;
+  setSigned(name: string, value: string, secret: string | BufferSource, options?: CookieInit): void;
   delete(name: string): void;
   delete(options: CookieStoreDeleteOptions): void;
   delete(name: string, options: Omit<CookieStoreDeleteOptions, "name">): void;

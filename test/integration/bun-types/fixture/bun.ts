@@ -154,3 +154,14 @@ Bun.markdown.react("# b", undefined, { frontmatter: true, reactVersion: 18 });
 Bun.markdown.html("# b", { frontmatter: "yaml" });
 // @ts-expect-error the input is a string or a buffer
 Bun.markdown.frontmatter(1);
+
+tsd.expectType(Bun.Cookie.sign("value", "secret")).is<string>();
+tsd.expectType(Bun.Cookie.sign("value", new Uint8Array(32))).is<string>();
+tsd.expectType(Bun.Cookie.unsign("value.signature", "secret")).is<string | null>();
+tsd.expectType(Bun.Cookie.unsign(new Bun.CookieMap().get("session"), new ArrayBuffer(32))).is<string | null>();
+tsd.expectType(new Bun.CookieMap().getSigned("session", "secret")).is<string | null>();
+new Bun.CookieMap().setSigned("session", "value", "secret", { httpOnly: true, maxAge: 3600 });
+// @ts-expect-error a secret is needed
+Bun.Cookie.sign("value");
+// @ts-expect-error a secret is a string or a buffer
+new Bun.CookieMap().getSigned("session", 1);

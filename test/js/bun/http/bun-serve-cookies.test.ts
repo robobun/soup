@@ -631,3 +631,44 @@ describe("a Cookie from Bun.Cookie.parse that is set on req.cookies", () => {
     expect(await read.text()).toBe("s:abc.def/ghi");
   });
 });
+
+describe("signed cookies", () => {
+  it("a route signs a cookie, and reads it back only as it was signed", async () => {
+    const secret = "keyboard cat";
+    await using server = Bun.serve({
+      port: 0,
+      routes: {
+        "/login": req => {
+          req.cookies.setSigned("session", "user-42", secret, { httpOnly: true });
+          return new Response("logged in");
+        },
+        "/me": req => new Response(String(req.cookies.getSigned("session", secret))),
+      },
+    });
+
+    const login = await fetch(new URL("/login", server.url));
+    const [setCookie] = login.headers.getSetCookie();
+    const signed = Bun.Cookie.sign("user-42", secret);
+    expect(setCookie).toBe(`session=${encodeURIComponent(signed)}; Path=/; HttpOnly; SameSite=Lax`);
+
+    const me = (cookie: string) =>
+      fetch(new URL("/me", server.url), { headers: { cookie } }).then(response => response.text());
+    // What a client sends back.
+    const [pair] = setCookie.split(";");
+    expect({
+      asSet: await me(pair),
+      unescaped: await me(`session=${signed}`),
+      forged: await me(pair.replace("user-42", "user-1")),
+      unsigned: await me("session=user-42"),
+      signedByAnother: await me(`session=${encodeURIComponent(Bun.Cookie.sign("user-42", "keyboard dog"))}`),
+      none: await me("other=1"),
+    }).toEqual({
+      asSet: "user-42",
+      unescaped: "user-42",
+      forged: "null",
+      unsigned: "null",
+      signedByAnother: "null",
+      none: "null",
+    });
+  });
+});
