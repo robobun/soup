@@ -268,6 +268,9 @@ pub mod linker_context {
     #[path = "MetafileBuilder.rs"]
     pub mod metafile_builder;
 
+    #[path = "analyzeMetafile.rs"]
+    pub mod analyze_metafile;
+
     #[path = "OutputFileListBuilder.rs"]
     pub mod output_file_list_builder;
 

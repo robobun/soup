@@ -4533,6 +4533,14 @@
           "multiple": false
         },
         {
+          "name": "analyze",
+          "description": "Print what each output file is made of: its inputs and their sizes. '--analyze=verbose' also prints the imports that lead to each input",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "sourcemap",
           "description": "Build with sourcemaps - 'linked', 'inline', 'external', or 'none'",
           "hasValue": true,

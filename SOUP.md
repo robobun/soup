@@ -17908,6 +17908,182 @@ Files: `src/runtime/webcore/CookieSignature.rs` (new), `src/runtime/webcore/Cook
 `test/js/bun/cookie/cookie.test.ts`, `test/js/bun/cookie/cookie-map.test.ts`,
 `test/js/bun/http/bun-serve-cookies.test.ts`, `test/integration/bun-types/fixture/bun.ts`.
 
+### 2026-12-15: `bun build --analyze` and `Bun.analyzeMetafile()`, what each output file of a bundle is made of
+
+A bundle is larger than expected, and the first question is which file did it. `bun build` could
+answer only through a file: `--metafile` writes JSON for a visualizer, and `--metafile-md` writes
+a report for a model to read. esbuild prints the answer into the terminal with `--analyze`, and
+`docs/bundler/esbuild.mdx` had that flag as "Not supported". Now:
+
+```sh
+$ bun build ./src/index.tsx --outdir ./dist --minify --analyze
+Bundled 8 modules in 12ms
+
+  index.js  73.69 KB  (entry point)
+
+  index.js                                                                          73.69 KB  100.0%
+   ├ node_modules/react-dom/cjs/react-dom-server.browser.production.min.js          35.14 KB   47.7%
+   ├ node_modules/react-dom/cjs/react-dom-server-legacy.browser.production.min.js   34.64 KB   47.0%
+   ├ node_modules/react/cjs/react.production.min.js                                   3.0 KB    4.1%
+   ├ node_modules/react/cjs/react-jsx-runtime.production.min.js                    469 bytes    0.6%
+   ├ node_modules/react-dom/server.browser.js                                      173 bytes    0.2%
+   ├ src/App.tsx                                                                    59 bytes    0.1%
+   ├ src/format.ts                                                                  50 bytes    0.1%
+   └ src/index.tsx                                                                  27 bytes    0.0%
+```
+
+`--analyze=verbose` also says why a file is in the bundle: below each input it prints the imports
+that lead to it from an entry point.
+
+```sh
+$ bun build ./src/index.tsx --outdir ./dist --minify --analyze=verbose
+  index.js ───────────────────────────────────────────────────────────────────────── 73.69 KB ─ 100.0%
+   ├ node_modules/react-dom/cjs/react-dom-server.browser.production.min.js ───────── 35.14 KB ── 47.7%
+   │  └ node_modules/react-dom/server.browser.js
+   │     └ src/index.tsx
+   ├ node_modules/react/cjs/react.production.min.js ────────────────────────────────── 3.0 KB ─── 4.1%
+   │  └ node_modules/react/cjs/react-jsx-runtime.production.min.js
+   │     └ src/index.tsx
+   ...
+```
+
+A build script gets the same text from a function, which is esbuild's `analyzeMetafile()`:
+
+```ts
+const result = await Bun.build({
+  entrypoints: ["./src/index.tsx"],
+  outdir: "./dist",
+  metafile: true,
+});
+console.log(Bun.analyzeMetafile(result.metafile!));
+console.log(
+  Bun.analyzeMetafile(result.metafile!, { verbose: true, color: true }),
+);
+
+// the JSON that --metafile wrote, or that esbuild wrote
+Bun.analyzeMetafile(await Bun.file("./dist/meta.json").text());
+```
+
+The rules:
+
+- The output files are listed largest first, and so are the inputs of each. Where two sizes are
+  equal, the names decide. A source map is left out.
+- The bytes of an input are its `bytesInOutput`: its code in that output file, after tree shaking
+  and minification. The share is of the output file. The shares of one file do not always add up
+  to 100%, because the code that Bun adds is of no input: the runtime helpers, and the `import`
+  and `export` statements between chunks. esbuild's report has the same gap.
+- The imports of `verbose` are the shortest chain from an entry point. For an output file that
+  is an entry point the chain starts at that entry point, and for a chunk that several entry
+  points share it starts at one of them. An external import is not followed. Neither is an
+  `import()` that was split into another output file: the file that it loads is the entry point
+  of that output file, and its chains start there.
+- The layout is esbuild's: the indentation, the tree, the columns and, with `verbose`, the lines
+  between them. A test compares the rows with those of esbuild 0.18.6 for 152 metafiles, with and
+  without `verbose`: one written by hand, one of a build with `splitting`, and 150 random ones
+  with imports in circles, equal sizes and shared chunks. One thing differs on purpose: a size is
+  printed as the summary of `bun build` prints it (`73.69 KB`, `469 bytes`) and not as esbuild
+  does (`72.0kb`, `469b`), because the two tables stand below each other.
+- A column is as wide as its widest text in a terminal, so a path in Japanese keeps the columns
+  straight. An output file is named without its `./`, as in the summary.
+- `--analyze` writes no file. With `--outdir` or `--outfile` the report goes to stdout, below the
+  summary. Without them stdout has the bundle, and the report goes to stderr. With `--compile` it
+  follows the line of the executable, also with `--aot`, where the bytes are machine code.
+- `--analyze=full` is an error that names the two forms. `--analyze` with `--no-bundle` or `--app`
+  is an error, because neither has a metafile.
+- `Bun.analyzeMetafile(metafile, { verbose, color })` takes the object, which it reads with
+  `JSON.stringify`, or the JSON. Anything else throws `ERR_INVALID_ARG_TYPE`, a function and a
+  `Buffer` too. An object or a text without `outputs` throws a `TypeError` that says what a
+  metafile is. `verbose` and `color` are booleans, and a string is refused. With `color` an
+  output file is bold and the lines of `verbose` are dim. An empty line comes before each output
+  file and the text ends with a newline, as in esbuild's, so `console.log()` takes it as it is.
+
+How it is built. `src/bundler/linker_context/analyzeMetafile.rs` is 332 lines without `unsafe`. It
+reads the JSON with the small parser that the Markdown report has, whose types are now visible to
+the file beside it. That parser only ever read Bun's own metafile and had no limit for its
+recursion. It stops at 64 levels now, so a text of 100,000 `[` is a `TypeError` and no stack
+overflow. The walk of the imports is esbuild's: a stack, and an importer replaces one that is
+further from an entry point. `--analyze` turns the metafile on for the build, and
+`print_analysis()` in `build_command.rs` prints the report in the three places where that command
+ends, and once in the command of `--compile --aot`. `Bun.analyzeMetafile` is a bindgen function
+with a dictionary for its options and one row in the table of `Bun`. The flag is in the three
+files of the shell completions. A build without the flag compares one enum.
+
+What it is not:
+
+- No row for the bytes that belong to no input. It would be a row that esbuild's report does not
+  have, under a name that is not a file.
+- No `analyze` option of `Bun.build()`. The function is the API, as in esbuild, and a build
+  script decides where the text goes.
+- No cut of a long path to the width of the terminal. With the isolated linker a path of a
+  package is long (`node_modules/.bun/react-dom@18.3.1/node_modules/react-dom/...`), and the
+  metafile has the same names.
+
+The rebase of the day, onto 40 commits of upstream (oven-sh/bun@bb127875f5e). One of them,
+oven-sh/bun#50765, takes the `Result` off every function that cannot fail, in 386 files, so a
+patch that calls one of them with `?`, `handle_oom()` or `unwrap_or_oom()` no longer builds.
+
+- 26 of the 105 patches had conflicts, and all were ported by hand. By the commit of upstream:
+  - oven-sh/bun#50765: the writers of `bun test --dry-run`, the lexer of Bun Shell (`$((...))`,
+    `${...}`, `"$VAR"`, `cmd &`), the string buffers of the lockfiles (`jsr:`, `path:`), the
+    walker of `Bun.Glob` (`ignore`, the lists of patterns), `Bun.INI`, `legalComments`,
+    `publishConfig`, `--watch-path`, the script that is piped to `bun`, and
+    `module.findPackageJSON()`, whose parser of a manifest is one line now.
+  - oven-sh/bun#50684 rewrites the git runner: a step returns what is next and no longer spawns
+    it, and the task is an argument. The tags of `#semver:` are a step that returns
+    `NoMatchingVersion` as its error, which `advance()` keeps for the commit task. The checkout
+    of `path:` builds its pathspecs from the request of the task.
+  - oven-sh/bun#50739 gives the formatter of `console.log` a scope for a nested value.
+    `maxArrayLength` reads its limit inside that scope, for arrays, maps and sets.
+  - oven-sh/bun#50726 calls a wrapped entry point of an IIFE, which `globalName` did as a side
+    effect. The two are one arm now: upstream's call, and the `return` that `globalName` needs.
+  - oven-sh/bun#50769 rewrites the providers of peer dependencies, next to the walk that
+    `bun pm sbom` added a function to.
+  - oven-sh/bun#50691 makes a `JsRef` mutable through `&self`: the request of `Bun.serve`
+    (compression) and the queries of `Bun.SQL` (cursors).
+  - oven-sh/bun#50740 (Web Storage), oven-sh/bun#50656 (conditional writes of S3),
+    oven-sh/bun#50677 (the test of the `dataurl` and `base64` loaders with `--no-bundle`).
+  - Both sides took bit 24 of the import record flags (`inject` has bit 25 now) and version 56 of
+    the transpiler cache (`import.meta.hot` has 57).
+- 19 more patches merged and did not build. 14 of them called a function that lost its `Result`.
+  The other five: `bun pm ls --json` and `bun outdated --json` name the sections of a
+  package.json by the enum of oven-sh/bun#50652, `kill()` of a `$` command reads a `JsRef`
+  (oven-sh/bun#50691), the import of a `data:` URL asks the bundle for its `plugins()`, which
+  oven-sh/bun#50739 renames, and `integrity` of `fetch()` had an impl of `JsAffine`, which
+  oven-sh/bun#50737 deletes. Each fix is in the patch that it belongs to: the lines of a fix were
+  matched to the patch that wrote them, and folded into it.
+- Nothing was dropped. The stack has 106 patches with this one.
+- A debug build of the rebased tip was made before this commit. The 176 test files that the
+  stack touches ran on it, one at a time: 22,303 tests pass. 16 fail as on the days before: nine
+  of `sql.test.ts`, three of `sql-debug.test.ts`, and one each of `test-aot.test.ts`,
+  `serve.test.ts`, `snapshot.test.ts` and `process.test.js`. `bun-install-git-deps.test.ts` (284)
+  runs the two steps that were written again for the new git runner. No build of upstream alone
+  was made to compare with.
+- GitHub Actions is still off for the fork (a dispatch answers "Actions has been disabled for this
+  repository"), and no push since 2026-12-10 has a run. The source lints (264) and the types test
+  (32) ran in the container and pass. The lint of shared sorts caught a `sort_by` of this commit,
+  which is a `shared_sort_by` now.
+- With this commit: the 16 new tests pass on the debug build, and all 16 fail on the released
+  1.4.3 (`USE_SYSTEM_BUN=1`). 15 are in `metafile.test.ts`, which passes whole (83), and one is in
+  `bundler_compile_aot.test.ts`. The test that wants every flag of `bun build --help` in
+  `completions/bun.bash` passes, and so does the one that compares the help with
+  `docs/snippets/cli/build.mdx`. The two tests of the table of built-ins pass (131), and so do the
+  tests of the trim features and of the bindgen. `cargo check` passes for Windows on x64 and for
+  macOS on arm64. No release build was made, and nothing ran on macOS or Windows.
+
+Files: `src/bundler/linker_context/analyzeMetafile.rs` (new),
+`src/bundler/linker_context/MetafileBuilder.rs`, `src/bundler/lib.rs`,
+`src/options_types/context.rs`, `src/runtime/cli/Arguments.rs`,
+`src/runtime/cli/build_command.rs`, `src/runtime/cli/compile_command/command.rs`,
+`src/runtime/cli/compile_command/configuration.rs`, `src/runtime/cli/compile_command/printing.rs`,
+`src/runtime/api/analyze_metafile.rs` (new), `src/runtime/api/analyze_metafile.bind.ts` (new),
+`src/runtime/api.rs`, `src/jsc/bindings/BunObject.cpp`, `packages/bun-types/bun.d.ts`,
+`docs/bundler/index.mdx`, `docs/bundler/esbuild.mdx`, `docs/snippets/cli/build.mdx`,
+`docs/runtime/bun-apis.mdx`, `completions/bun.bash`, `completions/bun.zsh`,
+`completions/bun-cli.json`, `test/bundler/metafile.test.ts`,
+`test/bundler/bundler_compile_aot.test.ts`, `test/integration/bun-types/bun-types.test.ts`,
+`test/integration/bun-types/fixture/build.ts`,
+`test/js/bun/module-graph/module-graph-isolation.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

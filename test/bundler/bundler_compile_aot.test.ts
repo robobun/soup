@@ -258,6 +258,34 @@ test.concurrent("--format has no effect with --aot", async () => {
   expect(await runCommand([join(String(dir), "out")], String(dir))).toMatchObject({ stdout: "1\n", exitCode: 0 });
 });
 
+test.concurrent("--analyze prints what the executable is made of below the summary of the build", async () => {
+  using dir = tempDir("compile-aot-analyze", {
+    "entry.ts": `import { double } from "./other";\nconsole.log(double(21));\n`,
+    "other.ts": `export function double(v: number) { return v * 2; }\n`,
+  });
+  const { stdout, stderr, exitCode } = await runCommand(
+    [
+      bunExe(),
+      "build",
+      "--compile",
+      "--aot",
+      "entry.ts",
+      "--outfile",
+      "out",
+      "--metafile=meta.json",
+      "--analyze=verbose",
+    ],
+    String(dir),
+  );
+  expect(stderr).toBe("");
+  const report = Bun.analyzeMetafile(await Bun.file(join(String(dir), "meta.json")).text(), { verbose: true });
+  // The executable, its two files in the order of their machine code, and entry.ts again as what imports other.ts.
+  const names = report.split("\n").map(row => row.replace(/ ─.*/, "").replace(/^[ │├└]+/, ""));
+  expect(names.sort()).toEqual(["", "", "entry.ts", "entry.ts", "other.ts", expect.stringMatching(/^out(\.exe)?$/)]);
+  expect(stdout).toEndWith(report);
+  expect(exitCode).toBe(0);
+});
+
 test.concurrent("Bun.ModuleGraph refuses a module that is compiled into the executable", async () => {
   using dir = tempDir("compile-aot-module-graph-refused", {
     "entry.ts": `

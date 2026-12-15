@@ -610,6 +610,7 @@ _bun_build_completion() {
         '--development[Set NODE_ENV=development. The default is production]' \
         '--clean[Remove from --outdir what this build does not write]' \
         '--no-clean[Turn --clean off]' \
+        '--analyze[Print what each output file is made of]' \
         '--minify[Minify syntax, whitespace and identifiers]' \
         '--minify-whitespace[Remove unneeded whitespace]' \
         '--minify-syntax[Transform code to use less syntax]' \

@@ -401,6 +401,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "Worker.bind.ts": "typeof globalThis",
   "XMLObject.bind.ts": "typeof Bun.XML",
   "YAMLObject.bind.ts": "typeof Bun.YAML",
+  "analyze_metafile.bind.ts": "typeof Bun",
   "answer_jsc.bind.ts": null,
   "bake_plugins.bind.ts": null,
   "bindgen_test.bind.ts": null,

@@ -96,6 +96,16 @@ impl ContextData {
 // (`bun_runtime::cli::command::create_context_data`), which depends on this
 // crate — a delegating fn here would invert the dependency.
 
+/// `--analyze`: after the build, print what each output file is made of.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Analyze {
+    #[default]
+    Off,
+    On,
+    /// `--analyze=verbose`: also the imports that lead to each input from an entry point.
+    Verbose,
+}
+
 pub struct BundlerOptions {
     pub outdir: Box<[u8]>,
     /// `--clean`: `outdir` ends with nothing but what the build writes.
@@ -103,6 +113,7 @@ pub struct BundlerOptions {
     pub outfile: Box<[u8]>,
     pub metafile: Box<[u8]>,
     pub metafile_md: Box<[u8]>,
+    pub analyze: Analyze,
     pub root_dir: Box<[u8]>,
     pub public_path: Box<[u8]>,
     pub entry_naming: Box<[u8]>,
@@ -188,6 +199,7 @@ impl Default for BundlerOptions {
             outfile: Box::default(),
             metafile: Box::default(),
             metafile_md: Box::default(),
+            analyze: Analyze::Off,
             root_dir: Box::default(),
             public_path: Box::default(),
             entry_naming: Box::from(&b"[dir]/[name].[ext]"[..]),

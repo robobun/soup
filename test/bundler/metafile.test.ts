@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { tempDir } from "harness";
-import { statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 
 // Type definitions for metafile structure
@@ -1957,5 +1957,389 @@ describe("metafile outputs[..].bytes is the size of the emitted file", () => {
       json: onDisk(Object.keys(outputs)),
       markdown: onDisk(entryKeys),
     });
+  });
+});
+
+describe("bun build --analyze and Bun.analyzeMetafile()", () => {
+  // Two entry points and a chunk that both load, a source map, an output that has no input, two inputs of one size
+  // and an import that is external.
+  const metafile: Bun.BuildMetafile = {
+    inputs: {
+      "node_modules/react/index.js": {
+        bytes: 190,
+        imports: [{ path: "node_modules/react/cjs/react.production.min.js", kind: "require-call" }],
+      },
+      "node_modules/react/cjs/react.production.min.js": { bytes: 6000, imports: [] },
+      "src/util.ts": {
+        bytes: 1500000,
+        imports: [
+          { path: "node_modules/react/index.js", kind: "import-statement" },
+          { path: "fs", kind: "import-statement", external: true },
+        ],
+      },
+      "src/index.ts": {
+        bytes: 400,
+        imports: [
+          { path: "src/util.ts", kind: "import-statement" },
+          { path: "src/lazy.ts", kind: "dynamic-import" },
+        ],
+      },
+      "src/lazy.ts": { bytes: 1023, imports: [{ path: "src/util.ts", kind: "import-statement" }] },
+      "src/other.ts": { bytes: 10, imports: [{ path: "src/util.ts", kind: "import-statement" }] },
+    },
+    outputs: {
+      "dist/index.js": {
+        bytes: 2048,
+        entryPoint: "src/index.ts",
+        inputs: { "src/index.ts": { bytesInOutput: 300 }, "node_modules/react/index.js": { bytesInOutput: 50 } },
+        imports: [{ path: "dist/chunk-AAA.js", kind: "import-statement" }],
+        exports: [],
+      },
+      "dist/index.js.map": { bytes: 99999, inputs: {}, imports: [], exports: [] },
+      "dist/lazy.js": {
+        bytes: 1023,
+        entryPoint: "src/lazy.ts",
+        inputs: { "src/lazy.ts": { bytesInOutput: 1000 } },
+        imports: [],
+        exports: [],
+      },
+      "dist/other.js": {
+        bytes: 1024,
+        entryPoint: "src/other.ts",
+        inputs: { "src/other.ts": { bytesInOutput: 8 } },
+        imports: [],
+        exports: [],
+      },
+      "dist/chunk-AAA.js": {
+        bytes: 1572864,
+        inputs: {
+          "src/util.ts": { bytesInOutput: 1400000 },
+          "node_modules/react/index.js": { bytesInOutput: 5900 },
+          "node_modules/react/cjs/react.production.min.js": { bytesInOutput: 5900 },
+        },
+        imports: [],
+        exports: [],
+      },
+      "dist/empty.css": { bytes: 0, inputs: {}, imports: [], exports: [] },
+    },
+  };
+
+  test("lists each output file with its inputs, the largest first", () => {
+    expect(Bun.analyzeMetafile(metafile)).toMatchInlineSnapshot(`
+      "
+        dist/chunk-AAA.js                                    1.57 MB  100.0%
+         ├ src/util.ts                                       1.40 MB   89.0%
+         ├ node_modules/react/cjs/react.production.min.js    5.90 KB    0.4%
+         └ node_modules/react/index.js                       5.90 KB    0.4%
+
+        dist/index.js                                         2.0 KB  100.0%
+         ├ src/index.ts                                    300 bytes   14.6%
+         └ node_modules/react/index.js                      50 bytes    2.4%
+
+        dist/other.js                                         1.0 KB  100.0%
+         └ src/other.ts                                      8 bytes    0.8%
+
+        dist/lazy.js                                          1.0 KB  100.0%
+         └ src/lazy.ts                                        1.0 KB   97.8%
+
+        dist/empty.css                                          0 KB  100.0%
+      "
+    `);
+  });
+
+  test("verbose adds the imports that lead to each input from an entry point", () => {
+    expect(Bun.analyzeMetafile(metafile, { verbose: true })).toMatchInlineSnapshot(`
+      "
+        dist/chunk-AAA.js ─────────────────────────────────── 1.57 MB ─ 100.0%
+         ├ src/util.ts ────────────────────────────────────── 1.40 MB ── 89.0%
+         │  └ src/other.ts
+         ├ node_modules/react/cjs/react.production.min.js ─── 5.90 KB ─── 0.4%
+         │  └ node_modules/react/index.js
+         │     └ src/util.ts
+         │        └ src/other.ts
+         └ node_modules/react/index.js ────────────────────── 5.90 KB ─── 0.4%
+            └ src/util.ts
+               └ src/other.ts
+
+        dist/index.js ──────────────────────────────────────── 2.0 KB ─ 100.0%
+         ├ src/index.ts ─────────────────────────────────── 300 bytes ── 14.6%
+         └ node_modules/react/index.js ───────────────────── 50 bytes ─── 2.4%
+            └ src/util.ts
+               └ src/index.ts
+
+        dist/other.js ──────────────────────────────────────── 1.0 KB ─ 100.0%
+         └ src/other.ts ───────────────────────────────────── 8 bytes ─── 0.8%
+
+        dist/lazy.js ───────────────────────────────────────── 1.0 KB ─ 100.0%
+         └ src/lazy.ts ─────────────────────────────────────── 1.0 KB ── 97.8%
+
+        dist/empty.css ───────────────────────────────────────── 0 KB ─ 100.0%
+      "
+    `);
+  });
+
+  test("color makes the output files bold and the lines of verbose dim", () => {
+    const colored = Bun.analyzeMetafile(metafile, { color: true });
+    expect(Bun.stripANSI(colored)).toBe(Bun.analyzeMetafile(metafile));
+    expect(colored).toContain("\n  \x1b[1mdist/index.js\x1b[0m ");
+    expect(colored).toContain(" \x1b[1m100.0%\x1b[0m\n");
+    expect(colored).not.toContain("\x1b[2m");
+
+    const verbose = Bun.analyzeMetafile(metafile, { verbose: true, color: true });
+    expect(Bun.stripANSI(verbose)).toBe(Bun.analyzeMetafile(metafile, { verbose: true }));
+    expect(verbose).toContain("   ├ src/index.ts \x1b[2m──");
+    expect(verbose).toContain("     \x1b[2m    └ src/index.ts\x1b[0m\n");
+  });
+
+  const project = {
+    "a.ts": `import { b } from "./b";\nconsole.log(b, await import("./lazy"));\n`,
+    "b.ts": `export const b = "x".repeat(10) + Math.random();\n`,
+    "lazy.ts": `import { b } from "./b";\nexport const lazy = b + "lazy";\n`,
+  };
+
+  /** The rows of a report without the sizes, which Bun and esbuild write differently, and the fill that depends on them. */
+  function rowsOf(report: string) {
+    return report.split("\n").map(row => {
+      const columns = row.match(/^(.*?)[ ─]+[\d.]+ ?(?:bytes|[KMGT]B|[kmg]?b)[ ─]+([\d.]+%)$/);
+      return columns ? [columns[1], columns[2]] : row;
+    });
+  }
+
+  test("takes the metafile of Bun.build, and its JSON", async () => {
+    expect(Bun.analyzeMetafile(JSON.stringify(metafile))).toBe(Bun.analyzeMetafile(metafile));
+
+    using dir = tempDir("analyze-metafile-build", project);
+    const result = await Bun.build({
+      entrypoints: [`${dir}/a.ts`],
+      outdir: `${dir}/dist`,
+      splitting: true,
+      metafile: true,
+    });
+    const report = Bun.analyzeMetafile(result.metafile!, { verbose: true });
+    expect(Bun.analyzeMetafile(JSON.stringify(result.metafile), { verbose: true })).toBe(report);
+    // One block for each output file. A file that a split import() loads is the entry point of its own output
+    // file, and the chunk of what both files import is reached from either.
+    const blocks = report
+      .split("\n\n")
+      .map(block =>
+        rowsOf(block)
+          .filter(row => row !== "")
+          .map(row => (typeof row === "string" ? row : row[0]))
+          // Without the folders of an input and the hash of a chunk.
+          .map(name =>
+            name
+              .replace(/^([ │├└]*).*[\\/]/, "$1")
+              .replace(/-[a-z0-9]{8}\.js$/, "-[hash].js")
+              .trim(),
+          ),
+      )
+      .sort((a, b) => a.join().localeCompare(b.join()));
+    expect(blocks).toEqual([
+      ["a.js", "└ a.ts"],
+      ["chunk-[hash].js", "└ b.ts", expect.stringMatching(/^└ (a|lazy)\.ts$/)],
+      ["chunk-[hash].js", "└ lazy.ts"],
+    ]);
+  });
+
+  test("an output file is named without ./, and a column is as wide as its widest text in a terminal", () => {
+    const report = Bun.analyzeMetafile({
+      inputs: {},
+      outputs: {
+        "./出力.js": {
+          bytes: 1000,
+          inputs: { "ソース/日本語のファイル.ts": { bytesInOutput: 600 }, "a.ts": { bytesInOutput: 400 } },
+          imports: [],
+          exports: [],
+        },
+        "./b.js": { bytes: 10, inputs: { "b.ts": { bytesInOutput: 10 } }, imports: [], exports: [] },
+      },
+    });
+    expect(report).toMatchInlineSnapshot(`
+      "
+        出力.js                           1.0 KB  100.0%
+         ├ ソース/日本語のファイル.ts    0.60 KB   60.0%
+         └ a.ts                        400 bytes   40.0%
+
+        b.js                            10 bytes  100.0%
+         └ b.ts                         10 bytes  100.0%
+      "
+    `);
+    const widths = report
+      .split("\n")
+      .filter(row => row !== "")
+      .map(row => Bun.stringWidth(row));
+    expect(new Set(widths).size).toBe(1);
+  });
+
+  test("throws for what is not a metafile, and for an option that is not a boolean", () => {
+    const analyze = Bun.analyzeMetafile as (metafile: unknown, options?: unknown) => string;
+    for (const notMetafile of [undefined, null, 1, true, Symbol("metafile"), () => {}, Buffer.from("{}")]) {
+      expect(() => analyze(notMetafile)).toThrow(
+        expect.objectContaining({
+          name: "TypeError",
+          code: "ERR_INVALID_ARG_TYPE",
+          message: expect.stringContaining(`The "metafile" argument must be of type string or object.`),
+        }),
+      );
+    }
+    // The last two nest deeper than a metafile does.
+    const notMetafiles = ["", "{", "[]", "{}", `{"outputs":[]}`, `{"inputs":{}}`, "[".repeat(100_000)];
+    for (const json of [...notMetafiles, `{"outputs":${"[".repeat(100)}${"]".repeat(100)}}`]) {
+      expect(() => analyze(json)).toThrow(
+        expect.objectContaining({
+          name: "TypeError",
+          message: `Expected a metafile: an object with "outputs", or its JSON`,
+        }),
+      );
+    }
+    expect(() => analyze({})).toThrow(`Expected a metafile: an object with "outputs", or its JSON`);
+    for (const options of [{ verbose: "yes" }, { color: 1 }, 1, "verbose"]) {
+      expect(() => analyze(metafile, options)).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+    }
+  });
+
+  test("a metafile without inputs or without output files is no error", () => {
+    const analyze = Bun.analyzeMetafile as (metafile: unknown, options?: Bun.AnalyzeMetafileOptions) => string;
+    expect(analyze(`{"outputs":{"a.js":{"bytes":2}}}`, { verbose: true })).toBe("\n  a.js ─ 2 bytes ─ 100.0%\n");
+    expect(analyze({ outputs: {} })).toBe("");
+    expect(analyze({ inputs: {}, outputs: {} }, { verbose: true, color: true })).toBe("");
+  });
+
+  /** A metafile with imports in circles, sizes that are equal, and chunks that several entry points share. */
+  function randomMetafile(seed: number): Bun.BuildMetafile {
+    let state = seed;
+    const random = (below: number) => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % below;
+    };
+    const sizes = [1, 7, 7, 512, 1023, 1024, 99999, 1048576, 5000000];
+    const names = Array.from({ length: 1 + random(12) }, (_, i) =>
+      random(3) === 0 ? `node_modules/pkg${i}/index.js` : `src/dir ${random(3)}/m${i}.ts`,
+    );
+    const inputs: Bun.BuildMetafile["inputs"] = {};
+    for (const name of names) {
+      const imports = Array.from({ length: random(4) }, () =>
+        random(5) === 0
+          ? { path: `external${random(3)}`, kind: "import-statement" as const, external: true }
+          : {
+              path: names[random(names.length)],
+              kind: random(2) === 0 ? ("import-statement" as const) : ("require-call" as const),
+            },
+      );
+      inputs[name] = { bytes: sizes[random(sizes.length)], imports };
+    }
+    const outputs: Bun.BuildMetafile["outputs"] = {};
+    const outputCount = 1 + random(5);
+    for (let i = 0; i < outputCount; i++) {
+      const included: Bun.BuildMetafile["outputs"][string]["inputs"] = {};
+      for (const name of names) {
+        if (random(3) !== 0) included[name] = { bytesInOutput: sizes[random(sizes.length)] };
+      }
+      outputs[`out/f${i}.js`] = {
+        bytes: sizes[random(sizes.length)],
+        inputs: included,
+        imports: [],
+        exports: [],
+        ...(random(3) !== 0 ? { entryPoint: names[random(names.length)] } : {}),
+      };
+      if (random(4) === 0) outputs[`out/f${i}.js.map`] = { bytes: 123456, inputs: {}, imports: [], exports: [] };
+    }
+    return { inputs, outputs };
+  }
+
+  test("has the rows of esbuild's analyzeMetafile() for the same metafile", async () => {
+    const { analyzeMetafile } = await import("esbuild");
+    using dir = tempDir("analyze-metafile-esbuild", project);
+    const built = await Bun.build({
+      entrypoints: [`${dir}/a.ts`],
+      outdir: `${dir}/dist`,
+      splitting: true,
+      metafile: true,
+    });
+    const metafiles = [metafile, built.metafile!, ...Array.from({ length: 150 }, (_, seed) => randomMetafile(seed))];
+    for (const verbose of [false, true]) {
+      const ofEsbuild = await Promise.all(metafiles.map(each => analyzeMetafile(JSON.stringify(each), { verbose })));
+      // esbuild keeps the ./ that Bun writes in front of an output file.
+      const rowsOfEsbuild = ofEsbuild.map(report => rowsOf(report.replace(/^  \.\//gm, "  ")));
+      expect(metafiles.map(each => rowsOf(Bun.analyzeMetafile(each, { verbose })))).toEqual(rowsOfEsbuild);
+    }
+  });
+
+  async function build(dir: string, ...args: string[]) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", ...args],
+      env: bunEnv,
+      cwd: dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test.each([
+    ["--analyze", {}],
+    ["--analyze=verbose", { verbose: true }],
+  ])("%s prints the report of the build below the summary of its files", async (flag, options) => {
+    using dir = tempDir("analyze-cli", project);
+    const { stdout, stderr, exitCode } = await build(
+      String(dir),
+      "a.ts",
+      "--splitting",
+      "--outdir=dist",
+      "--metafile=meta.json",
+      flag,
+    );
+    expect(stderr).toBe("");
+    const report = Bun.analyzeMetafile(await Bun.file(`${dir}/meta.json`).text(), options);
+    expect(report.split("\n")).toHaveLength(flag === "--analyze" ? 10 : 11);
+    const [summary, below] = stdout.split("(chunk)\n\n");
+    expect(summary).toStartWith("Bundled 3 modules in ");
+    expect(below).toBe(report.slice(1) + "\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("--analyze writes no metafile, and prints to stderr when stdout has the bundle", async () => {
+    using dir = tempDir("analyze-cli-stdout", project);
+    const { stdout, stderr, exitCode } = await build(String(dir), "b.ts", "--analyze");
+    expect(stdout).toStartWith("// b.ts\n");
+    expect(stdout).not.toContain("100.0%");
+    expect(stderr.split("\n")).toEqual([
+      "",
+      expect.stringMatching(/^  b\.js +\d+ bytes  100\.0%$/),
+      expect.stringMatching(/^   └ b\.ts +\d+ bytes +\d+\.\d%$/),
+      "",
+    ]);
+    expect(readdirSync(String(dir)).sort()).toEqual(["a.ts", "b.ts", "lazy.ts"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("--compile prints the report below the line of the executable", async () => {
+    using dir = tempDir("analyze-cli-compile", project);
+    const { stdout, stderr, exitCode } = await build(
+      String(dir),
+      "a.ts",
+      "--compile",
+      "--outfile=app",
+      "--metafile=meta.json",
+      "--analyze",
+    );
+    expect(stderr).toBe("");
+    const report = Bun.analyzeMetafile(await Bun.file(`${dir}/meta.json`).text());
+    expect(report.split("\n")).toHaveLength(6);
+    expect(stdout).toEndWith(report);
+    expect(stdout.slice(0, -report.length).split("\n").at(-2)).toMatch(/^ *\[\d.*\] compile +app/);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    [["--analyze=full"], `error: Invalid --analyze setting: "full". Expected --analyze or --analyze=verbose\n`],
+    [["--analyze", "--no-bundle"], "error: --analyze is not supported with --no-bundle\n"],
+    [["--analyze", "--app"], "error: --analyze is not supported with --app\n"],
+  ])("%j is an error", async (flags, message) => {
+    using dir = tempDir("analyze-cli-errors", project);
+    expect(await build(String(dir), "b.ts", ...flags)).toEqual({ stdout: "", stderr: message, exitCode: 1 });
   });
 });

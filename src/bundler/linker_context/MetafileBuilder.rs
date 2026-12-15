@@ -643,7 +643,7 @@ fn write_json_string(writer: &mut impl Write, str: &[u8]) -> std::io::Result<()>
 // covering exactly the subset the metafile format uses.
 // ──────────────────────────────────────────────────────────────────────────
 
-enum JsonValue {
+pub(super) enum JsonValue {
     Null,
     Bool(bool),
     Integer(i64),
@@ -684,12 +684,12 @@ fn chunk_imports(output: &JsonValue) -> impl Iterator<Item = (&[u8], &[u8])> {
 }
 
 #[derive(Default)]
-struct JsonObject {
+pub(super) struct JsonObject {
     entries: Vec<(Box<[u8]>, JsonValue)>,
 }
 
 impl JsonObject {
-    fn get(&self, key: &[u8]) -> Option<&JsonValue> {
+    pub(super) fn get(&self, key: &[u8]) -> Option<&JsonValue> {
         self.entries
             .iter()
             .find(|(k, _)| &k[..] == key)
@@ -701,19 +701,27 @@ impl JsonObject {
     fn count(&self) -> usize {
         self.entries.len()
     }
-    fn iter(&self) -> impl Iterator<Item = (&[u8], &JsonValue)> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&[u8], &JsonValue)> {
         self.entries.iter().map(|(k, v)| (&k[..], v))
     }
 }
 
-struct JsonParser<'a> {
+pub(super) struct JsonParser<'a> {
     input: &'a [u8],
     pos: usize,
+    depth: u32,
 }
 
 impl<'a> JsonParser<'a> {
-    fn parse(input: &'a [u8]) -> Result<JsonValue, ()> {
-        let mut p = JsonParser { input, pos: 0 };
+    /// A metafile nests six levels. `Bun.analyzeMetafile()` passes a text that can be anything.
+    const MAX_DEPTH: u32 = 64;
+
+    pub(super) fn parse(input: &'a [u8]) -> Result<JsonValue, ()> {
+        let mut p = JsonParser {
+            input,
+            pos: 0,
+            depth: 0,
+        };
         p.skip_ws();
         let v = p.parse_value()?;
         p.skip_ws();
@@ -746,8 +754,19 @@ impl<'a> JsonParser<'a> {
 
     fn parse_value(&mut self) -> Result<JsonValue, ()> {
         match self.peek().ok_or(())? {
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
+            nested @ (b'{' | b'[') => {
+                if self.depth == Self::MAX_DEPTH {
+                    return Err(());
+                }
+                self.depth += 1;
+                let value = if nested == b'{' {
+                    self.parse_object()
+                } else {
+                    self.parse_array()
+                };
+                self.depth -= 1;
+                value
+            }
             b'"' => Ok(JsonValue::String(self.parse_string()?)),
             b't' => {
                 if self.input[self.pos..].starts_with(b"true") {
