@@ -9,9 +9,11 @@ use bun_aot::report::message::LineFormat;
 use bun_core::{Global, Output, strings};
 use bun_options_types::aot_options::CompiledOutput;
 use bun_options_types::compile_target::CompileTarget;
+use bun_options_types::context::Analyze;
 use bun_standalone_graph::StandaloneModuleGraph::ExecutableDetails;
 
 use super::{CompileFailure, CompileOutcome, RequestOrigin};
+use crate::cli::build_command::{AnalysisPlace, print_analysis};
 use crate::cli::run_compiled::command_that_runs_program_file;
 
 pub(crate) fn print_log(log: &bun_ast::Log) {
@@ -104,6 +106,7 @@ pub(super) fn print_outcome(
     outfile: &[u8],
     output: CompiledOutput,
     finished: i128,
+    analyze: Analyze,
 ) -> ! {
     print_log(log);
 
@@ -138,6 +141,7 @@ pub(super) fn print_outcome(
     }
     Output::writer().write_all(&rows);
     Output::flush();
+    print_analysis(outcome.metafile.as_deref(), analyze, AnalysisPlace::Stdout);
 
     let mut json_reports = Vec::new();
     report::write_lines(

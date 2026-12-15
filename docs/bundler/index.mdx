@@ -2123,6 +2123,98 @@ interface BuildMetafile {
 }
 ```
 
+### analyze
+
+Print what each output file is made of. The report lists every output file, the largest first. Below each output file it lists the input files in it, with the bytes that each one adds and its share of the output file. It is the report of esbuild's `--analyze`.
+
+<Tabs>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun build ./src/index.tsx --outdir ./dist --minify --analyze
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```ts title="build.ts" icon="/icons/typescript.svg"
+    const result = await Bun.build({
+      entrypoints: ['./src/index.tsx'],
+      outdir: './dist',
+      minify: true,
+      metafile: true,
+    });
+
+    console.log(Bun.analyzeMetafile(result.metafile!));
+    ```
+
+  </Tab>
+</Tabs>
+
+```txt
+Bundled 8 modules in 12ms
+
+  index.js  73.69 KB  (entry point)
+
+  index.js                                                                          73.69 KB  100.0%
+   ├ node_modules/react-dom/cjs/react-dom-server.browser.production.min.js          35.14 KB   47.7%
+   ├ node_modules/react-dom/cjs/react-dom-server-legacy.browser.production.min.js   34.64 KB   47.0%
+   ├ node_modules/react/cjs/react.production.min.js                                   3.0 KB    4.1%
+   ├ node_modules/react/cjs/react-jsx-runtime.production.min.js                    469 bytes    0.6%
+   ├ node_modules/react-dom/server.browser.js                                      173 bytes    0.2%
+   ├ src/App.tsx                                                                    59 bytes    0.1%
+   ├ src/format.ts                                                                  50 bytes    0.1%
+   └ src/index.tsx                                                                  27 bytes    0.0%
+```
+
+To see why a file is in the bundle, use `--analyze=verbose`, or `verbose: true` in JavaScript. Below each input file, the report then lists the imports that lead to it from an entry point:
+
+```bash terminal icon="terminal"
+bun build ./src/index.tsx --outdir ./dist --minify --analyze=verbose
+```
+
+```txt
+  index.js ───────────────────────────────────────────────────────────────────────── 73.69 KB ─ 100.0%
+   ├ node_modules/react-dom/cjs/react-dom-server.browser.production.min.js ───────── 35.14 KB ── 47.7%
+   │  └ node_modules/react-dom/server.browser.js
+   │     └ src/index.tsx
+   ├ node_modules/react-dom/cjs/react-dom-server-legacy.browser.production.min.js ── 34.64 KB ── 47.0%
+   │  └ node_modules/react-dom/server.browser.js
+   │     └ src/index.tsx
+   ├ node_modules/react/cjs/react.production.min.js ────────────────────────────────── 3.0 KB ─── 4.1%
+   │  └ node_modules/react/cjs/react-jsx-runtime.production.min.js
+   │     └ src/index.tsx
+   ├ node_modules/react/cjs/react-jsx-runtime.production.min.js ─────────────────── 469 bytes ─── 0.6%
+   │  └ src/index.tsx
+   ├ node_modules/react-dom/server.browser.js ───────────────────────────────────── 173 bytes ─── 0.2%
+   │  └ src/index.tsx
+   ├ src/App.tsx ─────────────────────────────────────────────────────────────────── 59 bytes ─── 0.1%
+   │  └ src/index.tsx
+   ├ src/format.ts ───────────────────────────────────────────────────────────────── 50 bytes ─── 0.1%
+   │  └ src/App.tsx
+   │     └ src/index.tsx
+   └ src/index.tsx ───────────────────────────────────────────────────────────────── 27 bytes ─── 0.0%
+```
+
+Here `react.production.min.js` is in the bundle because `src/index.tsx` imports `react-jsx-runtime.production.min.js`, which imports it. When several chains of imports lead to a file, the report shows the shortest one. With [`splitting`](#splitting), a file that an `import()` loads is the entry point of its own output file, and its chains start there.
+
+`Bun.analyzeMetafile(metafile, options)` returns the report as a string. It takes the [`metafile`](#metafile) of a build result, or the JSON text that `--metafile` writes. The JSON text of a metafile of esbuild has the same format and works too.
+
+```ts title="analyze.ts" icon="/icons/typescript.svg"
+const metafile = await Bun.file("./dist/meta.json").text();
+
+console.log(Bun.analyzeMetafile(metafile, { verbose: true, color: true }));
+```
+
+| Option    | Default | What it does                                                                        |
+| --------- | ------- | ----------------------------------------------------------------------------------- |
+| `verbose` | `false` | Lists the imports that lead to each input file from an entry point.                 |
+| `color`   | `false` | Writes ANSI escape codes: the output files are bold and the lines of `verbose` dim. |
+
+- The bytes of an input file are the bytes of its code in the output file, after tree shaking and minification. This is `bytesInOutput` in the metafile.
+- The shares of one output file do not always add up to 100%. The code that Bun adds belongs to no input file: the runtime helpers, and the `import` and `export` statements between chunks.
+- The report leaves out source maps.
+- `--analyze` writes no file. When Bun writes the output files to disk, it prints the report to stdout, below the summary of the output files. When Bun prints the bundle to stdout, it prints the report to stderr. That is the case for one output file without `--outdir` and `--outfile`.
+- With [`--compile`](/compiler/executables), the report describes the bundle in the executable. With `--aot`, the bytes of an input file are the bytes of its machine code.
+- `--analyze` fails with `--no-bundle` and with `--app`.
+
 ## Outputs
 
 The `Bun.build` function returns a `Promise<BuildOutput>`, defined as:

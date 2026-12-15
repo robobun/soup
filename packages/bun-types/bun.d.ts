@@ -6823,6 +6823,72 @@ declare module "bun" {
   }
 
   /**
+   * Options for {@link analyzeMetafile}
+   *
+   * @category Bundler
+   */
+  interface AnalyzeMetafileOptions {
+    /**
+     * Below each input, also print the imports that lead to it from an entry
+     * point: the reason the file is in the bundle.
+     *
+     * @default false
+     */
+    verbose?: boolean;
+    /**
+     * Write ANSI escape codes: the output files in bold, and the lines of
+     * `verbose` dim.
+     *
+     * @default false
+     */
+    color?: boolean;
+  }
+
+  /**
+   * Describe what each output file of a build is made of: a line for every
+   * output file, largest first, and below it a line for every input file
+   * with the bytes it contributed and its share of the output. It is the
+   * report that `bun build --analyze` prints, in the layout of esbuild's
+   * `analyzeMetafile()`.
+   *
+   * An empty line comes before each output file and the text ends with a
+   * newline, so it can be passed to `console.log()` as it is. Source maps
+   * are left out. A metafile without output files gives an empty string.
+   *
+   * @param metafile The {@link BuildOutput.metafile} of a build, or the JSON that
+   * `--metafile` writes. The JSON of a metafile of esbuild has the same format.
+   * @param options `verbose` adds the imports that lead to each input, `color` adds ANSI escape codes
+   * @returns The report
+   * @throws {TypeError} If `metafile` is not a metafile
+   *
+   * @category Bundler
+   *
+   * @example
+   * ```ts
+   * const result = await Bun.build({
+   *   entrypoints: ["./src/index.tsx"],
+   *   outdir: "./dist",
+   *   metafile: true,
+   * });
+   *
+   * console.log(Bun.analyzeMetafile(result.metafile!));
+   * //
+   * //   index.js                          142.61 KB  100.0%
+   * //    ├ node_modules/react-dom/...     128.35 KB   90.0%
+   * //    ├ node_modules/react/...           7.54 KB    5.3%
+   * //    └ src/index.tsx                  412 bytes    0.3%
+   * ```
+   *
+   * @example
+   * Why is a file in the bundle?
+   * ```ts
+   * const metafile = await Bun.file("./dist/meta.json").text();
+   * console.log(Bun.analyzeMetafile(metafile, { verbose: true, color: true }));
+   * ```
+   */
+  function analyzeMetafile(metafile: BuildMetafile | string, options?: AnalyzeMetafileOptions): string;
+
+  /**
    * Bundles JavaScript, TypeScript, CSS, HTML and other supported files into optimized outputs,
    * and bundles them again every time one of the files that went into the bundle changes.
    *

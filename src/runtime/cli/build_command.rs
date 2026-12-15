@@ -10,7 +10,7 @@ use bun_core::env::OperatingSystem;
 use bun_core::strings;
 use bun_core::{Global, Output, fmt as bun_fmt};
 use bun_js_parser::parser::Runtime;
-use bun_options_types::context::MacroOptions;
+use bun_options_types::context::{Analyze, MacroOptions};
 use bun_options_types::schema::api;
 use bun_sys::{self, Fd};
 
@@ -402,8 +402,9 @@ impl BuildCommand {
             crate::cli::arguments::css_target(&ctx.bundler_options.css_target);
         this_transpiler.options.min_chunk_size = ctx.bundler_options.min_chunk_size;
         this_transpiler.options.module_preload = ctx.bundler_options.module_preload;
-        this_transpiler.options.metafile =
-            !ctx.bundler_options.metafile.is_empty() || !ctx.bundler_options.metafile_md.is_empty();
+        this_transpiler.options.metafile = !ctx.bundler_options.metafile.is_empty()
+            || !ctx.bundler_options.metafile_md.is_empty()
+            || ctx.bundler_options.analyze != Analyze::Off;
 
         this_transpiler
             .options
@@ -723,6 +724,8 @@ impl BuildCommand {
 
         let _watcher;
         let is_watch = ctx.debug.hot_reload == HotReload::Watch;
+        // `--analyze` prints its report on it below the summary of the output files.
+        let mut analyzed_metafile: Option<Box<[u8]>> = None;
         let mut output_files: Vec<options::OutputFile> = 'brk: {
             if ctx.bundler_options.transform_only {
                 this_transpiler.options.import_path_format = options::ImportPathFormat::Relative;
@@ -788,6 +791,9 @@ impl BuildCommand {
                 build_result.metafile.as_deref(),
                 is_watch,
             );
+
+            analyzed_metafile = build_result.metafile;
+
             break 'brk build_result.output_files;
         };
 
@@ -888,6 +894,12 @@ impl BuildCommand {
                         options::OutputFileValue::Saved(_) | options::OutputFileValue::Noop => {}
                     }
                     Output::flush();
+                    // stdout has the bundle.
+                    print_analysis(
+                        analyzed_metafile.as_deref(),
+                        ctx.bundler_options.analyze,
+                        AnalysisPlace::Stderr,
+                    );
                     break 'dump;
                 }
             }
@@ -1157,6 +1169,11 @@ impl BuildCommand {
                     Output::print_errorln(format_args!("{}", bstr::BStr::new(&line)));
                 }
                 Output::flush();
+                print_analysis(
+                    analyzed_metafile.as_deref(),
+                    ctx.bundler_options.analyze,
+                    AnalysisPlace::Stdout,
+                );
                 break 'dump;
             }
 
@@ -1292,6 +1309,11 @@ impl BuildCommand {
 
             bun_core::prettyln!("\n");
             Output::flush();
+            print_analysis(
+                analyzed_metafile.as_deref(),
+                ctx.bundler_options.analyze,
+                AnalysisPlace::StdoutBelowSummary,
+            );
         }
 
         log.print(Output::error_writer())?;
@@ -1300,6 +1322,49 @@ impl BuildCommand {
             ctx.debug.hot_reload == HotReload::Watch,
         );
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnalysisPlace {
+    Stdout,
+    /// A blank line is already there, and one follows.
+    StdoutBelowSummary,
+    Stderr,
+}
+
+/// The report of `--analyze` for the metafile of the build.
+pub(crate) fn print_analysis(metafile: Option<&[u8]>, detail: Analyze, place: AnalysisPlace) {
+    use bun_bundler::linker_context::analyze_metafile;
+
+    let (Some(metafile), true) = (metafile, detail != Analyze::Off) else {
+        return;
+    };
+    let options = analyze_metafile::Options {
+        verbose: detail == Analyze::Verbose,
+        color: match place {
+            AnalysisPlace::Stderr => Output::enable_ansi_colors_stderr(),
+            _ => Output::enable_ansi_colors_stdout(),
+        },
+    };
+    let report = match analyze_metafile::analyze(metafile, options) {
+        Ok(report) => report,
+        Err(err) => {
+            bun_core::warn!("Failed to analyze the metafile: {}", err.name());
+            return;
+        }
+    };
+    let writer = match place {
+        AnalysisPlace::Stderr => Output::error_writer(),
+        _ => Output::writer(),
+    };
+    if place == AnalysisPlace::StdoutBelowSummary {
+        // The report starts with the blank line that separates two output files.
+        writer.write_all(report.strip_prefix(b"\n").unwrap_or(&report));
+        writer.write_all(b"\n");
+    } else {
+        writer.write_all(&report);
+    }
+    Output::flush();
 }
 
 /// Otherwise the column of names is one wider.

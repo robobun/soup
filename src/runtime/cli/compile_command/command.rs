@@ -80,6 +80,7 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
     );
     let metafile_path = ctx.bundler_options.metafile.clone();
     let metafile_markdown_path = ctx.bundler_options.metafile_md.clone();
+    let analyze = ctx.bundler_options.analyze;
     let event_loop = AnyEventLoop::init();
     let mut request = request_from_context(
         ctx,
@@ -98,7 +99,7 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
     let finished = bun_core::time::nano_timestamp();
     let log = request.log;
     match result {
-        Ok(outcome) => print_outcome(log, outcome, &location.outfile, output, finished),
+        Ok(outcome) => print_outcome(log, outcome, &location.outfile, output, finished, analyze),
         Err(failure) => exit_with_failure(log, request.origin, request.executable.target, &failure),
     }
 }

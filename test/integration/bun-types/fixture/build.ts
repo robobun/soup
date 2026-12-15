@@ -211,3 +211,15 @@ Bun.build({
   // @ts-expect-error
   globalName: ["hey"],
 });
+
+{
+  const analyzed = await Bun.build({ entrypoints: ["hey"], metafile: true });
+  expectType(Bun.analyzeMetafile(analyzed.metafile!)).is<string>();
+  expectType(Bun.analyzeMetafile(JSON.stringify(analyzed.metafile), { verbose: true, color: false })).is<string>();
+  const analyzeOptions: Bun.AnalyzeMetafileOptions = { verbose: true };
+  Bun.analyzeMetafile(analyzed.metafile!, analyzeOptions);
+  // @ts-expect-error
+  Bun.analyzeMetafile(analyzed.metafile!, { verbose: "yes" });
+  // @ts-expect-error
+  Bun.analyzeMetafile(1);
+}

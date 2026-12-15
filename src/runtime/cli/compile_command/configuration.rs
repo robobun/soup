@@ -19,7 +19,7 @@ use bun_core::{Global, Output, fmt as bun_fmt};
 use bun_event_loop::AnyEventLoop;
 use bun_js_parser::parser::Runtime;
 use bun_options_types::aot_options::CompiledOutput;
-use bun_options_types::context::{ContextData, MacroOptions};
+use bun_options_types::context::{Analyze, ContextData, MacroOptions};
 use bun_options_types::schema::api;
 use bun_resolver::fs::FileSystem;
 use bun_standalone_graph::StandaloneModuleGraph::{Flags, RuntimeOptions, target_base_public_path};
@@ -431,8 +431,9 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
         crate::cli::arguments::css_target(&ctx.bundler_options.css_target);
     this_transpiler.options.min_chunk_size = ctx.bundler_options.min_chunk_size;
     this_transpiler.options.module_preload = ctx.bundler_options.module_preload;
-    this_transpiler.options.metafile =
-        !ctx.bundler_options.metafile.is_empty() || !ctx.bundler_options.metafile_md.is_empty();
+    this_transpiler.options.metafile = !ctx.bundler_options.metafile.is_empty()
+        || !ctx.bundler_options.metafile_md.is_empty()
+        || ctx.bundler_options.analyze != Analyze::Off;
 
     this_transpiler
         .options

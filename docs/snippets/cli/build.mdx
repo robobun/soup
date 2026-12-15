@@ -75,6 +75,11 @@ bun build <entry points>
   Write a markdown file with a visualization of the module graph (LLM-friendly)
 </ParamField>
 
+<ParamField path="--analyze" type="string">
+  Print what each output file is made of: its input files, their sizes and their share of the output file.{" "}
+  <code>--analyze=verbose</code> also prints the imports that lead to each input file from an entry point
+</ParamField>
+
 <ParamField path="--sourcemap" type="string" default="none">
   Generate source maps. One of <code>linked</code>, <code>inline</code>, <code>external</code>, or <code>none</code>.
   With <code>--aot</code>, only <code>external</code> has an effect. It does what <code>--obfuscate</code> does, but

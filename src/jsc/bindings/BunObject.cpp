@@ -37,6 +37,7 @@
 #include "wtf/text/ASCIILiteral.h"
 #include "BunObject+exports.h"
 #include "ErrorCode.h"
+#include "GeneratedAnalyzeMetafile.h"
 #include "GeneratedArchive.h"
 #include "GeneratedBlob.h"
 #include "GeneratedBunObject.h"
@@ -996,6 +997,7 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
     CSRF                                           Bun::Bindgen::Generated::CsrfJsc::createCSRF                        DontDelete|PropertyCallback
     JWT                                            constructBunJWTObject                                               DontDelete|PropertyCallback
     allocUnsafe                                    Bun::Bindgen::Generated::BunObject::jsAllocUnsafe                   DontDelete|Function 1
+    analyzeMetafile                                Bun::Bindgen::Generated::AnalyzeMetafile::jsAnalyzeMetafile         DontDelete|Function 1
     argv                                           BunObject_lazyPropCb_wrap_argv                                      DontDelete|PropertyCallback
     build                                          Bun::Bindgen::Generated::JSBundler::jsBuild                         DontDelete|Function 1
     camelCase                                      jsFunctionBunCamelCase                                              DontDelete|Function 1

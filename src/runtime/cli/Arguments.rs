@@ -19,7 +19,7 @@ use bun_jsc::RegularExpression;
 use bun_jsc::regular_expression::Flags as RegexFlags;
 use bun_options_types::code_coverage_options::Reporters as CoverageReporters;
 use bun_options_types::context::{
-    Debugger, DebuggerEnable, HotReload, MacroOptions, Shard, TestEnvironment, TestGlobals,
+    Analyze, Debugger, DebuggerEnable, HotReload, MacroOptions, Shard, TestEnvironment, TestGlobals,
 };
 use bun_options_types::schema::api;
 use bun_paths::portable::from_portable_rooted;
@@ -825,6 +825,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         ),
         parse_param!(
             "--metafile-md <STR>?             Write a markdown file with a visualization of the module graph (LLM-friendly)"
+        ),
+        parse_param!(
+            "--analyze <STR>?                 Print what each output file is made of: its inputs and their sizes. '--analyze=verbose' also prints the imports that lead to each input"
         ),
         parse_param!(
             "--sourcemap <STR>?               Build with sourcemaps - 'linked', 'inline', 'external', or 'none'"
@@ -3456,6 +3459,32 @@ fn parse_build_command_options(
         } else {
             Box::<[u8]>::from(b"meta.md".as_slice())
         };
+    }
+
+    if let Some(detail) = args.option(b"--analyze") {
+        ctx.bundler_options.analyze = match detail {
+            b"" => Analyze::On,
+            b"verbose" => Analyze::Verbose,
+            _ => {
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r>: Invalid --analyze setting: \"{}\". Expected --analyze or --analyze=verbose",
+                    BStr::new(detail),
+                );
+                Global::crash();
+            }
+        };
+        // The report is read from the metafile, which only a bundle has.
+        let without = if ctx.bundler_options.transform_only {
+            Some("--no-bundle")
+        } else if ctx.bundler_options.bake {
+            Some("--app")
+        } else {
+            None
+        };
+        if let Some(flag) = without {
+            bun_core::pretty_errorln!("<r><red>error<r>: --analyze is not supported with {}", flag);
+            Global::crash();
+        }
     }
 
     if let Some(root_dir) = args.option(b"--root") {
