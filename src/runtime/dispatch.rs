@@ -1181,6 +1181,14 @@ pub(crate) unsafe fn fire_timer(
                 SchedulerDelay::run(c, vm)
             })
         }
+        EventLoopTimerTag::ShellSleep => {
+            feature_timer_arm!(
+                [Shell],
+                crate::shell::ShellInterpreter,
+                sleep_timer,
+                |c, now, _vm| (*c).on_sleep_timer(now)
+            )
+        }
         EventLoopTimerTag::GcRepeating => {
             timer_arm!(
                 GarbageCollectionController,

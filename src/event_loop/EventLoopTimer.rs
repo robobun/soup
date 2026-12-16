@@ -146,6 +146,8 @@ pub enum Tag {
     WorkerWaitsForRoom,
     /// The `delay` of a `scheduler.postTask()`.
     SchedulerDelay,
+    /// The `sleep` builtins of a Bun Shell script.
+    ShellSleep,
 }
 
 impl Tag {
@@ -190,7 +192,8 @@ impl Tag {
             | Tag::ViWait
             | Tag::UvTimer
             | Tag::WorkerWaitsForRoom
-            | Tag::SchedulerDelay => false,
+            | Tag::SchedulerDelay
+            | Tag::ShellSleep => false,
         }
     }
 }

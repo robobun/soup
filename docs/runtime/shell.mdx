@@ -167,7 +167,7 @@ All three stop the whole script, not only one command:
 
 - Every process the script is running gets the signal: each member of a pipeline, command substitutions, subshells, [background commands](#background-commands).
 - Nothing else starts. In `` $`sleep 10; echo done` `` the `echo` does not run, nor does the other side of `&&` and `||` or the other branch of an `if`.
-- Builtins that are waiting for input see it end, whether that is the script's stdin or a pipe from another command, and `yes` stops. A builtin that is in the middle of work on the file system, such as `rm -rf` or `cp -r`, finishes that first.
+- Builtins that are waiting for input see it end, whether that is the script's stdin or a pipe from another command, and `yes` and the builtin [`sleep`](#builtin-commands) stop. A builtin that is in the middle of work on the file system, such as `rm -rf` or `cp -r`, finishes that first.
 
 The promise settles once those processes have exited, the way it does for any other exit code. The exit code is 128 plus the number of the signal, as in other shells: `143` for `SIGTERM`, `137` for `SIGKILL`. So the promise rejects with a `ShellError` unless `.nothrow()` was called, and `stdout` and `stderr` hold everything written up to that point. A command that is killed before it started runs nothing. Killing one that has finished does nothing.
 
@@ -469,7 +469,7 @@ Things to know:
 - `exit` does not end a loop. In Bun Shell it ends only the command it is, so `while true; do ...; exit 1; done` never ends. Use `break`.
 - `!` does not negate a command yet. In `while ! cmd; do ...; done` the `!` is looked up as a program, the condition fails, and the loop ends at once with exit code `0`. Write `until cmd; do ...; done`. A [test](#the-test-command) is negated inside its brackets: `while [ ! -f done ]; do ...; done`.
 - In a script file, indent the body with spaces and put comments on lines of their own. A tab in front of a command and a comment at the end of a line are not read correctly yet, and in a `while true` loop either one can mean that `break` is never reached.
-- `sleep` is not a builtin. It is the program of that name on the system, and Windows does not ship one. A script that has to wait there can run `bun -e "await Bun.sleep(1000)"` instead.
+- `sleep` is a [builtin](#builtin-commands) on Windows, which ships no program of that name, so a loop that waits between its rounds runs there as it is written.
 - To count the rounds of a loop, use arithmetic: `i=$((i + 1))`. For a loop over a range of numbers, `for i in $(seq 1 10)` is shorter.
 - Redirecting a whole loop (`done < file`) and `read` are not supported yet.
 - Loops can be nested 128 deep.
@@ -1113,6 +1113,20 @@ await $`cut -d, -f1,3 --output-delimiter=${"\t"} data.csv | sort -u`;
 `cut` reads text as UTF-8 and does not read the locale. A byte that is not part of a UTF-8 sequence is one character.
 
 On Windows the builtin `cut` is the default. On Linux and macOS `cut` runs the program of the system, like `cat` and `cp`. To run the builtin there, start the process with `BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS=1` in its environment. The builtin wants its options in front of the file operands, and long options in full. `cut file -f1` and `cut --delim=:` are errors, and so is `-w`.
+
+- `sleep`: wait for a number of seconds, which can have a fraction
+
+It takes what `sleep` takes in GNU coreutils and on macOS: a unit after the number (`s` for seconds, `m` for minutes, `h` for hours, `d` for days), and several operands, which add up. `sleep infinity` waits until the script is stopped. It does not read a hexadecimal number such as `0x10`, and it has no options.
+
+```ts
+await $`sleep 0.5 && bun run seed`;
+await $`until [[ -f dist/manifest.json ]]; do sleep 0.1; done`;
+await $`sleep 1m 30s`; // 90 seconds
+```
+
+The builtin starts no process. It waits on the event loop that the script runs on, so the other commands of the script go on in the meantime, and so does the rest of a JavaScript program. It never returns early. [`.kill()`](#timeouts-and-cancellation) ends it at once, and so do `.timeout()` when the time is up and `.signal()` when the signal aborts. The exit code is 128 plus the number of the signal: `143` for `SIGTERM`.
+
+On Windows the builtin `sleep` is the default, because Windows has no `sleep` program: a `package.json` script such as `"sleep 2 && bun run seed"` runs there as it does elsewhere. On Linux and macOS `sleep` runs the program of the system, like `cat`, `cp` and `cut`. To run the builtin there, start the process with `BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS=1` in its environment, which selects the builtin `cat`, `cp` and `cut` too.
 
 **Not** implemented yet, but planned:
 
