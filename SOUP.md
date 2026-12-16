@@ -18084,6 +18084,168 @@ Files: `src/bundler/linker_context/analyzeMetafile.rs` (new),
 `test/integration/bun-types/fixture/build.ts`,
 `test/js/bun/module-graph/module-graph-isolation.test.ts`.
 
+### 2026-12-16: a `sleep` builtin for Bun Shell, which waits on the event loop and starts no process
+
+`"dev": "docker compose up -d && sleep 2 && bun run seed"` is a line of many package.json files,
+and on Windows it ends with `bun: command not found: sleep`, because Windows ships no program of
+that name. The tracking issue for the builtins of Bun Shell, oven-sh/bun#9716, has `sleep` on its
+list since March 2024, and the docs of the `while` loop here said "`sleep` is not a builtin" and
+sent a script to `bun -e "await Bun.sleep(1000)"`. Now it is one:
+
+```ts
+await $`sleep 0.5 && bun run seed`;
+await $`until [[ -f dist/manifest.json ]]; do sleep 0.1; done`;
+await $`sleep 1m 30s`; // 90 seconds
+
+const idle = $`sleep infinity`.nothrow().run();
+idle.kill(); // exit code 143, at once
+```
+
+The rules:
+
+- It takes what sleep(1) takes in GNU coreutils and on macOS. A number is in seconds and can have
+  a fraction or an exponent (`0.5`, `.5`, `1e-1`). A unit can follow it: `s`, `m`, `h` or `d`.
+  Several operands add up. `infinity` and `inf` wait until the script is stopped, and so does a
+  time of more than a hundred years. Space in front of a number is skipped, as `strtod()` skips
+  it for sleep(1).
+- Anything else is `sleep: invalid time interval 'soon'` with exit code 1, and the command says
+  so before it waits for an operand that is fine. No operand prints the usage line. `-1` is
+  `sleep: illegal option -- 1`, and `--` ends the options.
+- It never ends early. The deadline is a reading of the monotonic clock, and the command is done
+  when the clock has passed it.
+- No process starts, and the thread is not blocked. The other commands of the script go on, and
+  so does the rest of a JavaScript program:
+  `sleep 0.5 && echo slow & sleep 0.05 && echo fast & wait` prints `fast` first. Several that are
+  due at once end in the order of their deadlines.
+- `.kill()` ends a `sleep` at once, with the exit code of the signal (143, or 137 for
+  `SIGKILL`), as it ends the process of one. So do `.timeout()` and `.signal()`. A JavaScript
+  error that ends the script ends it too, and so does `dispose()` of the `Bun.ModuleGraph` that
+  the script belongs to. In each case the process does not stay alive for a `sleep 600 &` that
+  is left.
+- `jest.useFakeTimers()` does not move it. It is on the real clock, as the program was.
+- On Windows the builtin is the default. On Linux and macOS `sleep` stays the program of the
+  system, and `BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS=1` selects the builtin, as for `cat`, `cp`
+  and `cut`. The reason is not the operands. A script starts `sleep` to have a process: the tests
+  of Bun run `sleep 1000` through Bun Shell for a child that the event loop fails to watch, and
+  `bun exec "sleep 5"` for a child that a signal kills. Where there is no such program, nothing
+  can count on that.
+
+How it is built. A script runs on one of two event loops, and only one of them has timers.
+
+- In `$` on a JavaScript thread, the `ShellInterpreter` has one `EventLoopTimer` with a new tag,
+  `ShellSleep`, armed for the `sleep` that is due first. This is the pattern of
+  `EventLoopDelayMonitor`: one timer for any number of deadlines. When it fires,
+  `on_sleep_timer` takes that `sleep`, arms the timer for the next one, and only then runs the
+  step of the script. That step can be the last one, and once the promise is settled nothing
+  roots the JS wrapper that owns the interpreter, so nothing may follow the step.
+- `bun run` of a package.json script, `bun exec` and `bun file.sh` drive the mini event loop,
+  which has no timers (uSockets folded its own into the timeout of the poll). The loop of
+  `init_and_run_impl` parked in `tick_once()` until the next event. It asks for the first
+  deadline now, and parks no longer than that with the new
+  `MiniEventLoop::tick_once_with_timeout()`, which is `epoll_pwait2()` or `kevent64()` with a
+  `timespec`. A loop that wakes early parks again for the rest. A task of the thread pool that
+  ends in the meantime wakes the loop as before: `sleep 1 & ls; wait` lists at once.
+- `src/runtime/shell/builtin/sleep.rs` is 163 lines without `unsafe`. The `Interpreter` has the
+  list of the commands that wait: a deadline, the node of the command and an id. A `NodeId` is
+  used again after its node is freed, so the state of the builtin keeps the id, and a wake-up
+  checks both. `kill()` ends all of them after it has signalled the processes. `fail()` runs
+  inside a step of the script, so it makes them due and leaves the rest to the timer. A
+  `Bun.ModuleGraph` tells an `AbortHandle` of the interpreter, which does the same.
+- A script without `sleep` pays for two fields of its `ShellInterpreter`, the timer (48 bytes)
+  and the handle of the graph (72 bytes), and for the empty list (32 bytes). The loop of
+  `bun run` compares once in each turn, and `kill()` borrows once. Nothing is allocated and
+  nothing is armed.
+
+It was tried before. oven-sh/bun#13839, a pull request of a maintainer from September 2024
+("fixes `bun: command not found: sleep` in ci"), has the builtin with the same operands, a timer
+for each command on the JavaScript event loop, and `std.time.sleep()` under `bun run`, which
+blocks the thread: no pipe of a pipeline moves and no other job runs in the meantime. Its author
+wrote "need to change this to be non-blocking", and it was closed in June 2025 without a review.
+This commit is that change. Two things differ. That builtin was on for every platform, and here
+Linux and macOS keep the program. Its tests asked for a duration within 200 ms of the operand,
+and the ones here ask that a `sleep` is not early and that two of them end in order, so a slow
+machine does not fail them.
+
+What a review of the finished commit changed. It went through the interpreter, through the
+loop of `bun run` with Windows, and through the tests with the docs.
+
+- The first version ended every `sleep` that was due in one call from the timer, and read the
+  interpreter again after each step. After a step that ends the script with a JavaScript error,
+  the wrapper can be collected before that read. The timer ends one `sleep` for each turn now,
+  as described above.
+- A `sleep` in the script of a disposed `Bun.ModuleGraph` waited to its end, and a
+  `sleep infinity` kept the process alive. The handle of the graph is new for that.
+- A `kill()` from the `pull()` of a stream that is redirected into the command came before the
+  command started, and the `sleep` waited all the same. It asks first now, as `yes` does.
+- Four tests passed with the program of the system and have an empty `PATH` now. Two tests read
+  the time of files, which is the wall clock and as coarse as the file system: they read the
+  monotonic clock around a `sleep` that a pipe holds back.
+
+What it is not:
+
+- Not the default on Linux and macOS. It is one name in `Kind::DISABLED_ON_POSIX`.
+- No `--help` and no `--version`, and no hexadecimal number (`0x1p3`), which `strtod()` reads.
+- Ctrl+C under `bun run` does not reach a builtin. While only a `sleep` waits, no child is in
+  the foreground and the signal ends the process by its default action, so the script stops as
+  it should. In a pipeline with a program, `server | sleep 100`, the signal is left to the
+  program, and the `sleep` goes on to its end or to a second Ctrl+C.
+
+The rebase of the day, onto 52 commits of upstream (oven-sh/bun@20acd7811e1). One of them,
+oven-sh/bun#50396 ("bundler, transpiler: catch up with esbuild 0.28"), changes 535 files and
+brings upstream what six patches of the stack did. oven-sh/bun#50778 and oven-sh/bun#50780 make
+the ids of packages and dependencies types of their own, with an `Option` in place of the id that
+meant "none".
+
+- Six patches were dropped, and the stack has 101 with this one. Five landed upstream in
+  oven-sh/bun#50396 or lost their reason to it, and `inject` needs its parser half written again.
+  [Dropped](#dropped) has a line for each.
+- 31 of the other 100 patches had conflicts, and all were ported by hand. The larger ones:
+  `globalName`, `alias`, `clean` and `--analyze` sit in the options and the linker of
+  `bun build`, which oven-sh/bun#50396 moved. An aliased import is resolved by upstream's new
+  `resolve_import()`, which takes the name to look up as an argument now. `Bun.build({ watch })`
+  follows the new ownership of the plugins of a build. `jsr:` keeps its two flags beside
+  upstream's `VersionSource` of an update request. `import.meta.hot` has version 63 of the
+  transpiler cache, after six versions of upstream. `bun test --parallel` with `globalSetup`
+  passes `--jsx-side-effects` as upstream does. `export ""` is still an error beside the new
+  `export` of oven-sh/bun#50727.
+- Seven patches merged and did not build. Five index a table by a number where the table wants
+  the typed id: the merge of `bun.lock`, `bun pm ls --json`, `bun pm sbom`, `blockExoticSubdeps`
+  and `path:`. `clean` names the `.LEGAL.txt` file by the constant of upstream's legal comments,
+  which is `pub(crate)` for that. `collectCoverageFrom` passes `ts_config` where the parser took
+  three booleans. Each fix is folded into the patch that it belongs to.
+- One patch built and was wrong. `Bun.serve({ compress })` sent a response with its own
+  `Content-Type` uncompressed: upstream's `get_content_type()` no longer reads a type that the
+  headers hold unless a file name depends on it, and the answer "unknown" does not compress.
+  `negotiate_encoding()` reads the header itself now. Seven tests of `bun-serve-compress.test.ts`
+  found it. The types test had one line number of `lines()` to move.
+- The 165 test files that the stack touches ran on a debug build of the rebased stack, one
+  process each: 21,734 tests pass. 18 fail as on the days before, none in a test of the stack:
+  ten of `sql.test.ts`, three of `sql-debug.test.ts`, and one each of `test-aot.test.ts`,
+  `serve.test.ts`, `serve-types.test.ts`, `snapshot.test.ts` and `process.test.js`.
+  `test-environment.test.ts` (119) and `bundler_compile_aot.test.ts` (11) pass with a timeout of
+  two minutes and not with the default of five seconds, because jsdom and the AOT compiler are
+  slow on a debug build. No build of upstream alone was made to compare with.
+- One bug of upstream was found on the way and handed to the bun team, not fixed here: at
+  runtime, `with { type: "bytes" }` and `with { type: "text" }` on one file give one module, so
+  the second import has the value of the first.
+- GitHub Actions is still off for the fork: no push since 2026-12-10 has a run. The source lints
+  (266) and the types test (32) ran in the container and pass. Three files of the lints need
+  more than the five seconds of a test on a debug build.
+
+With this commit: the 51 tests of `sleep.test.ts` pass on the debug build, on the event loop of
+a JavaScript thread, in a Worker and under `bun exec` and `bun run`, also with every core of the
+machine busy. All 51 fail on the released 1.4.3 (`USE_SYSTEM_BUN=1`). The other test files of
+`test/js/bun/shell` and those of `test/js/bun/module-graph` pass, but for `shell-load.test.ts`,
+which opens more files than the 1,024 that this container allows, with and without this commit.
+`cargo check` passes for Windows on x64 and for macOS on arm64. The builtin did not run on
+Windows, where it is the default: the timeout of the poll there is the one that
+`Bun.spawnSync({ timeout })` uses.
+
+Files: `src/runtime/shell/builtin/sleep.rs` (new), `src/runtime/shell/Builtin.rs`,
+`src/runtime/shell/interpreter.rs`, `src/runtime/shell/mod.rs`, `src/runtime/dispatch.rs`,
+`src/event_loop/EventLoopTimer.rs`, `src/event_loop/MiniEventLoop.rs`, `docs/runtime/shell.mdx`,
+`test/js/bun/shell/commands/sleep.test.ts` (new).
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.
@@ -18119,3 +18281,26 @@ Files: `src/bundler/linker_context/analyzeMetafile.rs` (new),
 - 2026-11-06, `Bun.write(destination, archive)` writes what `archive.bytes()` gives: dropped on
   2026-12-05. oven-sh/bun#49771 does it upstream: `Bun.write(path, archive)` applies `compress`
   there now. The patch was the first half of the zip patch above.
+- 2026-09-10, `with { type: "bytes" }` imports and the `bytes` loader: dropped on 2026-12-16.
+  oven-sh/bun#50396 adds the attribute upstream, in the runtime and in `bun build`, with the
+  loader under esbuild's name: `--loader .bin:binary`.
+- 2026-09-29, `legalComments`: dropped on 2026-12-16. oven-sh/bun#50396 adds `--legal-comments`
+  and `legalComments` upstream, with the same five values and the same `.LEGAL.txt` file.
+- 2026-11-07, `onResolve` is told the `kind` of a CSS `url()`, a `composes` and a conditional
+  `@import`: dropped on 2026-12-16. oven-sh/bun#50396 reads the names by the discriminant of
+  `ImportKind` upstream. A `url()` is `url-token`, a conditional `@import` is `import-rule`, and a
+  `composes` has esbuild's name, `composes-from`, where the patch said `composes`.
+- 2026-11-30, an import of a `data:` URL that is not code stays an import in a bundle: dropped on
+  2026-12-16. It was the ground for soup's `dataurl` loader. oven-sh/bun#50396 makes that loader
+  real upstream and keeps it as the loader of such a URL, so
+  `import csv from "data:text/csv,a,b"` is the string `"data:text/plain;charset=utf-8,a,b"` in a
+  bundle now, and no longer `""`.
+- 2026-11-30, the `dataurl` and `base64` loaders: dropped on 2026-12-16. oven-sh/bun#50396 makes
+  both real in `bun build` upstream. The patch also made them real where a module loads at
+  runtime, and there `with { type: "dataurl" }` still gives the path of the file upstream. That
+  half is a feature to write again on upstream's loaders.
+- 2026-12-09, `inject` for `Bun.build` and `bun build --inject`: dropped on 2026-12-16.
+  oven-sh/bun#50396 rewrites what its parser half stood on: the table of defines
+  (`value_for_define` and `is_dot_define_match` are gone), the JSX factory, and the lowering of
+  decorators. The pull request lists `--inject` as not ported, so it is a feature to write again
+  on the new parser and not a patch to port. `alias`, which the same list names, was ported.

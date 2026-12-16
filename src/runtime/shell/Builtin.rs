@@ -12,7 +12,7 @@ use crate::shell::ast;
 use crate::shell::builtins::batch::Batch;
 use crate::shell::builtins::{
     basename, break_continue, cat, cd, cp, cut, dirname, echo, exit, export, head_tail, ls, mkdir,
-    mv, pwd, rm, seq, sort_uniq, test, touch, wait, wc, which, yes,
+    mv, pwd, rm, seq, sleep, sort_uniq, test, touch, wait, wc, which, yes,
 };
 use crate::shell::interpreter::{
     EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode, shell_openat,
@@ -54,6 +54,10 @@ pub(crate) enum State {
     Cut(Box<cut::Cut>),
     HeadTail(Box<head_tail::Common>),
     Mv(mv::Mv),
+    /// Parked as the `Sleeper` with this id.
+    Sleep {
+        id: u32,
+    },
     SortUniq(Box<sort_uniq::Common>),
     /// Parked until the jobs of this `ShellExecEnv::job_scope` are done.
     Wait {
@@ -123,6 +127,7 @@ shell_builtins! {
     Touch    "touch"    touch::start,
     Cp       "cp"       cp::start,
     Seq      "seq"      seq::start,
+    Sleep    "sleep"    sleep::start,
     Yes      "yes"      yes::start,
     Wc       "wc"       wc::start,
     Head     "head"     head_tail::Head::start,
@@ -138,7 +143,9 @@ impl Kind {
     /// A builtin that does not take every invocation its system command takes stays off where
     /// that command exists (oven-sh/bun#10174, for `cp`). `cut` wants its options in front of
     /// the operands and spelled in full: cut(1) of GNU also runs `cut file -f1` and `cut --delim=:`.
-    pub(crate) const DISABLED_ON_POSIX: &'static [Kind] = &[Kind::Cat, Kind::Cp, Kind::Cut];
+    /// `sleep` is the process that a script starts to have one: to signal it, or to hold a pipe open.
+    pub(crate) const DISABLED_ON_POSIX: &'static [Kind] =
+        &[Kind::Cat, Kind::Cp, Kind::Cut, Kind::Sleep];
 
     fn force_enable_on_posix() -> bool {
         bun_core::env_var::feature_flag::BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS
@@ -771,9 +778,14 @@ impl Builtin {
                 which::print(interp, cmd, args, missing)
             }
             (State::Yes(_), None) => yes::write(interp, cmd),
-            (State::Idle | State::Cut(_) | State::Mv(_) | State::Wait { .. }, _) => {
-                Yield::suspended()
-            }
+            (
+                State::Idle
+                | State::Cut(_)
+                | State::Mv(_)
+                | State::Sleep { .. }
+                | State::Wait { .. },
+                _,
+            ) => Yield::suspended(),
         }
     }
 }

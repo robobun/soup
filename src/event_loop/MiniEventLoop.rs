@@ -155,15 +155,26 @@ impl MiniEventLoop {
         self.run_tasks(context);
     }
 
+    /// [`Self::tick_once`] that waits no longer than `timeout` for a task or an event.
+    pub fn tick_once_with_timeout(&self, context: *mut c_void, timeout: &bun_core::Timespec) {
+        self.wait_for_tasks_until(Some(timeout));
+        self.run_tasks(context);
+    }
+
     pub fn has_tasks(&self) -> bool {
         self.tick_concurrent() > 0
     }
 
     /// Runs none of them, and may return without any.
     pub fn wait_for_tasks(&self) {
+        self.wait_for_tasks_until(None);
+    }
+
+    fn wait_for_tasks_until(&self, timeout: Option<&bun_core::Timespec>) {
         if !self.has_tasks() {
             self.loop_.inc();
-            self.loop_.tick();
+            self.loop_
+                .tick_with_timeout(timeout, bun_uws::NOW_NS_UNKNOWN);
             self.loop_.dec();
             self.on_after_event_loop();
         }

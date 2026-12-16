@@ -26,8 +26,12 @@
 //! own data up via `interp.as_<state>(this)` / `interp.as_<state>_mut(this)`.
 
 use bun_collections::VecExt;
+use bun_core::{Timespec, TimespecMockMode};
 use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
 use bun_event_loop::BoxedTask;
+use bun_event_loop::EventLoopTimer::{
+    OwnedTimer, State as EventLoopTimerState, Tag as EventLoopTimerTag,
+};
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::{HasJsRef as _, JsRef};
 use bun_ptr::{AliasableBox, RefPtr};
@@ -40,6 +44,7 @@ use std::sync::atomic::Ordering;
 use bun_sys::{self, Fd, File};
 
 pub(crate) use crate::generated_bindgen::interpreter::js_ShellInterpreter as js;
+use crate::shell::builtins::sleep::{self, Sleepers};
 pub(crate) use crate::shell::env_map::EnvMap;
 use crate::shell::io::IO;
 use crate::shell::io_writer;
@@ -311,6 +316,7 @@ pub(crate) struct Interpreter<'a> {
     /// The last `ShellExecEnv::job_scope` given out. None is used twice.
     last_job_scope: u32,
     pub(crate) loop_rounds: LoopRounds,
+    pub(crate) sleepers: Sleepers,
 
     /// Set by [`ShellInterpreter::take_failure`].
     failed: bool,
@@ -415,6 +421,12 @@ pub(crate) struct ShellInterpreter {
     pub(crate) event_loop: EventLoopHandle,
 
     keep_alive: bun_io::JsKeepAlive,
+    /// Due when the first of `Interpreter::sleepers` is. Only the event loop of a JS thread has
+    /// timers, so on the mini event loop it is never armed.
+    pub(crate) sleep_timer: OwnedTimer,
+    /// Armed while a `sleep` waits in the script of a `Bun.ModuleGraph`: it ends with the graph,
+    /// as a child process does.
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// The `Bun.ModuleGraph` context whose script started this (`run_from_js`), if any. Every
     /// child the script spawns belongs to it, and once it stops the script runs no further.
     pub(crate) context: Cell<Option<bun_jsc::ContextId>>,
@@ -433,6 +445,17 @@ pub(crate) struct ShellInterpreter {
     pub(crate) this_value: JsRef,
     pub(crate) estimated_size_for_gc: usize,
 }
+
+bun_jsc::impl_abort_handle_owner!(ShellInterpreter, abort_handle, |this, cause| {
+    // A VM that is torn down takes its timers with it.
+    if !matches!(
+        cause,
+        bun_jsc::AbortCause::ContextStopped(bun_jsc::StopReason::VmTeardown)
+    ) {
+        // SAFETY: trait contract: `this` is live.
+        unsafe { (*this).expire_sleepers() };
+    }
+});
 
 // ────────────────────────────────────────────────────────────────────────────
 // Construction / standalone-exec entrypoints
@@ -601,6 +624,7 @@ impl ShellInterpreter {
                 job_scopes: Vec::new(),
                 last_job_scope: 0,
                 loop_rounds: LoopRounds::default(),
+                sleepers: Sleepers::default(),
                 failed: false,
                 killed_by: None,
                 // `job_done` finishes the script only after `on_root_child_done` sets `exit_code`.
@@ -610,6 +634,8 @@ impl ShellInterpreter {
             })),
             event_loop,
             keep_alive: bun_io::JsKeepAlive::default(),
+            sleep_timer: OwnedTimer::init_paused(EventLoopTimerTag::ShellSleep),
+            abort_handle: bun_jsc::AbortHandle::for_owner::<ShellInterpreter>(),
             context: Cell::new(None),
             global_this: None,
             quiet: false,
@@ -743,7 +769,19 @@ impl Interpreter<'_> {
             if let Some(exit_code) = interp.exit_code.get() {
                 return Ok(exit_code);
             }
-            mini.tick_once(core::ptr::null_mut());
+            match interp.with_mut(|interp| interp.sleepers.next_deadline()) {
+                None => mini.tick_once(core::ptr::null_mut()),
+                // This loop has no timers: it waits for an event until a `sleep` is due at most.
+                Some(deadline) => {
+                    let now = Timespec::now(TimespecMockMode::ForceRealTime);
+                    let left = match deadline.greater(&now) {
+                        true => deadline.duration(&now),
+                        false => Timespec::EPOCH,
+                    };
+                    mini.tick_once_with_timeout(core::ptr::null_mut(), &left);
+                    interp.wake_sleepers(Some(&Timespec::now(TimespecMockMode::ForceRealTime)));
+                }
+            }
             // `tick_once` doesn't poll while a task is queued, and `yes` queues itself again.
             if mini.has_tasks() {
                 mini.loop_.tick_without_idle();
@@ -814,6 +852,44 @@ macro_rules! shell_state_dispatch {
 impl<'a> Interpreter<'a> {
     pub(crate) fn owner(&self) -> ShellInterpreterPtr {
         self.owner.expect("set by run_script")
+    }
+
+    /// Has the event loop of a JS thread call `ShellInterpreter::on_sleep_timer` when the first
+    /// `sleep` is due. The loop of `init_and_run_impl` reads that deadline itself.
+    pub(crate) fn arm_sleep_timer(&self) {
+        if !matches!(self.event_loop, EventLoopHandle::Js { .. }) {
+            return;
+        }
+        // SAFETY: the owner is live while its script runs, and this is its thread.
+        let owner = unsafe { self.owner().get() };
+        match self.sleepers.next_deadline() {
+            Some(deadline) => {
+                let timer = &owner.sleep_timer;
+                let is_armed_for_it = timer.state.get() == EventLoopTimerState::ACTIVE
+                    && timer.next.get() == deadline;
+                if !is_armed_for_it {
+                    crate::jsc_hooks::timer_all()
+                        .update(OwnedTimer::node(&raw const owner.sleep_timer), &deadline);
+                }
+            }
+            None => owner.sleep_timer.disarm(),
+        }
+        if self.sleepers.is_empty() {
+            owner.abort_handle.disarm();
+        }
+    }
+
+    /// A `sleep` waits from here on: the timer is armed for it, and in the script of a
+    /// `Bun.ModuleGraph` the graph is told to end it when it is disposed.
+    pub(crate) fn sleep_parked(&self) {
+        self.arm_sleep_timer();
+        if let Some(id) = self.context
+            && let Some(context) = bun_jsc::virtual_machine::VirtualMachine::get().graph_context(id)
+        {
+            // SAFETY: a script with a context runs on a JS thread. Its owner is the payload of
+            // a JS wrapper, which does not move, and the handle is disarmed when it drops.
+            unsafe { bun_jsc::AbortHandle::arm_owner(self.owner().0.as_ptr(), context) };
+        }
     }
 
     pub(crate) fn init_reader(&self, file: File) -> Rc<IOReader> {
@@ -1266,6 +1342,49 @@ impl ShellInterpreter {
         self.with_mut(f).run(self);
     }
 
+    /// Ends the `sleep` builtins that are due at `now`, or without a `now` all of them.
+    ///
+    /// The caller keeps `self` alive: a step of the script can be its last one, and on a JS
+    /// thread nothing roots the wrapper once its promise is settled.
+    fn wake_sleepers(&self, now: Option<&Timespec>) {
+        // `finish` drops the interpreter.
+        while self.exit_code.get().is_none() {
+            let Some(next) = self.with_mut(|interp| sleep::wake_next(interp, now)) else {
+                return self.with_mut(|interp| interp.arm_sleep_timer());
+            };
+            next.run(self);
+        }
+    }
+
+    /// `sleep_timer` fired: ends the `sleep` that was due first, and arms the timer for the next.
+    pub(crate) fn on_sleep_timer(&self, now: &Timespec) {
+        if self.exit_code.get().is_some() {
+            return;
+        }
+        // Only the event loop calls this, so nothing holds the wrapper: the step below is the
+        // last use of `self`, and the timer is armed before it. Another `sleep` that is due has
+        // the next turn of the event loop.
+        let next = self.with_mut(|interp| {
+            let next = sleep::wake_next(interp, Some(now));
+            interp.arm_sleep_timer();
+            next
+        });
+        if let Some(next) = next {
+            next.run(self);
+        }
+    }
+
+    /// The `Bun.ModuleGraph` of the script was disposed: every `sleep` is due at the next turn
+    /// of the event loop. No step of the script runs here, under the code that disposes.
+    fn expire_sleepers(&self) {
+        if let Ok(mut interp) = self.interp.try_borrow_mut()
+            && let Some(interp) = interp.as_mut()
+        {
+            interp.sleepers.expire();
+            interp.arm_sleep_timer();
+        }
+    }
+
     /// The context of the `Bun.ModuleGraph` that started this script, if any.
     fn task_context(&self) -> bun_jsc::ContextId {
         match self.context.get() {
@@ -1547,6 +1666,8 @@ impl ShellInterpreter {
             next = i + 1;
             ShellSubprocess::close_pipes_after_kill(self, NodeId(i as u32));
         }
+        // A `sleep` ends as the process of one does.
+        self.wake_sleepers(None);
         // To a builtin, its input ends here.
         for input in inputs {
             input.end_for_readers(self).run(self);
@@ -1579,6 +1700,9 @@ impl ShellInterpreter {
             if !interp.failed() {
                 return Vec::new();
             }
+            // A `sleep` is due at the next turn of the event loop: this runs inside a step of the script.
+            interp.sleepers.expire();
+            interp.arm_sleep_timer();
             let cmds = interp.nodes.iter_mut().filter_map(|node| match node {
                 Node::Cmd(cmd) => Some(cmd),
                 _ => None,
