@@ -4110,6 +4110,7 @@ test("ModuleGraph isolation: every property of Bun is classified", () => {
         "isStandaloneExecutable",
         "markdown",
         "mmap",
+        "ms",
         "msgpack",
         "nanoseconds",
         "origin",

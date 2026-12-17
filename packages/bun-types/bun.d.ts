@@ -8722,6 +8722,64 @@ declare module "bun" {
    */
   function nanoseconds(): number;
 
+  interface MsOptions {
+    /**
+     * Write the unit as a word: `"1 minute"`, where the short form is `"1m"`.
+     *
+     * @default false
+     */
+    long?: boolean | undefined;
+  }
+
+  /**
+   * Write a number of milliseconds as a duration, as version 2.1.3 of the npm package
+   * [`ms`](https://www.npmjs.com/package/ms) does.
+   *
+   * The unit is the largest of days, hours, minutes and seconds that the number reaches, and
+   * the number is rounded to it. Less than a second is written in milliseconds and not rounded.
+   *
+   * @example
+   * ```ts
+   * Bun.ms(60_000); // "1m"
+   * Bun.ms(60_000, { long: true }); // "1 minute"
+   * Bun.ms(2 * 86_400_000); // "2d"
+   * Bun.ms(500); // "500ms"
+   * ```
+   *
+   * @category Utilities
+   *
+   * @param value The milliseconds
+   * @throws {RangeError} If `value` is `NaN` or infinite
+   */
+  function ms(value: number, options?: MsOptions): string;
+  /**
+   * Read a duration as a number of milliseconds. The strings and the results are those of
+   * version 2.1.3 of the npm package [`ms`](https://www.npmjs.com/package/ms). Later major
+   * versions of the package are not followed.
+   *
+   * A duration is a number and an optional unit: `ms`, `s`, `m`, `h`, `d`, `w` or `y`, or a
+   * word for one of them, such as `sec`, `minutes` or `hrs`. Letter case is ignored, and spaces
+   * can separate the number from the unit. A number without a unit is in milliseconds. A year
+   * is 365.25 days.
+   *
+   * @example
+   * ```ts
+   * Bun.ms("2 days"); // 172800000
+   * Bun.ms("1.5h"); // 5400000
+   * Bun.ms("100"); // 100
+   * Bun.ms("soon"); // undefined
+   *
+   * const timeout = Bun.ms(process.env.TIMEOUT || "30s") ?? 30_000;
+   * ```
+   *
+   * @category Utilities
+   *
+   * @param value The duration. A string of more than 100 characters is not read.
+   * @returns The milliseconds, or `undefined` if `value` is not a duration
+   * @throws {TypeError} If `value` is the empty string
+   */
+  function ms(value: string): number | undefined;
+
   /**
    * Generates a heap snapshot in JavaScriptCore's format. View it with `bun --inspect` or
    * Safari's Web Inspector

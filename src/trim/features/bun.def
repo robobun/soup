@@ -183,7 +183,7 @@ feature Dns "Bun.dns and node:dns"
   minimum 40000 elf
   minimum 40000 macho
 
-feature BunUtilities "Bun.stripANSI, Bun.which, Bun.indexOfLine, Bun.sleep, Bun.sleepSync, Bun.gc, Bun.shrink, Bun.nanoseconds, Bun.peek and Bun.concatArrayBuffers"
+feature BunUtilities "Bun.stripANSI, Bun.which, Bun.indexOfLine, Bun.sleep, Bun.sleepSync, Bun.gc, Bun.shrink, Bun.nanoseconds, Bun.ms, Bun.peek and Bun.concatArrayBuffers"
 
 feature Mmap "Bun.mmap"
 

@@ -65,6 +65,7 @@
 #include "GeneratedJsBunSpawnBindings.h"
 #include "GeneratedListener.h"
 #include "GeneratedMarkdownObject.h"
+#include "GeneratedMsJsc.h"
 #include "GeneratedParsedShellScript.h"
 #include "GeneratedPasswordObject.h"
 #include "GeneratedS3Client.h"
@@ -1023,6 +1024,7 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
     udpSocket                                      Bun::Bindgen::Generated::UdpSocket::jsUdpSocket                     DontDelete|Function 1
     main                                           bunObjectMain                                                       DontDelete|CustomAccessor
     mmap                                           Bun::Bindgen::Generated::BunObject::jsMmap                          DontDelete|Function 1
+    ms                                             Bun::Bindgen::Generated::MsJsc::jsMs                                DontDelete|Function 2
     nanoseconds                                    functionBunNanoseconds                                              DontDelete|Function 0
     openInEditor                                   Bun::Bindgen::Generated::BunObject::jsOpenInEditor                  DontDelete|Function 1
     origin                                         BunObject_lazyPropCb_wrap_origin                                    DontEnum|ReadOnly|DontDelete|PropertyCallback
