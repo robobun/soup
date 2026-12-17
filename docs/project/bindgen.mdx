@@ -428,6 +428,7 @@ code passes the string it holds as it is. To read the characters:
 | `string.flat_latin1()`         | the same in a few instructions, to inline ahead of everything else, for a string that is no rope at all                     |
 | `string.resolved_latin1(heap)` | the same, after resolving a rope, so `None` only for a 16-bit string                                                        |
 | `string.view(heap)`            | a view that also serves a 16-bit string                                                                                     |
+| `string.length()`              | the length in UTF-16 code units, which a rope has without being resolved                                                    |
 
 To return a string:
 

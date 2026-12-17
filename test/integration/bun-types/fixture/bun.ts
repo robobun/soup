@@ -145,6 +145,20 @@ tsd.expectType(Bun.unescapeHTML("/search?q=1&copy=2", { attribute: true })).is<s
 // @ts-expect-error options is an object
 Bun.unescapeHTML("&amp;", true);
 
+tsd.expectType(Bun.ms("2 days")).is<number | undefined>();
+tsd.expectType(Bun.ms(process.env.TIMEOUT || "30s") ?? 30_000).is<number>();
+tsd.expectType(Bun.ms(60_000)).is<string>();
+tsd.expectType(Bun.ms(60_000, { long: true })).is<string>();
+({ long: true }) satisfies Bun.MsOptions;
+// The overload for a string is declared last, which is the one that a callback is read as.
+tsd.expectType(["1s", "2m"].map(Bun.ms)).is<(number | undefined)[]>();
+// @ts-expect-error a string has no options
+Bun.ms("2 days", { long: true });
+// @ts-expect-error long is a boolean
+Bun.ms(60_000, { long: "yes" });
+// @ts-expect-error the value is a string or a number
+Bun.ms(60_000n);
+
 tsd.expectType(Bun.markdown.frontmatter("---\ntitle: a\n---\n# b\n")).is<Bun.markdown.Frontmatter>();
 tsd.expectType(Bun.markdown.frontmatter(new Uint8Array()).data).is<Record<string, unknown>>();
 tsd.expectType(Bun.markdown.frontmatter("").content).is<string>();

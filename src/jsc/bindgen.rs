@@ -1002,6 +1002,12 @@ impl<'a> JsLocal<'a, JSString> {
     pub fn first_characters(self, characters: &mut [u16]) -> usize {
         self.cell().first_characters(characters)
     }
+
+    /// In UTF-16 code units. A rope has it without being resolved.
+    #[inline]
+    pub fn length(self) -> usize {
+        self.cell().length()
+    }
 }
 
 /// The characters of an 8-bit JS string.

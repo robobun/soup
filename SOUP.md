@@ -18246,6 +18246,315 @@ Files: `src/runtime/shell/builtin/sleep.rs` (new), `src/runtime/shell/Builtin.rs
 `src/event_loop/EventLoopTimer.rs`, `src/event_loop/MiniEventLoop.rs`, `docs/runtime/shell.mdx`,
 `test/js/bun/shell/commands/sleep.test.ts` (new).
 
+### 2026-12-17: `Bun.ms()`, the durations of the `ms` package: `"2 days"` is 172800000, and 60000 is `"1m"`
+
+A timeout, the lifetime of a cache entry, the `maxAge` of a cookie and the delay before a retry are
+numbers of milliseconds, and people write them as `"2 days"` and read them as `"2m"`. The npm
+package `ms` converts between the two. It had 840 million downloads in the week before this commit
+(api.npmjs.org, 2026-12-10 to 2026-12-16), its `latest` version, 2.1.3, is of December 2020, and a
+program installs it for two conversions. oven-sh/bun#18597 asks for `Bun.ms` since March 2025. On
+oven-sh/bun#30529 a maintainer asked for "a `Bun.ms` API which is just like the `ms` package". Now:
+
+```ts
+Bun.ms("2 days"); // 172800000
+Bun.ms("1.5h"); // 5400000
+Bun.ms("-3m"); // -180000
+Bun.ms("100"); // 100
+Bun.ms("soon"); // undefined
+
+Bun.ms(60_000); // "1m"
+Bun.ms(60_000, { long: true }); // "1 minute"
+Bun.ms(2 * 86_400_000); // "2d"
+
+// The value of a variable, with a default for when it is not set and for when it is no duration.
+const timeout = Bun.ms(process.env.TIMEOUT || "30s") ?? 30_000;
+```
+
+The rules, which are those of `ms` 2.1.3 unless a line says that they are Bun's:
+
+- A duration is one number and, optionally, one unit. The number has digits, and can have a `-` in
+  front and a fraction: `100`, `-3`, `1.5`, `.5`. The unit is `ms`, `s`, `m`, `h`, `d`, `w` or `y`,
+  or a word for one of them: `msec`, `msecs`, `millisecond`, `milliseconds`, `sec`, `secs`,
+  `second`, `seconds`, `min`, `mins`, `minute`, `minutes`, `hr`, `hrs`, `hour`, `hours`, `day`,
+  `days`, `week`, `weeks`, `yr`, `yrs`, `year`, `years`. Letter case is ignored. Spaces, and only
+  spaces, can be between the number and the unit. A number without a unit is in milliseconds, and a
+  year is 365.25 days.
+- Any other string is `undefined`: `"soon"`, `"1h 30m"`, `" 1s"`, `"1s "`, `"+1h"`, `"1."`, `"1e3"`,
+  `"1mo"`. So is a string of more than 100 characters. The result is the number times the unit in
+  one multiplication of doubles, so `Bun.ms("4.35h")` is 15659999.999999998, as in the package, and
+  `Bun.ms("-0")` is `-0`.
+- A number is written in the largest unit of days, hours, minutes and seconds that it reaches, and
+  rounded to that unit, a half upwards: 1499 is `"1s"`, 1500 is `"2s"`, and a year is `"365d"`. Less
+  than a second is written in milliseconds and not rounded: `"500ms"`, `"1.5ms"`. With
+  `long: true` the unit is a word, in the plural from one and a half units on: `"1 second"` for
+  1499 and `"2 seconds"` for 1500. The package decides the plural before it rounds, so -1500 is
+  `"-1 seconds"`, and so it is here. A number that JavaScript writes with an exponent keeps it:
+  `Bun.ms(1e300)` is `"1.1574074074074075e+292d"`.
+- `long` is read as true or false, and options that are no object are no options. A string takes
+  no options.
+- Bun's: an empty string, and a value that is neither a string nor a number, throw a `TypeError`
+  with the code `ERR_INVALID_ARG_TYPE`. `NaN` and the infinities throw a `RangeError` with the
+  code `ERR_OUT_OF_RANGE` that says what it received. The package throws one `Error` for all of
+  them.
+- Bun's: `long` is not read from `Object.prototype`, as for the options of every function that
+  bindgen generates. It is read from the object and from what the object inherits below that.
+- `Bun.ms` is `import { ms } from "bun"` too, and a `Worker` has it. The function is made when it
+  is first read.
+- `bun build` writes the result into the bundle when the function is imported as a macro, which
+  is how `Bun.color` does it, also into a bundle for a browser. No part of the parser knows the
+  name:
+
+  ```ts
+  import { ms } from "bun" with { type: "macro" };
+
+  setInterval(() => location.reload(), ms("5 minutes"));
+  // bun build prints: setInterval(() => location.reload(), 300000);
+  ```
+
+How it is built. Three new files of 225 lines together, without `unsafe`.
+
+- `src/bun_core/ms.rs` is the grammar and the writer, with no JavaScript type in it:
+  `parse(&[u8]) -> Option<f64>` and `format(f64, UnitName, &mut [u8; 132]) -> &[u8]`. Neither
+  allocates. `parse` checks the shape of the number itself and then gives the digits to
+  `fmt::parse_f64`, which is the function behind `parseFloat()` of the engine, so the number is
+  the one that the package reads. `format` writes the number with `FormatDouble::dtoa`, which is
+  the engine's `Number.prototype.toString()`, where the result is, and puts the unit behind it.
+  `Math.round()` is three lines, because `f64::round` takes -1.5 to -2. The file is a port of the
+  `index.js` of the package, and `LICENSE.md` has a row for it.
+- It is not the grammar of `bun_core::fmt::parse_seconds`, which reads `minimumReleaseAge` and
+  `--minimum-release-age`. That one has fixed units, no years, no sign and no `ms`, and
+  oven-sh/bun#44968 took it in place of the grammar of `ms` on purpose. The two share no table.
+- `src/runtime/api/ms_jsc.bind.ts` declares two signatures, `(value: string)` and
+  `(value: number, options?)`, and bindgen generates the rest: which one a call means, the
+  refusal of a `String` object or a `BigInt`, and the read of `long` without an allocation.
+  `ms_jsc.rs` has the two bodies.
+- The body for a string reads an 8-bit string where it is, and a part of one too. A 16-bit
+  string and a rope, which is what `count + "s"` makes, are asked for their length first. Over 100
+  characters the answer is `undefined` and no character is read, so a rope of ten megabytes costs
+  what a short one costs. Else at most 100 characters are copied to the stack, and the rope stays
+  a rope. `JsLocal<JSString>` has a `length()` for that now.
+- `Bun.ms` is one row in the table of the `Bun` object, which has 135 rows now. The index of the
+  table keeps its 532 entries, `ms` is alone in a bucket that was empty, and none of the other 134
+  names moves. The name is in the `BunUtilities` feature of `--trim`, and bun-types has the two
+  overloads and `Bun.MsOptions`. The overload for a string is declared last, because a callback
+  is read as the last overload: `durations.map(Bun.ms)` type-checks.
+- The parser, the printer and the bundler are not changed, and neither is the version of the
+  transpiler cache.
+
+It was tried before, three times. oven-sh/bun#23162, of October 2025 and in Zig, had the function,
+a fold of `Bun.ms("1s")` to `1000` in the parser, and `import { ms } from "bun"` as a macro that
+needs no attribute. A maintainer reviewed it and asked for changes, and that review stood when the
+pull request was closed in June 2026 with the Zig sources gone. oven-sh/bun#23724 was a second way
+to the same fold. oven-sh/bun#31613, of May 2026 and in Rust, had the function alone, and a sweep
+of stale pull requests closed it in November after 168 days without a word from a maintainer. This
+commit takes from it what a call returns: `undefined` for a string that is no duration, so that
+`??` gives a default, and the two overloads. What differs from it:
+
+- That function was written by hand over a `CallFrame`, a way that oven-sh/bun#46540 removed from
+  the tree. None of its four source files applies today.
+- Its parser came from oven-sh/bun#30529, which did not land. It read more than the package
+  reads: ` 1s`, `1s `, a tab in place of the space, `+1s` and `1.s` were durations, and in the
+  package each of them is `undefined`.
+- Its tests had the expected values written out. The tests here ask the package.
+
+What the review of the first attempt asked for, and what this commit does with each point:
+
+- An error code from the parser in place of "no value", for callers in native code. Not taken.
+  `parse` returns an `Option`: the one caller answers `undefined` for every string that is no
+  duration, as the package does, and the function cannot fail in another way, because it
+  allocates nothing.
+- Fuzzing. A random comparison with the package ran on the release build: three seeds, each with
+  2,000,000 strings, of which 984,000 are ropes at the call, 500,000 are 16-bit and 630,000 are
+  durations, and with 2,000,000 numbers, each with or without options. No result differs. The
+  script is not in the tree.
+- `test.each` with a case for each value. Not taken: the package is the table, for more than
+  20,000 strings and 5,000 numbers.
+- A note that the mean year of the Gregorian calendar has 365.2425 days. It is on the constant.
+- One question from that pull request is still open: whether to leave the package where it
+  writes `-1 seconds`. Its text is kept.
+
+Why the parser does not fold `Bun.ms("2 days")`. It was the plan of the first attempt, and
+oven-sh/bun#18597 asks for it. A review of six designs, before any code, counted what it costs:
+
+- Under `bun run` it is two to five branches for every call expression of every file, and
+  `typescript.js` alone has 74,271 of them and no `Bun.ms`. It also needs a new version of the
+  transpiler cache, so every cached file is read again once.
+- A call that is folded does not see `Bun.ms = f` or `spyOn(Bun, "ms")`.
+- The parser does not know the target. `bun build --target=browser` would print a number where the
+  call throws in a browser.
+- No function of `Bun` is folded today, 0 of 63.
+
+The macro import gives the same result for who asks for it, with no change to the parser. With
+the grammar in `bun_core`, a fold can be added later without moving code.
+
+What a review of the finished commit changed. It went through the premise, the cost, the tests
+and the bench.
+
+- The test for ropes and parts of strings gave `Bun.ms` neither: 15,546 of its 15,549 arguments
+  arrived as one run of characters. `toEqual` had read every rope before the call, and the part of
+  a string was a string of its own. Four forms are made from copies inside the loop now: a rope, a
+  rope with a 16-bit piece, a part of an 8-bit string and a part of a 16-bit string. Each string
+  is checked to be that form before the call and still after it, and each form has more than a
+  thousand durations that parse.
+- `Bun.ms(NaN)` threw "The provided value is non-finite", a `TypeError` without a code, from the
+  generated conversion. It is the `RangeError` above now, built as `Bun.randomUUIDv7()` builds its
+  own. The price is an order: `long` is read before that refusal, and the package checks the
+  number first.
+- The body had a branch for an empty 16-bit string. It could not run: every empty string is the
+  same 8-bit string. It is gone, with the row of the test that looked like its cover.
+- `format` took `long: bool`, which the lint ratchet of the tree counts
+  (`bool_picks_one_of_two`). It takes a `UnitName` of two variants, and `cargo mordant` names
+  neither file.
+- `format` wrote the number to a buffer of its own and copied it. It writes it in place.
+- The docs and the types said "the `ms` package". They say version 2.1.3, and that later major
+  versions are not followed. npm has betas of 3 and nightlies of 4, and the review ran a nightly
+  of 4 and found four differences: `NaN` for a string that is no duration, a unit for months,
+  weeks and years where a number is written, and an error for more than 100 characters.
+- The test called `numbers.map(Bun.ms)`, which `bun check` refuses, because `map` passes the
+  index where the options are. It type-checks now.
+- The numbers of the test have six more. Five are between 1e24 and 7.9e26 milliseconds, where
+  the days are a whole number that a double writes with other digits than an integer of 64 bits
+  does: `Bun.ms(1e25)` is `"115740740740740750d"`. The sixth, 5e23, tells `Math.round(x)` from
+  `Math.floor(x + 0.5)`. A faster way to write whole numbers has to keep all six.
+- The bench had one function for all rows and one input for each, and dropped what it got. Each
+  row has a function of its own, 1,024 inputs and a use for the result now. Strings and numbers
+  run in processes of their own, and there are rows for a part of a string and for three kinds of
+  rope.
+- Not taken: a branch for whole numbers in `ms.rs`. The review measured it where it belongs, in
+  `FormatDouble::dtoa`, and `Bun.ms(60000)` went from 45 to 27 ns on a patched binary. Fifteen
+  other files write numbers through that function, `console.log` among them, so it is a commit
+  of its own. Also not taken: the half for numbers as a built-in in JavaScript, which the
+  review found slower at the first call and in code that is not compiled yet.
+
+What it costs, measured on a release build of this commit. "The package" is `ms` 2.1.3 on that
+same build. A time is the median of five runs of `bench/snippets/ms.mjs` for each side, one side
+after the other, in nanoseconds for one call.
+
+| Call, with the result used              | `Bun.ms` | The package |
+| --------------------------------------- | -------- | ----------- |
+| `"5 minutes"`                           | 20       | 103         |
+| `"5h"`                                  | 16       | 51          |
+| `"100"`                                 | 14       | 49          |
+| `"1.5 hours"`                           | 21       | 108         |
+| `"5 minutes"`, 16-bit                   | 33       | 106         |
+| a string that is no duration            | 6.8      | 17          |
+| 101 characters                          | 7.1      | 11          |
+| a part of a string                      | 23       | 117         |
+| a rope of two pieces, read again        | 37       | 108         |
+| a rope of nine pieces, read again       | 70       | 108         |
+| a new rope, `count + "m"`               | 35       | 85          |
+| minutes, first character read           | 47       | 29          |
+| minutes with `long`                     | 52       | 36          |
+| days                                    | 45       | 34          |
+| any number of a second or more          | 45       | 34          |
+| less than a second                      | 39       | 34          |
+| minutes, in `"took " + Bun.ms(n)`       | 87       | 48          |
+
+- To read a duration is 1.5 to 5 times as fast as the package. To write one is 1.15 to 1.8 times
+  slower in code that the optimizing JIT has compiled, and the docs claim no speed. The JIT
+  compiles `Math.round(ms / m) + "m"` of the package to a division and a rope of two strings. The
+  native function is a call, a number written by the engine's `dtoa`, and a new string. Where the
+  JIT has not got to yet, `Bun.ms` writes faster too: 58 to 103 ns against 80 to 116 ns with
+  only the first JIT (`BUN_JSC_useDFGJIT=0`), and 116 to 166 ns against 247 to 304 ns in the
+  interpreter (`BUN_JSC_useJIT=0`), one run each. No run of the table was more than 12% from its
+  median.
+- In instructions, for one argument over and over: `"2 days"` is 406 against 1,537 of the
+  package, and `"100"` is 340 against 973. A rope of more than 100 characters costs 58
+  instructions at a depth of a thousand pieces and 67 at a million: it is not read.
+- `Bun.ms` leaves a rope as it is, and the package resolves it at its first read: after the
+  bench all 1,024 ropes of a row are still ropes for `Bun.ms` and none is for the package. A rope
+  is most often made for the one call. One that is read again and again would be read faster
+  after it was resolved once, as the row with nine pieces shows.
+- Allocations for one call, counted with gdb on every allocation entry of WTF and of libc in the
+  debug build: none to read an 8-bit string, a string that is no duration, or one that is too
+  long, and one to write a number, which is the string, with and without `long`. A 16-bit string
+  and a rope take one for each piece in the debug build alone. It is the check of `StringView`
+  lifetimes of debug WTF, by its backtrace, and a release build does not have it.
+- A program that never reads `Bun.ms` pays for one row of a static table. No function object
+  exists before the first read: the count of `JSFunction` objects is the same after
+  `Object.keys(Bun)` and an import from `"bun"`, and one more after the first read.
+- The release binary has 4,176 bytes of new functions, by `nm -S`: 1,867 for `parse`, whose 31
+  unit words are a tree of comparisons, 454 for `format`, and the rest for the generated function,
+  its options and its two thunks. Each VM has one more slot of 8 bytes, for the name `long`. A
+  release build of the commit before was not made. Two release builds of this commit, before and
+  after the review, differ by 4,352 bytes of text, and the later one, which has more code, is the
+  smaller: a difference of that size says nothing. So there is also no number for the start of a
+  process.
+
+What it is not:
+
+- Not a fold in the parser, as said above, and not `Bun.duration` of oven-sh/bun#18597.
+- Not the grammar of the betas of `ms` 3 and 4. The `latest` tag of the package is 2.1.3, and that
+  is the reference.
+- Not more than one number and one unit. `"1h 30m"` is `undefined`, as in the package.
+- `Bun.sleep("1s")`, which oven-sh/bun#24775 asked for and was pointed to oven-sh/bun#18597, is
+  not built. `bun_core::ms::parse` is there for it.
+- The grammars of `minimumReleaseAge`, of `Bun.JWT` and of the shell's `sleep` stay what they are.
+- `--trim` did not run here: the builds of this container have no table for it. An executable of
+  `bun build --compile --aot` prints what `bun run` prints for the two overloads and a refusal.
+
+The rebase of the day, onto 39 commits of upstream (oven-sh/bun@ff4c8575df4), which change 501
+files. Two of them are under many patches. oven-sh/bun#50938 ("Five breaking changes and seven
+bug fixes for Bun 1.5", 167 files) rewrites how `Bun.redis` subscribes, refuses a shell script
+that ends in an open quote, gives an S3 key its trailing slash back and refuses an S3 endpoint
+without a host, and reads the command of `bun --flag value command` anew. oven-sh/bun#50402
+(100 files) makes a plugin's `resolveDir` the place where the imports of its module resolve.
+
+- Nothing was dropped. The stack has 102 patches with this one.
+- 18 of the 101 patches had conflicts, and all were ported by hand. The larger ones:
+  `redis.multi()` sits on upstream's new `InFlight`, which is an enum now: a transaction is
+  `InFlight::Plain(Expect::Transaction, ..)`, `exec()` goes through upstream's `send_with`, and
+  the queue of a transaction is pushed by `push_queued`, because `enqueue` is upstream's name for
+  something else. The table of commands behind "did you mean" is what upstream's new
+  `command_named()` looks a name up in. An aliased import has no plugin `resolveDir`, and an
+  aliased `require.resolve()` keeps the path of the module that it found. The S3 patches keep the
+  trailing slash in the macro that finds the bucket and the key, also for the source of a copy,
+  and `host_and_path_prefix()` refuses the endpoint without a host. `writable_stream()` returns a
+  `JsResult` with the metadata and the precondition as arguments. The transpiler cache is at
+  version 65: two of upstream, then the one of `import.meta.hot`. Five second texts of
+  `src/js/ahead-of-time` have the hash of their first text after both sides changed it.
+- Two patches merged without a conflict and were wrong. Both are of the shell, and 63 tests in
+  six files said so. Upstream reports an open quote from the state that the lexer ends in. The
+  lexer of an arithmetic expansion reads `$(( ))` in the state of a double quote and ends in it,
+  so every script with `$(( ))` was "Unclosed double quote": the expression is read without that
+  report now. And one row of the lexer tests of parameter expansion ended its script in an open
+  quote to have a form at the very end. It expects the new error. Each fix is in its patch.
+- One unit test of `redis.multi()` expects "ignored" where it had "subscribed" for the second
+  acknowledgement of `PSUBSCRIBE a b`: upstream counts it to the command that the first one
+  answered.
+- The 167 test files that the stack touches ran on a debug build of this commit, three at a
+  time: 22,174 tests pass. 18 fail as on the days before, none in a test of the stack: ten of
+  `sql.test.ts`, three of `sql-debug.test.ts`, and one each of `test-aot.test.ts`,
+  `serve.test.ts`, `serve-types.test.ts`, `snapshot.test.ts` and `process.test.js`. 44 more reach
+  the five seconds of a test: `test-environment.test.ts` (119) and `bundler_compile_aot.test.ts`
+  (11) pass with a longer timeout, and `parallel.test.ts` (69) and `shell/leak.test.ts` (44) pass
+  alone. No build of upstream alone was made to compare with.
+- The container needed two things for that. `bun install` in `test/`: its packages were three
+  months old, and `semver` and `change-case` were not among them. And an empty
+  `/tmp/bun-tests-0`: with the 17,000 folders that a day of runs had left there, seven tests of
+  `glob/scan.test.ts`, which read the folder above their own, took more than five seconds.
+- GitHub Actions is still off for the fork: a dispatch answers "Actions has been disabled for this
+  repository", and no push since 2026-12-10 has a run. The source lints (266) and the types test
+  (32) ran in the container and pass.
+
+With this commit: the 27 tests of `ms.test.ts` pass on the debug build, and all 27 fail on the
+released 1.4.2. `module-graph-isolation.test.ts` (421), `BunObject.test.ts` (5),
+`builtin-esm-lazy-exports.test.ts` (25), `bindgen.test.ts` (271) and
+`members-of-host-objects.test.ts` (4) pass, and `bun check` finds no type error in the test. The
+tests of `test/internal/trim` (1,147) passed on the build before the review, and nothing that
+they read changed after it. `cargo mordant` ran for Linux alone, over `bun_runtime` and what it
+depends on.
+
+Files: `src/bun_core/ms.rs` (new), `src/bun_core/lib.rs`, `src/runtime/api/ms_jsc.bind.ts` (new),
+`src/runtime/api/ms_jsc.rs` (new), `src/runtime/api.rs`, `src/jsc/bindgen.rs` (`length()`),
+`src/jsc/bindings/BunObject.cpp`, `src/codegen/builtins/host/features-bun.builtins.ts`,
+`src/trim/features/bun.def`, `packages/bun-types/bun.d.ts`, `LICENSE.md`, `docs/runtime/utils.mdx`,
+`docs/runtime/bun-apis.mdx`, `docs/project/bindgen.mdx`, `bench/snippets/ms.mjs` (new),
+`bench/package.json`, `bench/bun.lock`, `test/js/bun/util/ms.test.ts` (new), `test/package.json`,
+`test/bun.lock`, `test/integration/bun-types/bun-types.test.ts`,
+`test/integration/bun-types/fixture/bun.ts`,
+`test/js/bun/module-graph/module-graph-isolation.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

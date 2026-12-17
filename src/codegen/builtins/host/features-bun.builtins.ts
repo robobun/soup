@@ -490,6 +490,7 @@ export default b.declarations(
     "Bun.gc",
     "Bun.shrink",
     "Bun.nanoseconds",
+    "Bun.ms",
     "Bun.peek",
     "Bun.concatArrayBuffers",
   ),

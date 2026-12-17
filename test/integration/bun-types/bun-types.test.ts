@@ -446,6 +446,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "linear_fifo_testing.bind.ts": null,
   "macros.bind.ts": null,
   "memory_pressure.bind.ts": null,
+  "ms_jsc.bind.ts": "typeof Bun",
   "mysql.bind.ts": null,
   "napi_body.bind.ts": null,
   "node_assert_binding.bind.ts": null,

@@ -65,6 +65,8 @@ pub(crate) mod json5_object;
 pub(crate) mod jsonc_object;
 #[path = "api/MarkdownObject.rs"]
 pub(crate) mod markdown_object;
+#[path = "api/ms_jsc.rs"]
+pub(crate) mod ms_jsc;
 #[path = "api/NativePromiseContext.rs"]
 pub(crate) mod native_promise_context;
 #[path = "api/output_file_jsc.rs"]
