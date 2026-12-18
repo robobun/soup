@@ -213,6 +213,8 @@ describe("Bun.build", () => {
     ["*/{a,b}.ts", "i/{a,b}.ts"],
     ["i/*(d).ts", "i/copy(d).ts"],
     ["i/!*.ts", "i/!a.ts"],
+    // A backslash is part of a name, except on Windows, where it separates.
+    ...(isWindows ? [] : [["i/*\\d.ts", "i/a\\d.ts"]]),
   ])("only * is special in the entry point %s", async (pattern, file) => {
     using dir = tempDir("bun-build-api-glob", { [file]: `console.log("found")`, "i/a.ts": "", "i/d.ts": "" });
     const { outputs } = await Bun.build({ entrypoints: [join(String(dir), pattern)] });

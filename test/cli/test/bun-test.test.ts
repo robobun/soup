@@ -3796,6 +3796,346 @@ describe.concurrent("test file discovery (scanner)", () => {
     expect(exitCode).toBe(0);
   });
 
+  // An argument with `*` in it is a pattern, unless a file has that name. The earlier attempt is oven-sh/bun#35666.
+  describe("glob patterns", () => {
+    const prints = (name: string) => `import { test } from "bun:test"; test("t", () => console.log("RAN ${name}"));`;
+    const fixture = {
+      "test/a.test.ts": prints("a"),
+      "test/.wip.test.ts": prints("wip"),
+      "test/helper.ts": prints("helper"),
+      "test/dir/b.test.ts": prints("b"),
+      "e2e/login.ts": prints("login"),
+      "e2e/sub/deep.ts": prints("deep"),
+      "app/[slug]/page.test.ts": prints("slug"),
+      "packages/a/test/a1.test.ts": prints("a1"),
+      "packages/b/test/b1.test.ts": prints("b1"),
+      "packages/stray.ts": prints("stray"),
+      "node_modules/pkg/nm.test.ts": prints("nm"),
+      ".hidden/h.test.ts": prints("hidden"),
+    };
+
+    /** `<dir>` in an argument is the directory of the files, and `cwd` is the working directory in it. */
+    async function run(args: string[], files: Record<string, string> = fixture, cwd = ".") {
+      using dir = tempDir("scanner-glob", files);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", ...args.map(arg => arg.replaceAll("<dir>", String(dir)))],
+        env: bunEnv,
+        cwd: join(String(dir), cwd),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      // With --parallel what the tests print is on stderr.
+      const order = Array.from((stdout + stderr).matchAll(/RAN (\w+)/g), match => match[1]);
+      const fileCount = Number(stderr.match(/across (\d+) files?/)?.[1] ?? 0);
+      return { ran: order.toSorted(), order, fileCount, stderr, exitCode };
+    }
+    type Run = Awaited<ReturnType<typeof run>>;
+    const outcome = ({ ran, fileCount, exitCode }: Run) => ({ ran, fileCount, exitCode });
+    /** The files are listed once each, so there are as many as names. */
+    const ranOnce = (ran: string[]) => ({ ran, fileCount: ran.length, exitCode: 0 });
+    const matchedNothing = { ran: [], fileCount: 0, exitCode: 1 };
+
+    describe("a filter selects the test files whose path from the working directory it matches", () => {
+      test.each<[string[], string[]]>([
+        // The pattern of oven-sh/bun#10353. sh without globstar reads its `**` as `*` and leaves the first two out.
+        [["test/**/*.test.ts"], ["a", "b", "wip"]],
+        [["test/*.test.ts"], ["a", "wip"]],
+        [["**/*.test.ts"], ["a", "a1", "b", "b1", "slug", "wip"]],
+        [["*/dir/*"], ["b"]],
+        // Only `*` is special: `[slug]` is the name of a directory.
+        [["app/[slug]/*.test.ts"], ["slug"]],
+        // A directory that matches stands for the test files in it, as its name does where the shell expands the pattern.
+        [["packages/*"], ["a1", "b1"]],
+        [["packages/*/"], ["a1", "b1"]],
+        [["packages/*/test"], ["a1", "b1"]],
+        [
+          ["test/*.test.ts", "slug"],
+          ["a", "slug", "wip"],
+        ],
+        // A filter that matches nothing is passed over beside one that matches.
+        [["nomatch/*.ts", "a.test"], ["a"]],
+        [
+          ["**/*.test.ts", "--path-ignore-patterns", "packages/**"],
+          ["a", "b", "slug", "wip"],
+        ],
+        // The names decide first, then the filter.
+        [["--test-match", "e2e/**", "e2e/*.ts"], ["login"]],
+      ])("%j runs %j", async (args, ran) => {
+        expect(outcome(await run(args))).toEqual(ranOnce(ran));
+      });
+
+      test.each<[string, string]>([
+        ["a directory", `[test]\nroot = "test"\n`],
+        ["a file", `[test]\nroot = "test/a.test.ts"\n`],
+      ])("the pattern starts at the working directory when [test] root is %s", async (_, bunfig) => {
+        const files = { ...fixture, "bunfig.toml": bunfig };
+        // The last one matches the directories above the working directory.
+        const patterns = ["test/a.*", "a.*", "**/scanner-glob*/**"];
+        const runs = await Promise.all(patterns.map(pattern => run([pattern], files)));
+        expect(runs.map(outcome)).toEqual([ranOnce(["a"]), matchedNothing, matchedNothing]);
+      });
+
+      test("a pattern that only files without a test name match says how to run them", async () => {
+        const { ran, stderr, exitCode } = await run(["e2e/*.ts"]);
+        expect(ran).toEqual([]);
+        expect(stderr).toContain("The following filters did not match any test files:\n e2e/*.ts\n");
+        expect(stderr).toContain(
+          `note: To run the files that "e2e/*.ts" matches whatever their names, run: bun test "./e2e/*.ts"`,
+        );
+        expect(exitCode).toBe(1);
+      });
+
+      test("a filter without `*` is still text, and its note is the one for a file", async () => {
+        const runs = await Promise.all([run(["[slug]"]), run(["!wip"]), run(["test/?.test.ts"]), run(["helper.ts"])]);
+        expect(runs.map(outcome)).toEqual([ranOnce(["slug"]), matchedNothing, matchedNothing, matchedNothing]);
+        expect(runs[3].stderr).toContain(`note: To treat the "helper.ts" filter as a path, run "bun test ./helper.ts"`);
+      });
+    });
+
+    describe("a path runs what it matches, whatever the names", () => {
+      test.each<[string[], string[]]>([
+        [["./e2e/*.ts"], ["login"]],
+        [["<dir>/e2e/*.ts"], ["login"]],
+        [["./e2e/**/*.ts"], ["deep", "login"]],
+        [["./e2e/**"], ["deep", "login"]],
+        [["./*/dir/*"], ["b"]],
+        [["./app/[slug]/*"], ["slug"]],
+        [["./*/[slug]/*.ts"], ["slug"]],
+        // As in a shell, a `*` takes no name that starts with a dot, and a dot that is written takes one.
+        [["./test/*.test.ts"], ["a"]],
+        [["./test/.*.ts"], ["wip"]],
+        // Beside a path every argument is a path.
+        [
+          ["e2e/*.ts", "./test/a.test.ts"],
+          ["a", "login"],
+        ],
+        // A file that two arguments name runs once.
+        [["./test/*.test.ts", "./test/a.test.ts"], ["a"]],
+        [["./test/a.test.ts", "./test/*.test.ts"], ["a"]],
+        [
+          ["./test", "./test/*.test.ts"],
+          ["a", "b", "wip"],
+        ],
+        [
+          ["./test/*.test.ts", "./test"],
+          ["a", "b", "wip"],
+        ],
+        [
+          ["./test/*.ts", "./test/a*"],
+          ["a", "helper"],
+        ],
+        [["./test/**"], ["a", "b", "helper"]],
+        // A directory that matches is scanned for test files, as one that is typed. With a separator at its end the
+        // pattern matches directories only.
+        [["./packages/*"], ["a1", "b1", "stray"]],
+        [["./packages/*/"], ["a1", "b1"]],
+        [["./pack*"], ["a1", "b1"]],
+        // A path that matches nothing is passed over beside one that matches, as a path that is not there is.
+        [["./nomatch/*.ts", "./test/a.test.ts"], ["a"]],
+        [["./test/zzz.*", "./test/a.*"], ["a"]],
+        // A wildcard enters neither node_modules nor a hidden directory.
+        [["./**/*.ts"], ["a", "a1", "b", "b1", "deep", "helper", "login", "slug", "stray"]],
+        [["./node_modules/*/*.test.ts"], ["nm"]],
+        [["./e2e/**/*.ts", "--path-ignore-patterns", "e2e/sub/**"], ["login"]],
+        // `testMatch` says which files of a directory are tests, also of one that a pattern matches or that comes after it.
+        [
+          ["--test-match", "e2e/**", "./test/*.test.ts", "./e2e"],
+          ["a", "deep", "login"],
+        ],
+        [
+          ["--test-match", "e2e/**", "./e2e/*"],
+          ["deep", "login"],
+        ],
+        [["--test-match", "e2e/**", "./packages/*"], ["stray"]],
+      ])("%j runs %j", async (args, ran) => {
+        expect(outcome(await run(args))).toEqual(ranOnce(ran));
+      });
+
+      test("a pattern starts at the working directory, also with `..` in front", async () => {
+        const runs = await Promise.all([
+          run(["../e2e/*.ts"], fixture, "packages"),
+          run(["../../e2e/**/*.ts", "*/*.test.ts"], fixture, "packages/a"),
+        ]);
+        expect(runs.map(outcome)).toEqual([ranOnce(["login"]), ranOnce(["a1", "deep", "login"])]);
+      });
+
+      test("includeSource is for the directories that a pattern matches, and not for its files", async () => {
+        const inSource = (name: string) =>
+          `if (import.meta.vitest) import.meta.vitest.test("t", () => console.log("RAN ${name}"));`;
+        const files = {
+          "bunfig.toml": `[test]\nincludeSource = ["src/**/*.ts"]\n`,
+          "src/plain.ts": prints("plain"),
+          "src/inline.ts": inSource("inline"),
+          "src/inner/deep.ts": inSource("innerdeep"),
+          "src/inner/helper.ts": `export const helper = 1;`,
+        };
+        const runs = await Promise.all([run(["./src/p*.ts"], files), run(["./src/in*"], files)]);
+        expect(runs.map(outcome)).toEqual([ranOnce(["plain"]), ranOnce(["inline", "innerdeep"])]);
+      });
+
+      test("the files of a pattern run in the order of their paths", async () => {
+        const names = Array.from({ length: 12 }, (_, index) => `n${String(index + 1).padStart(2, "0")}`);
+        const files = Object.fromEntries(names.map(name => [`e2e/${name}.ts`, prints(name)]));
+        expect((await run(["./e2e/*.ts"], files)).order).toEqual(names);
+      });
+
+      test("a directory that cannot hold a match is not read", async () => {
+        const searched = async (pattern: string) =>
+          Number((await run([pattern])).stderr.match(/(\d+) files were searched/)?.[1]);
+        const patterns = ["./e2e/*.nomatch.ts", "./*/*.nomatch.ts", "./**/*.nomatch.ts", "./*/[slug]/*.nomatch.ts"];
+        // One file of e2e. Then the four directories that are not skipped for their name and the five files in them.
+        // Then all eleven directories and ten files. A name with `[` in it behind a `*` has every directory read too.
+        expect(await Promise.all(patterns.map(searched))).toEqual([1, 9, 21, 21]);
+      });
+
+      test("a directory that matches is scanned once, with the directories in it", async () => {
+        const files = { "deep/w/v/.gitkeep": "", "deep/x/y/.gitkeep": "" };
+        // Six for the pattern, and two for each of deep/w and deep/x. deep/w/v and deep/x/y match too.
+        expect((await run(["./deep/**"], files)).stderr).toContain("10 files were searched");
+      });
+    });
+
+    test("parentheses and an exclamation mark are parts of a name", async () => {
+      const files = { "app/(group)/x!y/z.test.ts": prints("group") };
+      const runs = await Promise.all([
+        run(["*/(group)/x!y/*.test.ts"], files),
+        run(["./*/(group)/x!y/*"], files),
+        run(["./app/*/x!y/*.ts"], files),
+      ]);
+      expect(runs.map(outcome)).toEqual([ranOnce(["group"]), ranOnce(["group"]), ranOnce(["group"])]);
+    });
+
+    test.each<[string[], number]>([
+      [["nomatch/*.test.ts"], 1],
+      [["./nomatch/*.ts"], 1],
+      [["<dir>/nomatch/*.ts"], 1],
+      // What is in front of the `*` is a file, or longer than a path can be.
+      [["./test/a.test.ts/*"], 1],
+      [["./test/a.test.ts/*.ts"], 1],
+      [[`./${Buffer.alloc(5000, "x").toString()}/*.ts`], 1],
+      // Braces and question marks are names too, as for the entry points of `bun build`.
+      [["test/{dir,x}/*.test.ts"], 1],
+      [["test/?.test.*"], 1],
+      [["./test/{dir,x}/*.test.ts"], 1],
+      [["./*/{dir,x}/*.test.ts"], 1],
+      [["./test/?.test.*"], 1],
+      [["nomatch/*.test.ts", "--pass-with-no-tests"], 0],
+      [["./nomatch/*.ts", "--pass-with-no-tests"], 0],
+    ])("%j matches nothing and exits with %d", async (args, code) => {
+      const { ran, stderr, exitCode } = await run(args);
+      expect(ran).toEqual([]);
+      expect(stderr).toContain("The following filters did not match any test files:");
+      expect(stderr).not.toContain("had no matches");
+      expect(exitCode).toBe(code);
+    });
+
+    test.each(["test/*.{test,spec}.ts", "./test/*.{test,spec}.ts", "!test/*.ts"])(
+      "%s has what only --test-match reads, and the note says so",
+      async pattern => {
+        const { ran, stderr, exitCode } = await run([pattern]);
+        expect(ran).toEqual([]);
+        expect(stderr).toContain(
+          `note: Only "*" and "**" are wildcards in "${pattern}". --test-match reads every part of a glob`,
+        );
+        expect(stderr).not.toContain("note: To ");
+        expect(exitCode).toBe(1);
+      },
+    );
+
+    test.each<[string[]]>([[["./nomatch/*.ts"]], [["./nope1.ts", "./nope2.ts"]], [["nope1.ts", "./nope2.ts"]]])(
+      "%j are paths already, and no note says to write ./ in front",
+      async args => {
+        const { stderr, exitCode } = await run(args);
+        expect(stderr).toContain("The following filters did not match any test files:");
+        expect(stderr).not.toContain("note: To ");
+        expect(exitCode).toBe(1);
+      },
+    );
+
+    test("--shard, --parallel and --dry-run get the files of a pattern", async () => {
+      const runs = await Promise.all([
+        run(["test/**/*.test.ts", "--shard=1/2"]),
+        run(["test/**/*.test.ts", "--shard=2/2"]),
+        run(["./e2e/**/*.ts", "--shard=1/2"]),
+        run(["./e2e/**/*.ts", "--shard=2/2"]),
+        run(["./e2e/**/*.ts", "./test/*", "--parallel=2"]),
+        run(["./e2e/**/*.ts", "test/*", "--dry-run"]),
+      ]);
+      expect(runs.map(({ exitCode }) => exitCode)).toEqual([0, 0, 0, 0, 0, 0]);
+      expect([...runs[0].ran, ...runs[1].ran].sort()).toEqual(["a", "b", "wip"]);
+      expect([runs[0].ran.length, runs[1].ran.length].sort()).toEqual([1, 2]);
+      expect([runs[2].ran, runs[3].ran].sort()).toEqual([["deep"], ["login"]]);
+      expect(outcome(runs[4])).toEqual(ranOnce(["a", "b", "deep", "helper", "login"]));
+      expect(outcome(runs[5])).toEqual({ ran: [], fileCount: 5, exitCode: 0 });
+    });
+
+    test("a line of --files-from is never a pattern, and a pattern can be typed beside the list", async () => {
+      const files = { ...fixture, "list.txt": "./e2e/*.ts\n", "tests.txt": "test/a.test.ts\n" };
+      const runs = await Promise.all([
+        run(["--files-from", "list.txt"], files),
+        run(["--files-from", "tests.txt", "./e2e/*.ts"], files),
+        run(["--files-from", "tests.txt", "e2e/*.ts"], files),
+      ]);
+      expect(runs.map(outcome)).toEqual([matchedNothing, ranOnce(["a", "login"]), matchedNothing]);
+      expect(runs[0].stderr).toContain(`Test filter "./e2e/*.ts" had no matches`);
+      expect(runs[2].stderr).toContain(
+        `e2e/*.ts is a filter, and --files-from can't be combined with filters. To run the files that it matches whatever their names, write ./e2e/*.ts`,
+      );
+    });
+
+    // node:test's run() starts `bun test --test-run-child <file>` for each of its files.
+    test("the file of a node:test run() is never a pattern", async () => {
+      const { ran, stderr, exitCode } = await run(["--test-run-child", "./e2e/*.ts"]);
+      expect(ran).toEqual([]);
+      expect(stderr).toContain(`Test filter "./e2e/*.ts" had no matches`);
+      expect(exitCode).toBe(1);
+    });
+
+    test.skipIf(isWindows)("a name with `*` or `\\` in it is run by its name", async () => {
+      const files = {
+        "lit*x.test.ts": prints("literal"),
+        "litAx.test.ts": prints("other"),
+        "sub/lit*x.test.ts/inner.test.ts": prints("inner"),
+        "sub/back\\slash.test.ts": prints("backslash"),
+        "sub/backslash.test.ts": prints("plain"),
+      };
+      const runs = await Promise.all([
+        // Text, and a pattern too.
+        run(["lit*x"], files),
+        run(["lit*x.test.ts"], files),
+        run(["./lit*x.test.ts"], files),
+        run(["./sub/lit*x.test.ts"], files),
+        run(["./lit*.test.ts"], files),
+        // A backslash escapes nothing.
+        run(["*/back\\slash.test.ts"], files),
+        run(["./*/back\\slash.test.ts"], files),
+        run(["./*/back\\*.test.ts"], files),
+      ]);
+      expect(runs.map(outcome)).toEqual([
+        ranOnce(["inner", "literal"]),
+        ranOnce(["inner", "literal"]),
+        ranOnce(["literal"]),
+        ranOnce(["inner"]),
+        ranOnce(["literal", "other"]),
+        ranOnce(["backslash"]),
+        ranOnce(["backslash"]),
+        ranOnce(["backslash"]),
+      ]);
+      // In front of the first `*` a backslash is read as in a path without `*`: it separates when nothing has that name.
+      expect(outcome(await run(["./e2e\\sub/*.ts"]))).toEqual(ranOnce(["deep"]));
+    });
+
+    test.skipIf(!isWindows)("a backslash separates the parts of a pattern on Windows", async () => {
+      const runs = await Promise.all([
+        run(["test\\**\\*.test.ts"]),
+        run([".\\e2e\\*.ts"]),
+        run(["<dir>\\e2e\\**\\*.ts"]),
+      ]);
+      expect(runs.map(outcome)).toEqual([ranOnce(["a", "b", "wip"]), ranOnce(["login"]), ranOnce(["deep", "login"])]);
+    });
+  });
+
   describe.concurrent("symlinked directories", () => {
     const testThatPrints = (name: string) =>
       `import { test } from "bun:test"; test("t", () => console.log("ran ${name}"));`;
@@ -3865,6 +4205,66 @@ describe.concurrent("test file discovery (scanner)", () => {
         expect(await runTests(files, symlinks, filter)).toEqual({ ran: ["t"], fileCount: 1, exitCode: 0 });
       },
     );
+
+    // A pattern is asked about the whole path, so the two symlinks are two places for it.
+    test.each<[string[], number]>([
+      [["b/*/t.test.ts"], 1],
+      [["./b/*/t.test.ts"], 1],
+      [["*/up/t.test.ts"], 2],
+      [["./*/up/t.test.ts"], 2],
+    ])("%j matches through each of two symlinks to the root", async (args, fileCount) => {
+      const files = { "project/t.test.ts": testThatPrints("t") };
+      const symlinks = { "project/a/up": "project", "project/b/up": "project" };
+      // The two paths are one module, which runs once.
+      expect(await runTests(files, symlinks, ...args)).toEqual({ ran: ["t"], fileCount, exitCode: 0 });
+    });
+
+    test("a pattern ends when every directory has a symlink to every other directory", async () => {
+      const names = [..."abcdefghijkl"];
+      const symlinks = Object.fromEntries(
+        names.flatMap(from => names.filter(to => to !== from).map(to => [`project/${from}/${to}`, `project/${to}`])),
+      );
+      const files = Object.fromEntries(names.map(name => [`project/${name}/.gitkeep`, ""]));
+      files["project/a/a.test.ts"] = testThatPrints("a");
+      const runs = await Promise.all(
+        [[], ["**/*.test.ts"], ["./**/*.test.ts"]].map(args => runTests(files, symlinks, ...args)),
+      );
+      expect(runs).toEqual(runs.map(() => ({ ran: ["a"], fileCount: names.length, exitCode: 0 })));
+    });
+
+    test("a pattern ends when symlinked directories each have a symlink above their ancestors", async () => {
+      const names = [..."abcdefgh"];
+      const symlinks = Object.fromEntries(names.map(name => [`out/${name}/top`, "."]));
+      const files = { "sibling/a.test.ts": testThatPrints("a") };
+      const runs = await Promise.all(
+        [[], ["**/*.test.ts"], ["./**/*.test.ts"]].map(args =>
+          runTests(files, { ...symlinks, "project/out": "out" }, ...args),
+        ),
+      );
+      expect(runs).toEqual(runs.map(() => ({ ran: ["a"], fileCount: 1, exitCode: 0 })));
+    });
+
+    test("a directory that a pattern matches again through a symlink in it is scanned once", async () => {
+      const files = { "project/sub/t.test.ts": testThatPrints("t") };
+      const symlinks = { "project/sub/up": "project" };
+      expect(await runTests(files, symlinks, "./**/sub")).toEqual({ ran: ["t"], fileCount: 1, exitCode: 0 });
+    });
+
+    test("`**` in a pattern follows a symlink to a directory", async () => {
+      const files = { "project/a/.gitkeep": "", "out/x.test.ts": testThatPrints("x"), "out/y.ts": testThatPrints("y") };
+      const symlinks = { "project/a/link": "out" };
+      expect(
+        await Promise.all([
+          runTests(files, symlinks, "a/**/*.test.ts"),
+          runTests(files, symlinks, "./a/**/*.ts"),
+          runTests(files, symlinks, "./a/*"),
+        ]),
+      ).toEqual([
+        { ran: ["x"], fileCount: 1, exitCode: 0 },
+        { ran: ["x", "y"], fileCount: 2, exitCode: 0 },
+        { ran: ["x"], fileCount: 1, exitCode: 0 },
+      ]);
+    });
 
     test("a filter that starts with the end of a symlink's name does not cause another scan", async () => {
       const files = { "project/t.test.ts": testThatPrints("t") };

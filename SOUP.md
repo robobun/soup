@@ -18555,6 +18555,254 @@ Files: `src/bun_core/ms.rs` (new), `src/bun_core/lib.rs`, `src/runtime/api/ms_js
 `test/integration/bun-types/fixture/bun.ts`,
 `test/js/bun/module-graph/module-graph-isolation.test.ts`.
 
+### 2026-12-18: `bun test "src/**/*.test.ts"`, an argument of `bun test` with `*` in it is a glob pattern
+
+`bun test "test/**/*.test.ts"` printed "The following filters did not match any test files" and
+exited with 1. An argument of `bun test` was text that the path of a test file contains, or the
+path of a file or a directory, and never a pattern. `docs/test/index.mdx` said "glob patterns are
+not yet supported". A pattern only worked where a shell expanded it first, and then by the rules
+of that shell. `sh` and `bash` without `globstar` read `**` as `*`, so the script
+`"test": "bun test test/**/*.test.ts"` in a package.json runs the files that are one directory
+below `test` and none of the others (oven-sh/bun#10353), and cmd and PowerShell expand nothing. A
+pattern in quotes beside a path was passed over, and the run succeeded without its files.
+`bun build "./src/*.ts"` reads the `*` itself since oven-sh/bun#50396. Now `bun test` does too:
+
+```sh
+bun test "src/**/*.test.ts"     # the test files below src
+bun test "packages/*/test"      # the test files in the test directory of each package
+bun test "./e2e/*.ts"           # every file of e2e that ends in .ts, whatever its name
+bun test "e2e/*.ts" ./smoke.ts  # beside a path every argument is a path
+```
+
+The rules:
+
+- An argument with `*` in it is a pattern, unless a file or a directory has that name. `*` matches
+  inside one name and `**` matches any number of directories. Nothing else is special:
+  `app/[slug]/*.test.ts` is about the directory `[slug]`, and `{a,b}`, `?`, `!` and, where it is no
+  separator, `\` are text. These are the two wildcards of an entry point of `bun build`, and the
+  two commands share the function that reads them. `--test-match` keeps the full syntax of
+  `Bun.Glob`, and a pattern with `{`, `?` or a `!` in front that matches nothing gets a note that
+  says so.
+- A pattern is a filter or a path by the rule that an argument without `*` follows: it is a path
+  when it starts with `./`, `../` or a root, and beside one path every argument is a path.
+- A filter selects test files: the ones with a test name, or the ones that `testMatch` names. The
+  pattern has to match the whole path from the working directory. A directory that it matches
+  stands for the test files below it, so `packages/*` is what the shell's `packages/a packages/b`
+  is. The filter is still text too: a file named `lit*x.test.ts` runs for `lit*x`.
+- A path runs every file that it matches and that Bun loads as code, whatever its name, as a path
+  without `*` does. A directory that it matches is scanned for test files, as one that is typed,
+  and with a separator at its end the pattern matches directories only. Its `*` takes no name that
+  starts with `.`, unless the `.` is written (`./test/.*.ts`). The files run in the order of
+  their paths. This is what a shell with globstar makes of the pattern.
+- The files are found by the scan that finds every test file. So a `*` enters neither
+  `node_modules` nor a hidden directory, `pathIgnorePatterns` take files away, `**` follows a
+  symlink to a directory and ends at a cycle, and a file that two arguments name runs once.
+  `./node_modules/pkg/*.test.js` looks where it says: the rule is for the part behind the first
+  `*`.
+- A pattern that matches nothing is listed under "The following filters did not match any test
+  files" when no argument selects a file, in both forms, and the run fails unless
+  `--pass-with-no-tests` is there. Beside an argument that selects a file it is passed over, as a
+  path that does not exist is (oven-sh/bun#44002 is open for that).
+- A line of `--files-from` is never a pattern, and neither is the file of `run()` of `node:test`.
+- On Windows `\` separates the parts of a pattern, as in an entry point of `bun build`. Nothing
+  ran on Windows: `cargo check` for `x86_64-pc-windows-msvc` passes, and the one test for it has
+  never run.
+
+How it is built. 264 new lines of Rust and 31 fewer in seven files, and no second way to list a
+directory.
+
+- `bun_glob::star_only()` is the grammar: the loop that `src/bundler/entry_point_globs.rs` had
+  for the entry points of `bun build`, moved, and `expand_one` calls it. One line is new in it,
+  for both commands: `\` is text where it is no separator. It was an escape, which the comment on
+  the loop did not say: `bun build 'i/*\d.ts'` took `i/d.ts` too.
+- A filter: `scanner::filter_globs()` makes two prepared patterns for it, the pattern and the
+  pattern with `/**` behind it, before the scan starts. `Scanner::next` asks them about the path
+  from the project root, and only for a file whose path has the text of no filter in it.
+- A path: a `PathPattern` has the directory in front of the first `*` and what follows it.
+  `Scanner::scan_pattern` scans that directory with the pattern in the place of `testMatch`, so
+  the code that decides about a file is not changed, and a file that the pattern matches is a
+  test file. A `bun_glob::Pattern` says which directories can hold a match
+  (`may_match_inside`), so `./e2e/*.ts` reads one directory. A directory that the whole pattern
+  matches is kept and scanned afterwards by the rules of every scan, and one inside another that
+  was kept is not scanned again. Then the files of the pattern are sorted.
+- It stands on a patch of this stack: `TestMatch` is of `testMatch` (2026-10-13), which upstream
+  does not have. `TestMatch` got one field for it, what a `*` does with a dot, and
+  `bun_glob::Prepared` a method that takes it.
+- Two symlinks to one directory are one place for the scan, if every filter matches the same
+  files below both (`Scanner::target_key`). With a pattern each symlink is a place of its own,
+  because where a pattern matches depends on the whole path.
+- `TestOptions::typed_positionals` says how many arguments were typed, since the lines of
+  `--files-from` come after them in one list.
+
+The entry of 2026-10-13 left positional globs out: they "would change what `bun test [id]` means
+today and give plain `bun test` no configuration". Neither holds for this form. Only `*` is
+special, so `[id]` is a name, and an argument without `*` is read as before. The configuration is
+`testMatch`, which that entry added.
+
+It was tried before. oven-sh/bun#7831, of December 2023, added an `--include` flag on a walker of
+its own. A maintainer closed it in July 2024: "i'm closing this because it has bitrotted, but we
+still should do this if we have not already". oven-sh/bun#35666, of July 2026, read a filter with
+`*` as a glob, and the sweep of stale pull requests closed it after 90 days without a word from a
+maintainer. This commit takes its rule that only `*` makes a pattern, and seven of its nine tests
+as they were. What differs: its filter stopped being text, so `lit*x.test.ts` no longer ran for
+`lit*x`. It took the full glob syntax once a `*` was there, so `app/[slug]/*.test.ts` did not
+mean the directory, and its test for braces has the opposite answer here. It looked for the `*`
+once for each file. And it did nothing for a path, so its note had no path to name.
+
+A review of six designs chose this one before any code. The others:
+
+- No change, and `--test-match` for everything. It keeps the pattern that is passed over beside a
+  path, and the note that names a command which fails too.
+- #35666 as it was written.
+- Filters alone. Correct, and it is the filter half here. `./e2e/*.ts` stays an error, and beside
+  a path it stays passed over.
+- Expanding the arguments before the scan with the walker of `bun build`. No line of the scanner
+  changes, and a narrow pattern reads few directories. But a filter would stop being a filter,
+  `**` would not follow a symlink to a directory, `node_modules` would be walked, and one
+  directory that cannot be read would leave the pattern with no match.
+- That walker for paths, and the scanner for filters. Two readers of directories with two sets
+  of rules, and the spelling of a pattern would pick the set.
+
+What differs from the plan of that review. The plan tried the argument as a name first and took
+it for a pattern when nothing had the name. `./a.test.ts/*.ts` showed why not: the scan adds a
+path below a file as a test file. So one `access()` asks whether the name exists, for an
+argument with `*` alone. And the pattern is scanned for by the scanner of the run, with two of
+its fields set for that scan and put back after it, where the plan had a second scanner.
+
+What a review of the finished commit changed:
+
+- The key of a symlink had the path of the symlink in it for every run with `testMatch` or
+  `includeSource`, not only with a pattern. With `testMatch` in bunfig.toml, no argument, and 20
+  directories that each link to the project root, 21 files were listed where the commit before
+  lists 2. The key changes for a pattern alone now, and that run lists 2 again.
+- The `*` of a path took names that start with `.`: `bun test './*.js'` loaded `.eslintrc.js`. A
+  shell and `bun build` leave them out, and so does the path form now. A filter still takes
+  them, because it selects among the files of the scan, and the scan has them.
+- `./packages/*/` matched nothing, because no path of a file ends in a separator. It matches
+  directories now.
+- With `[test] root` naming a file, a filter pattern was asked about the absolute path, so a
+  `**` at its front matched the directories above the project. It is asked about the path from
+  the project root.
+- The files of a path pattern ran in the order in which the directory lists them. They are
+  sorted.
+- `\` was an escape in `star_only()`: see above.
+- The note for a pattern that matches nothing sent `test/*.{test,spec}.ts` to
+  `./test/*.{test,spec}.ts`, which matches nothing either. It says that only `*` and `**` are
+  wildcards there and names `--test-match`.
+- The docs said that a pattern which matches nothing fails the run. It fails the run when no
+  argument selects a file. The docs say that now, and three tests hold it.
+- The commit removed a field of the scanner that nothing sets, `exclusion_names`. oven-sh/bun#48904
+  removes the same lines upstream, so it stays here.
+- 29 cases are new after the review. Among them: every table checks the number of files listed,
+  not only the names that ran, and there are rows for a pattern beside `--test-match` and beside
+  `includeSource`, for names with `(`, `!` and `\`, for `../`, and for the order.
+
+What the review found and this commit leaves:
+
+- `bun test --test-match '**/b/up/t.test.ts'` finds no file through the second of two symlinks
+  to the project root. It is so in the commit before too: the key of a symlink does not know
+  `testMatch` or `includeSource`. The cure has a price of its own, one scan for each symlink, and
+  belongs in the patches of 2026-10-13 and 2026-11-09.
+- With a pattern, every symlink to a directory above it is scanned. On the fixture with 20 such
+  symlinks `bun test "**/*.test.ts"` lists 21 files where `bun test` lists 2, and so does
+  `bun test t.test "nomatch*"`. A key that knows how far a pattern has matched would list 2.
+- `./packages/*/.internal/*.test.ts` matches nothing: a hidden directory or `node_modules` is
+  entered only where it is written in front of the first `*`.
+- `./*/[slug]/*.ts` reads every directory below its start. Which directories cannot hold a
+  match is known for a pattern of plain names and `*` alone, and not once a name has `[`, `(`,
+  `{`, `?`, `!` or `\` in it.
+- A path pattern loads what it matches. A script among the matches that calls `process.exit()`
+  ends the run, as it does when its path is typed. The docs warn about it.
+
+What it costs. "Before" is a release build of the commit before this one, "after" one of this
+commit, both made here.
+
+- A run without `*` in an argument: no allocation and no system call more, by the code. Counted
+  with `catch syscall` of gdb on a project of 11 directories, before and after, three runs each
+  and all the same: `bun test zzz` 28 `openat`, 32 `getdents64` and 1 `access`,
+  `bun test ./e2e/login.ts` 22, 12 and 1, `bun test` 50, 32 and 1.
+- Such a run has one more conditional jump for each directory that it reads, which is not taken.
+  A run with a filter asks an empty list of patterns for each test file that no filter has the
+  text of. `Scanner::next` is 2,237 bytes where it was 2,145, with 92 conditional jumps where it
+  had 89.
+- In this checkout, where a filter reads 109,600 entries: `bun test zzz` takes 125.5 ms before
+  and 124.0 ms after, and `bun test "zzz/**/*.test.ts"` 124.5 ms. Each is the median of 20 runs
+  that took turns, and the runs of one command are up to 27 ms apart.
+- A filter pattern costs one `access()` more than a filter, and reads what a filter reads.
+- A path pattern reads the directories that can hold a match: on those 11 directories
+  `./e2e/*.nomatch.ts` reads 1, `./*/*.nomatch.ts` 4, `./*/dir/*.nomatch.ts` 5 and
+  `./**/*.nomatch.ts` all. In this checkout `./test/cli/test/*.nomatch.ts` reads 31 entries in
+  2.5 ms.
+- By `nm -S`, the functions of the release binary that are new or changed have 6,492 bytes more:
+  `TestCommand::exec` grows by 4,153, the four new functions that are not inlined are 2,043
+  together, and `expand_one` of `bun build` is 299 smaller. The text of the whole binary was
+  7,680 bytes larger in one pair of builds and 16,801 in another, so at this size it says
+  nothing.
+- `TestOptions`, which every command has, holds a `u32` more: the count of typed arguments.
+  Whether the struct grew was not measured.
+
+What it is not:
+
+- Not a cure for the script without quotes. `bash` and `sh` expand `test/**/*.test.ts` before
+  `bun test` starts, once a file matches their reading of it. The docs say to quote.
+- Not the brace, the class and the negation of a glob in an argument. `--test-match` has them.
+- Not a pattern in `[test] root`, in a line of `--files-from`, or in `run({ files })` of
+  `node:test`.
+- Not a report for each argument that matches nothing. That is oven-sh/bun#44002, for paths
+  without `*` too.
+
+The rebase of the day, onto 56 commits of upstream (oven-sh/bun@9749a871ac9), which change 1,372
+files. Many of them repair what oven-sh/bun#50396 broke in the parser and the bundler.
+oven-sh/bun#51088 rewrites how `Bun.write()` copies a file to a file, and oven-sh/bun#50065 moves
+what `bun test --isolate=modules` restores after each file into a module of its own.
+
+- Nothing was dropped. The stack has 103 patches with this one.
+- 13 of the 102 patches had conflicts, and all were ported by hand. The larger ones:
+  `append: true` sits on upstream's new copy, which reads a part of the source and knows when the
+  source is the destination. An append has no limit from the destination, opens it `O_APPEND` in
+  both places where upstream opens it, and copies with the loop after the seek to the offset.
+  `alias` passes its name for the import to upstream's `resolve_without_suffix`, which now reads
+  `file://` too, and to the new `bust_dir_cache_of_new_package`. `scheduler` gives the objects
+  behind its five getters to upstream's new `saveProperties(roots, ..)` as roots, and three
+  second texts of `src/js/ahead-of-time` have the hash of their first text again. The transpiler
+  cache is at version 70: seven of upstream, then the one of `import.meta.hot`. `findPackageJSON`
+  keeps its flag on `ExportsMap` next to upstream's `is_cut_off`.
+- Four patches merged without a conflict and did not compile. `engines` and `devEngines` are
+  two more fields that upstream's new `PackageJSON::is_same_as` has to name, one in each of two
+  patches. They are compared the way `scripts` is, because only the project's own package.json
+  has them read. The merge of a `bun.lock` with conflict markers sets `root_package_id` to
+  upstream's `OptionalPackageID`. And `collectCoverageFrom` tells
+  `SavedSourceMap::put_mappings` that its text is an ES module, and takes the map of a `.cjs`
+  file out of the waiting list at once, because that text never runs. Each fix is in its patch.
+- One import of `bun-build-api.test.ts` that the port of `clean` had split over ten lines is on
+  one line again, as the formatter wants it.
+- The 167 test files that the stack touches ran on a debug build of the rebased stack, three at
+  a time: 22,388 tests pass. 18 fail as on the days before, none in a test of the stack: ten of
+  `sql.test.ts`, three of `sql-debug.test.ts`, and one each of `test-aot.test.ts`,
+  `serve.test.ts`, `serve-types.test.ts`, `snapshot.test.ts` and `process.test.js`. 49 more reach
+  a timeout while three files run at once, and pass alone: `test-environment.test.ts` (150),
+  `bundler_compile_aot.test.ts` (11), `watch.test.ts` (40), `sqlite.test.js` (754) and
+  `shell/leak.test.ts` (44). No build of upstream alone was made to compare with.
+- `bun install` in `test/` was needed again: the packages of the container are three months old.
+- GitHub Actions is still off for the fork: no push since 2026-12-10 has a run, and neither has
+  the push of this rebase.
+
+With this commit: the 81 cases for patterns in `bun-test.test.ts` pass on the debug build, one of
+them is for Windows and is skipped, and 67 of them fail on a debug build of the commit before.
+The 13 that pass on both say what must not change. The new row for `bun build` fails there too.
+`bun-test.test.ts` (468), `files-from.test.ts` (9), `test-shard.test.ts` (30),
+`bun-build-api.test.ts` (245) and the tests of `test/js/bun/glob` (906) pass. The source lints
+(269) pass, three of them with more than the five seconds of a test. `cargo mordant` ran for its
+three targets, Windows and macOS among them, and named two places in the new code, which were
+changed.
+
+Files: `src/glob/lib.rs`, `src/bundler/entry_point_globs.rs`, `src/runtime/cli/test/Scanner.rs`,
+`src/runtime/cli/test_command.rs`, `src/runtime/cli/Arguments.rs`, `src/runtime/cli/mod.rs`,
+`src/options_types/context.rs`, `completions/bun-cli.json`, `docs/test/discovery.mdx`,
+`docs/test/index.mdx`, `docs/test/configuration.mdx`, `docs/test/code-coverage.mdx`,
+`docs/snippets/cli/test.mdx`, `test/cli/test/bun-test.test.ts`,
+`test/bundler/bun-build-api.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

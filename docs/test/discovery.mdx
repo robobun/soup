@@ -34,7 +34,7 @@ To filter which test files run, pass additional positional arguments to `bun tes
 bun test <filter> <filter> ...
 ```
 
-Any test file with a path that contains one of the filters runs. Filters are substring matches, not glob patterns.
+Any test file with a path that contains one of the filters runs. A filter is text that the path contains. A filter with `*` in it is a [glob pattern](#glob-patterns) too.
 
 For example, to run all tests in a `utils` directory:
 
@@ -52,11 +52,41 @@ To run a specific file in the test runner, make sure the path starts with `./` o
 bun test ./test/specific-file.test.ts
 ```
 
-To run a list of files that is too long for a command line (Windows allows 32,767 characters), write one path per line to a file and pass it with `--files-from`. Every line is read as a path, with or without a leading `./`. Further paths may stand on the command line; a filter there is an error:
+To run a list of files that is too long for a command line (Windows allows 32,767 characters), write one path per line to a file and pass it with `--files-from`. Every line is read as a path, with or without a leading `./`, and never as a glob pattern. Further paths may stand on the command line; a filter there is an error:
 
 ```bash terminal icon="terminal"
 bun test --files-from ./shard-1.txt
 ```
+
+### Glob Patterns
+
+An argument with `*` in it is a glob pattern. Put it in quotes, so that `bun test` reads it and not your shell:
+
+```bash terminal icon="terminal"
+bun test "src/**/*.test.ts"  # the test files below src
+bun test "packages/*/test"   # the test files in the test directory of each package
+bun test "./e2e/*.ts"        # every file in e2e that ends in .ts, whatever its name
+```
+
+`*` matches any text inside one name, and `**` matches any number of directories. No other character is special: `app/[slug]/*.test.ts` is about the directory `[slug]`, and `{a,b}` and `?` are text. An entry point of [`bun build`](/bundler#entrypoints) has the same two wildcards. [`--test-match`](#changing-which-files-are-tests) has the full syntax of `Bun.Glob`.
+
+What a pattern selects depends on how it starts, as for an argument without `*`:
+
+- A **filter** such as `src/**/*.test.ts` selects _test files_: the files with a test name, or the ones that `testMatch` names. The pattern has to match the whole path of the file from the working directory. When it matches a directory, every test file below that directory runs. A filter with `*` also still selects the test files whose path contains it as text.
+- A **path** such as `./e2e/*.ts`, `../lib/**/*.spec.js` or `/abs/e2e/*` runs every file that it matches, whatever the name of the file, like a path without `*`. A directory that it matches is scanned for test files, and with a `/` at its end the pattern matches directories only. Beside a path every argument is a path, so `bun test "e2e/*.ts" ./smoke.ts` runs all of `e2e/*.ts`. As in a shell, the `*` of a path does not match a name that starts with `.`, unless the `.` is written: `./test/.*.ts`.
+
+<Warning>
+  A path pattern loads every file that it matches as a test file. A script that does its work when it is imported does
+  that work, and one that calls `process.exit()` ends the run.
+</Warning>
+
+In both forms:
+
+- A `*` never enters `node_modules` or a hidden directory, [`pathIgnorePatterns`](/test/configuration#path-ignore-patterns) apply, and `**` follows symlinks to directories. To look inside such a directory, write a path with its name in front of the first `*`: `./node_modules/pkg/*.test.js`.
+- When a file or a directory has the name of the argument, `*` included, Bun runs that one.
+- A pattern that matches nothing is passed over when another argument selects a file, as a path that does not exist is. When no argument selects a file, the run fails and lists the arguments, unless you pass `--pass-with-no-tests`.
+
+Without the quotes your shell expands the pattern before `bun test` starts, if the shell does that and the pattern matches a file. `bash` and `sh` read `**` as `*` unless `globstar` is on. A script in `package.json` runs in one of them on Linux and macOS, so there `bun test src/**/*.test.ts` finds every test file only until one is exactly one directory below `src`. From then on it runs the files at that depth and no others. With the quotes the script finds them all.
 
 ### Filter by Test Name
 

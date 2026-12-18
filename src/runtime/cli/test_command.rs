@@ -3137,6 +3137,19 @@ impl TestCommand {
         );
         #[cfg(windows)]
         let filter_names_normalized: Vec<Box<[u8]>>;
+        // Only an argument that was typed can be a pattern, and the file of `node:test`'s `run()` never is one.
+        let typed = match ctx.test_options.run_child {
+            true => 0,
+            false => ctx.test_options.typed_positionals as usize,
+        };
+        let typed: &[Box<[u8]>] = ctx.positionals.get(1..typed).unwrap_or_default();
+        let typed_count = typed.len();
+        let reads_paths =
+            (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg));
+        let (filter_globs, path_patterns) = match reads_paths {
+            true => (Vec::new(), scanner::PathPattern::of_each(typed)),
+            false => (scanner::filter_globs(typed), Vec::new()),
+        };
 
         let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len());
         scanner.path_ignore_patterns = &path_ignore_patterns;
@@ -3147,13 +3160,16 @@ impl TestCommand {
             scanner.test_files = (found.paths.iter())
                 .map(|path| Interned::from_static(path))
                 .collect();
-        } else if (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg))
-        {
+        } else if reads_paths {
             // One of the files is a filepath. Instead of treating the
             // arguments as filters, treat them as filepaths
             let file_or_dirnames = &ctx.positionals[1..];
-            for arg in file_or_dirnames {
-                match scanner.scan(arg) {
+            for (index, arg) in file_or_dirnames.iter().enumerate() {
+                let scanned = match path_patterns.get(index).and_then(Option::as_ref) {
+                    Some(pattern) => scanner.scan_pattern(pattern),
+                    None => scanner.scan(arg),
+                };
+                match scanned {
                     Ok(()) => {}
                     Err(scanner::ScanError::OutOfMemory) => bun::out_of_memory(),
                     // don't error if multiple are passed; one might fail
@@ -3195,6 +3211,7 @@ impl TestCommand {
                 &filter_names_normalized
             };
             scanner.filter_names = filters;
+            scanner.filter_globs = &filter_globs;
 
             let (top_level_dir, root) = (scanner.fs().top_level_dir(), &ctx.debug.test_directory);
             let mut joined = Path::resolve(&[top_level_dir, root]);
@@ -3672,6 +3689,10 @@ impl TestCommand {
                         "<yellow>The following filters did not match any test files:<r>"
                     );
                 }
+                // What only `--test-match` reads is text in an argument, in a filter and in a path.
+                let unread_syntax = (ctx.positionals.iter().skip(1))
+                    .take(typed_count)
+                    .find(|argument| scanner::has_unread_glob_syntax(argument));
                 let mut has_file_like: Option<usize> = None;
                 for (i, filter) in ctx.positionals[1..]
                     .iter()
@@ -3681,7 +3702,10 @@ impl TestCommand {
                     pretty_error!(" {}", bstr::BStr::new(filter));
 
                     if has_file_like.is_none()
-                        && (strings::ends_with(filter, b".ts")
+                        && !reads_paths
+                        && !unread_syntax.is_some_and(|it| it == filter)
+                        && (strings::contains_char(filter, b'*')
+                            || strings::ends_with(filter, b".ts")
                             || strings::ends_with(filter, b".tsx")
                             || strings::ends_with(filter, b".js")
                             || strings::ends_with(filter, b".jsx"))
@@ -3706,13 +3730,28 @@ impl TestCommand {
                     patterns.print_loader_note(&vm.transpiler.get().options);
                 }
 
+                if let Some(argument) = unread_syntax {
+                    pretty_errorln!(
+                        "<blue>note<r><d>:<r> Only \"*\" and \"**\" are wildcards in \"{}\". --test-match reads every part of a glob<r>",
+                        bstr::BStr::new(argument),
+                    );
+                }
                 // print a helpful note
                 if let Some(i) = has_file_like {
-                    pretty_errorln!(
-                        "<blue>note<r><d>:<r> To treat the \"{}\" filter as a path, run \"bun test ./{}\"<r>",
-                        bstr::BStr::new(&ctx.positionals[i]),
-                        bstr::BStr::new(&ctx.positionals[i]),
-                    );
+                    let filter = bstr::BStr::new(&ctx.positionals[i]);
+                    if strings::contains_char(&ctx.positionals[i], b'*') {
+                        pretty_errorln!(
+                            "<blue>note<r><d>:<r> To run the files that \"{}\" matches whatever their names, run: bun test \"./{}\"<r>",
+                            filter,
+                            filter,
+                        );
+                    } else {
+                        pretty_errorln!(
+                            "<blue>note<r><d>:<r> To treat the \"{}\" filter as a path, run \"bun test ./{}\"<r>",
+                            filter,
+                            filter,
+                        );
+                    }
                 }
             }
             if include_source.is_some() {

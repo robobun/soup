@@ -79,6 +79,8 @@ bun test --test-match '**/*.unit.ts' --test-match '**/*.int.ts'
 
 Patterns use the same syntax as [`Bun.Glob`](/runtime/glob). Bun matches them against the path of a file relative to the project root, which is the directory you run `bun test` in. `tests/**` is the `tests` directory of the project, and `**/tests/**` is one at any depth. A `./` at the start of a pattern is dropped.
 
+`testMatch` changes which names are tests. To pick files for one run, pass a [glob pattern](/test/discovery#glob-patterns) as an argument: `bun test "src/**/*.test.ts"` narrows the run to the test files that it matches, and `bun test "./e2e/*.ts"` runs what it matches whatever the names.
+
 To keep the default names next to your own, add them as a pattern:
 
 ```toml title="bunfig.toml" icon="settings"

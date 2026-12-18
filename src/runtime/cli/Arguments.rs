@@ -1434,6 +1434,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             ctx.positionals.push(Box::from(&b"test"[..]));
         }
         let typed = ctx.positionals.len();
+        ctx.test_options.typed_positionals = typed as u32;
         for list in args.options(b"--files-from") {
             append_test_files_from(list, &mut ctx.positionals);
         }
@@ -1442,9 +1443,14 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         if !listed.is_empty()
             && let Some(filter) = typed.iter().skip(1).find(|it| !reads_as_path_of_tests(it))
         {
+            let advice = match strings::contains_char(filter, b'*') {
+                true => "run the files that it matches whatever their names",
+                false => "pass the file or folder of that name",
+            };
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: <b>{}<r> is a filter, and --files-from can't be combined with filters. To pass the file or folder of that name, write <b>./{}<r>",
+                "<r><red>error<r>: <b>{}<r> is a filter, and --files-from can't be combined with filters. To {}, write <b>./{}<r>",
                 BStr::new(filter),
+                advice,
                 BStr::new(filter)
             );
             Global::exit(1);

@@ -42,10 +42,11 @@ The runner recursively searches the working directory for files that match the f
 - `*.spec.{js|jsx|ts|tsx|mjs|cjs|mts|cts}`
 - `*_spec.{js|jsx|ts|tsx|mjs|cjs|mts|cts}`
 
-To filter the set of _test files_ to run, pass additional positional arguments to `bun test`. Any test file with a path that matches one of the filters runs. Filters are commonly file or directory names; glob patterns are not yet supported.
+To filter the set of _test files_ to run, pass additional positional arguments to `bun test`. Any test file with a path that matches one of the filters runs. Filters are commonly file or directory names. A filter with `*` in it is a [glob pattern](/test/discovery#glob-patterns).
 
 ```bash terminal icon="terminal"
 bun test <filter> <filter> ...
+bun test "src/**/*.test.ts"
 ```
 
 To filter by _test name_, use the `-t`/`--test-name-pattern` flag.
@@ -55,10 +56,11 @@ To filter by _test name_, use the `-t`/`--test-name-pattern` flag.
 bun test --test-name-pattern addition
 ```
 
-To run a specific file in the test runner, make sure the path starts with `./` or `/` to distinguish it from a filter name.
+To run a specific file in the test runner, make sure the path starts with `./` or `/` to distinguish it from a filter name. A path with `*` in it runs every file that the [pattern](/test/discovery#glob-patterns) matches, whatever its name.
 
 ```bash terminal icon="terminal"
 bun test ./test/specific-file.test.ts
+bun test "./e2e/*.ts"
 ```
 
 By default the test runner runs all tests in a single process: it loads all `--preload` scripts (see [Lifecycle](/test/lifecycle)), then runs every file in one shared global. Pass [`--parallel`](/test/parallel) to spread files across CPU cores instead. If a test fails, the test runner exits with a non-zero exit code.

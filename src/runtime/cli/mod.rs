@@ -2158,6 +2158,9 @@ Full documentation is available at <magenta>https://bun.com/docs/compiler/aot<r>
   <d>Run all test files with \"foo\" or \"bar\" in the file name<r>
   <b><green>bun test<r> <blue>foo bar<r>
 
+  <d>Run the test files below \"src\" that a pattern matches<r>
+  <b><green>bun test<r> <blue>\"src/**/*.test.ts\"<r>
+
   <d>Run all test files, only including tests whose names includes \"baz\"<r>
   <b><green>bun test<r> <cyan>--test-name-pattern<r> <blue>baz<r>
 
