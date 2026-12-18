@@ -35,6 +35,12 @@ impl<P: AsRef<[u8]>> Prepared<P> {
         let pattern = self.pattern.as_ref();
         matcher::match_prepared::<{ cfg!(windows) }>(pattern, &self.shape, path, Dots::Match)
     }
+
+    /// [`Self::r#match`] with a say on the segments that start with `.`.
+    pub fn match_with(&self, path: &[u8], dots: Dots) -> MatchResult {
+        let pattern = self.pattern.as_ref();
+        matcher::match_prepared::<{ cfg!(windows) }>(pattern, &self.shape, path, dots)
+    }
 }
 
 // `ignore_filter_fn` is a runtime fn-pointer field supplied at `init()` rather than a type
@@ -47,6 +53,21 @@ pub type BunGlobWalkerZ = walk::GlobWalker<walk::SyscallAccessor, true>;
 #[cfg_attr(mordant, allow(unused_pub))]
 pub fn walk_bun_glob(walker: &mut BunGlobWalker) -> Result<bun_sys::Result<()>, bun_core::Error> {
     walker.walk()
+}
+
+/// `text` as a pattern in which only `*` and `**` are special, as an entry point of `bun build` and an argument of `bun test`
+/// are read: `[id]` and `(group)` are names. `\` separates on Windows and is part of a name elsewhere.
+pub fn star_only(text: &[u8]) -> Vec<u8> {
+    let mut pattern = Vec::new();
+    for &c in bun_paths::to_portable(text).iter() {
+        match c {
+            b'[' | b'{' | b'(' | b'?' => pattern.extend([b'[', c, b']']),
+            b'!' => pattern.extend(b"{!}"),
+            b'\\' => pattern.extend(b"\\\\"),
+            _ => pattern.push(c),
+        }
+    }
+    pattern
 }
 
 /// Returns true if `text` has an unescaped `@(`, `+(` or `!(`.

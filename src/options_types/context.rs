@@ -455,6 +455,8 @@ pub struct TestOptions {
     /// Internal: this process runs one file for `node:test`'s `run()`, which
     /// owns the run. It starts no `global_setup` of its own.
     pub run_child: bool,
+    /// How many of the positionals were typed: `test` and what follows it. The lines of `--files-from` come after them.
+    pub typed_positionals: u32,
 
     pub reporters: Reporters,
     pub reporter_outfile: Option<Box<[u8]>>,
@@ -627,6 +629,7 @@ impl Default for TestOptions {
             global_teardown: Vec::new(),
             global_teardown_from_cli: false,
             run_child: false,
+            typed_positionals: 0,
             reporters: Reporters::default(),
             reporter_outfile: None,
             custom_reporters: Vec::new(),

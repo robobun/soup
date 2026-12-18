@@ -6,7 +6,7 @@ use bun_bundler::options::BundleOptions;
 use bun_collections::{HashMap, StringSet, index_sort};
 use bun_core::{StringOrTinyString, strings};
 use bun_output::{declare_scope, scoped_log};
-use bun_paths::{Path, basename, components, dirname_or_root, strip_prefix};
+use bun_paths::{Path, basename, components, dirname_or_root, strip_prefix, without_trailing_sep};
 use bun_ptr::Interned;
 use bun_resolver::fs::{self as fs, DirEntryIterator, EntriesOption, FileSystem};
 use bun_sys::{Dir, Fd};
@@ -19,6 +19,8 @@ pub(crate) struct Scanner<'a> {
     /// When this list is empty, no filters are applied.
     /// "test" suffixes (e.g. .spec.*) are always applied when traversing directories.
     pub(crate) filter_names: &'a [Box<[u8]>],
+    /// [`filter_globs`] of `filter_names`. A file passes a filter by its text or by its pattern.
+    pub(crate) filter_globs: &'a [bun_glob::Prepared<Box<[u8]>>],
     /// `--test-match` or `testMatch`. `None`: a test file has one of [`TEST_NAME_SUFFIXES`]
     /// before its extension.
     pub(crate) test_match: Option<&'a TestMatch>,
@@ -47,6 +49,10 @@ pub(crate) struct Scanner<'a> {
     dirs_in_cycles: StringSet,
     /// Of the `SymlinkToAncestor` entries that were scanned.
     scanned_target_keys: StringSet,
+    /// Set while [`Scanner::scan_pattern`] looks for what it matches.
+    path_pattern: Option<&'a PathPattern>,
+    /// The directories that `path_pattern` matches.
+    pattern_dirs: Vec<Box<[u8]>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -135,6 +141,7 @@ impl<'a> Scanner<'a> {
         Scanner {
             exclusion_names: &[],
             filter_names: &[],
+            filter_globs: &[],
             test_match: None,
             path_ignore_patterns: &[],
             include_source: None,
@@ -151,6 +158,8 @@ impl<'a> Scanner<'a> {
             current_symlinked_dir: None,
             dirs_in_cycles: StringSet::new(),
             scanned_target_keys: StringSet::new(),
+            path_pattern: None,
+            pattern_dirs: Vec::new(),
         }
     }
 
@@ -206,7 +215,8 @@ impl<'a> Scanner<'a> {
         if let EntriesOption::Err(root_err) = root {
             let e = root_err.original_err;
             if e == bun_resolver::Error::Sys(bun_errno::SystemErrno::ENOTDIR) {
-                if self.is_test_file(path) {
+                // Nothing is below a file, which is what stands in front of the first `*` of the pattern here.
+                if self.path_pattern.is_none() && self.is_test_file(path) {
                     let stored = self
                         .filename_store()
                         .append_slice(path)
@@ -258,6 +268,58 @@ impl<'a> Scanner<'a> {
         }
 
         Ok(())
+    }
+
+    /// Scans for an argument with `*` that is read as a path. A file that it matches is a test file, whatever its
+    /// name, and a directory that it matches is scanned as one that was typed: what the shell makes of the pattern.
+    #[cold]
+    pub(crate) fn scan_pattern(&mut self, pattern: &'a PathPattern) -> Result<(), ScanError> {
+        let first = self.test_files.len();
+        let outer = (self.test_match, self.include_source);
+        (self.test_match, self.include_source) = (Some(&pattern.matcher), None);
+        self.path_pattern = Some(pattern);
+        let found = self.scan(&pattern.matcher.root);
+        self.path_pattern = None;
+        (self.test_match, self.include_source) = outer;
+        // `DoesNotExist`: nothing is in front of the first `*`, so nothing matches.
+        if let Err(ScanError::OutOfMemory) = found {
+            return found;
+        }
+
+        let mut dirs = core::mem::take(&mut self.pattern_dirs);
+        // A directory comes right before the directories in it.
+        index_sort::sort_slice_by(&mut dirs, |a, b| components(a).cmp(components(b)));
+        let mut scanned: &[u8] = b"";
+        for matched in &dirs {
+            if !scanned.is_empty() && strip_prefix(matched, scanned).is_some() {
+                continue;
+            }
+            if let Err(ScanError::OutOfMemory) = self.scan(matched) {
+                return Err(ScanError::OutOfMemory);
+            }
+            scanned = matched;
+        }
+        // A directory lists its files in no order, and a shell sorts what it expands.
+        index_sort::sort_slice_by(&mut self.test_files[first..], |a, b| {
+            a.as_bytes().cmp(b.as_bytes())
+        });
+        Ok(())
+    }
+
+    /// Whether a file below the directory at `dir_path` can match `pattern`. A directory that matches it is kept
+    /// for [`Scanner::scan_pattern`].
+    #[cold]
+    fn enters_for_pattern(&mut self, pattern: &PathPattern, dir_path: &[u8]) -> bool {
+        let mut buf = bun_paths::path_buffer_pool::get();
+        // Longer than a path can be.
+        let Some(below) = relative_to(&pattern.matcher.root, dir_path, &mut buf[..]) else {
+            return true;
+        };
+        let below = bun_paths::to_portable(below);
+        if pattern.dirs.matches(&below) {
+            self.pattern_dirs.push(dir_path.into());
+        }
+        pattern.dirs.may_match_inside(&below)
     }
 
     fn scan_dir(&mut self, dir: Dir, path: &[u8]) -> Result<(), ScanError> {
@@ -343,6 +405,11 @@ impl<'a> Scanner<'a> {
                     .unwrap_or(0)
             };
             key.extend_from_slice(&matched_len.to_ne_bytes());
+        }
+        // What a pattern matches below a symlink depends on the whole path of the symlink, so with a pattern no two
+        // symlinks have a key in common.
+        if !self.filter_globs.is_empty() || self.path_pattern.is_some() {
+            key.extend_from_slice(&rel_path);
         }
         key
     }
@@ -435,6 +502,11 @@ impl<'a> Scanner<'a> {
         false
     }
 
+    /// Whether a filter with `*` in it matches `path`, which is relative to the project root.
+    fn does_path_match_filter_glob(&self, path: &[u8]) -> bool {
+        (self.filter_globs.iter()).any(|glob| glob.r#match(path).matches())
+    }
+
     /// Returns true if the given path matches any of the path ignore patterns.
     /// The path is matched as a relative path from the project root.
     #[optimize(size)]
@@ -465,10 +537,14 @@ impl<'a> Scanner<'a> {
         false
     }
 
-    pub(crate) fn is_test_file(&self, name: &[u8]) -> bool {
-        self.could_be_test_file::<false>(name)
-            && self.does_path_match_filter(name)
-            && !self.matches_path_ignore_pattern(name)
+    /// `path` is absolute.
+    pub(crate) fn is_test_file(&self, path: &[u8]) -> bool {
+        self.could_be_test_file::<false>(path)
+            && (self.does_path_match_filter(path)
+                || !self.filter_globs.is_empty()
+                    && self
+                        .does_path_match_filter_glob(&Path::relative(self.top_level_dir(), path)))
+            && !self.matches_path_ignore_pattern(path)
     }
 
     fn next(&mut self, entry: &fs::Entry) {
@@ -493,6 +569,11 @@ impl<'a> Scanner<'a> {
                 };
                 // Prune ignored directory trees early so we never traverse them.
                 if self.matches_path_ignore_pattern(&dir_path) {
+                    return;
+                }
+                if let Some(pattern) = self.path_pattern
+                    && !self.enters_for_pattern(pattern, &dir_path)
+                {
                     return;
                 }
 
@@ -548,10 +629,13 @@ impl<'a> Scanner<'a> {
                     return;
                 }
 
-                if !self.does_absolute_path_match_filter(path)
-                    && !self.does_path_match_filter(&Path::relative(self.top_level_dir(), path))
-                {
-                    return;
+                if !self.does_absolute_path_match_filter(path) {
+                    let relative = Path::relative(self.top_level_dir(), path);
+                    if !self.does_path_match_filter(&relative)
+                        && !self.does_path_match_filter_glob(&relative)
+                    {
+                        return;
+                    }
                 }
 
                 if self.matches_path_ignore_pattern(path) {
@@ -580,6 +664,86 @@ fn open_dir(parent: Fd, path: &[u8]) -> bun_sys::Result<Dir> {
 }
 
 pub(crate) const TEST_NAME_SUFFIXES: [&[u8]; 4] = [b".test", b"_test", b".spec", b"_spec"];
+
+/// Whether an argument is a pattern: it has `*` in it, and no file or directory has that name. A name has no `*` on
+/// Windows.
+fn is_pattern(argument: &[u8]) -> bool {
+    strings::contains_char(argument, b'*')
+        && (cfg!(windows)
+            || !bun_sys::exists(&Path::resolve(&[bun_core::top_level_dir(), argument])))
+}
+
+/// The patterns of the filters in `typed`: of each one that [`is_pattern`], and of the same for what is below a
+/// directory that it matches. Only `*` is special in them: [`bun_glob::star_only`].
+pub(crate) fn filter_globs(typed: &[Box<[u8]>]) -> Vec<bun_glob::Prepared<Box<[u8]>>> {
+    let mut globs = Vec::new();
+    for filter in typed {
+        if !is_pattern(filter) {
+            continue;
+        }
+        let glob = bun_glob::star_only(filter);
+        let below = [without_trailing_sep(&glob), b"/**"].concat();
+        globs.push(bun_glob::Prepared::new(glob.into_boxed_slice()));
+        globs.push(bun_glob::Prepared::new(below.into_boxed_slice()));
+    }
+    globs
+}
+
+/// Whether `argument` has `*` in it, and also what a glob of `testMatch` reads and [`bun_glob::star_only`] takes
+/// for text.
+pub(crate) fn has_unread_glob_syntax(argument: &[u8]) -> bool {
+    strings::contains_char(argument, b'*')
+        && (strings::index_of_any(argument, b"{?").is_some()
+            || argument.starts_with(b"!")
+            || bun_glob::has_extglob_prefix(argument))
+}
+
+/// An argument that is read as a path and [`is_pattern`]. As in a shell, its `*` takes no name that starts with
+/// `.`, and with a separator at its end it matches directories only.
+pub(crate) struct PathPattern {
+    /// Stands where `testMatch` does while the scan is for the pattern. Its root is the directory in front of the
+    /// first `*`.
+    matcher: TestMatch,
+    /// Says which directories below that root the pattern matches, and which can hold a match. It reads `/` only.
+    dirs: bun_glob::Pattern,
+}
+
+impl PathPattern {
+    /// One for each pattern in `typed`, at the index of the argument. Empty without a `*`.
+    pub(crate) fn of_each(typed: &[Box<[u8]>]) -> Vec<Option<PathPattern>> {
+        if !typed
+            .iter()
+            .any(|argument| strings::contains_char(argument, b'*'))
+        {
+            return Vec::new();
+        }
+        (typed.iter())
+            .map(|argument| is_pattern(argument).then(|| PathPattern::new(argument)))
+            .collect()
+    }
+
+    fn new(argument: &[u8]) -> PathPattern {
+        let star = strings::index_of_char_usize(argument, b'*').unwrap_or(argument.len());
+        let last_sep = argument[..star].iter().rposition(|&c| bun_paths::is_sep(c));
+        let (head, rest) = argument.split_at(last_sep.map_or(0, |at| at + 1));
+        let cwd = bun_core::top_level_dir();
+        let head = bun_sys::typed_spelling(cwd, head, bun_paths::portable::from_portable_rooted);
+        let glob = bun_glob::star_only(rest);
+        let dots = bun_glob::Dots::Hide;
+        PathPattern {
+            dirs: bun_glob::Pattern::with_dots(without_trailing_sep(&glob), dots),
+            matcher: TestMatch {
+                patterns: vec![Pattern {
+                    glob: bun_glob::Prepared::new(glob.into_boxed_slice()),
+                    negated: false,
+                }],
+                only_excludes: false,
+                root: Path::resolve(&[cwd, &head]).as_bytes().into(),
+                dots,
+            },
+        }
+    }
+}
 
 /// What the text of a file with in-source tests has in it. Vitest looks for the same.
 const IN_SOURCE_TESTS: &[u8] = b"import.meta.vitest";
@@ -682,6 +846,8 @@ pub(crate) struct TestMatch {
     /// The project root when the run started, without a separator at its end. A test can
     /// `process.chdir()`, and the patterns must keep their meaning.
     root: Box<[u8]>,
+    /// What a `*` does with a name that starts with `.`. It takes one, except in a [`PathPattern`].
+    dots: bun_glob::Dots,
 }
 
 struct Pattern {
@@ -737,6 +903,7 @@ impl TestMatch {
             only_excludes: patterns.iter().all(|pattern| pattern.negated),
             patterns,
             root: Box::from(project),
+            dots: bun_glob::Dots::Match,
         })
     }
 
@@ -762,7 +929,9 @@ impl TestMatch {
         };
         let mut kept: Option<bool> = None;
         for pattern in &self.patterns {
-            let matched = pattern.glob.r#match(relative_path).matches();
+            let matched = (pattern.glob)
+                .match_with(relative_path, self.dots)
+                .matches();
             if pattern.negated {
                 if !matched {
                     kept = Some(false);

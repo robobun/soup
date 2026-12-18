@@ -41,15 +41,7 @@ pub(crate) fn expand_one(
     let last_sep = before_star.iter().rposition(|&c| bun_paths::is_sep(c));
     let (dir, rest) = entry.split_at_checked(last_sep.map_or(0, |at| at + 1))?;
 
-    // "[id]" and "(group)" are names.
-    let mut pattern = Vec::new();
-    for &c in bun_paths::to_portable(rest).iter() {
-        match c {
-            b'[' | b'{' | b'(' | b'?' => pattern.extend([b'[', c, b']']),
-            b'!' => pattern.extend(b"{!}"),
-            _ => pattern.push(c),
-        }
-    }
+    let pattern = bun_glob::star_only(rest);
     let files =
         glob_matches(&pattern, &absolute(dir), globstar).filter(|files| !files.is_empty())?;
     Some(files.iter().map(|it| [dir, it].concat().into()).collect())

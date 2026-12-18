@@ -171,7 +171,7 @@
           "completionType": "test_files"
         }
       ],
-      "examples": ["bun test", "bun test foo bar", "bun test --test-name-pattern baz"],
+      "examples": ["bun test", "bun test foo bar", "bun test \"src/**/*.test.ts\"", "bun test --test-name-pattern baz"],
       "usage": "Usage: bun test [flags] [<patterns>]",
       "documentationUrl": "https://bun.com/docs/cli/test",
       "dynamicCompletions": {

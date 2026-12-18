@@ -397,7 +397,7 @@ coverageReporter = ["text", "lcov"]
 
 ```bash terminal icon="terminal"
 # Run coverage only on specific test files
-bun test --coverage src/components/*.test.ts
+bun test --coverage "src/components/*.test.ts"
 
 # Run coverage with name pattern
 bun test --coverage --test-name-pattern="API"
