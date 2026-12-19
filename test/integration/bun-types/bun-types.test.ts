@@ -766,10 +766,10 @@ describe("@types/bun integration test", () => {
       "StructuredClone.bind.ts: structuredCloneAdvanced is not published",
       // Published, and nothing has ever read it.
       "Transpiler.bind.ts: new Transpiler(options?: TranspilerOptions | undefined): Transpiler: options has no jsxOptimizationInline",
-      // For the `ws` module.
+      // For the `ws` module, and the two with "ForStream" for `WebSocketStream`.
       ...notPublished(
         "WebSocket.bind.ts: ",
-        "createWebSocket createWebSocketOverStream detach feed remoteAddress sendFrame setRef streamClosed",
+        "createWebSocket createWebSocketForStream createWebSocketOverStream detach feed remoteAddress sendForStream sendFrame setRef streamClosed validateForStream",
       ),
       `WebSocket.bind.ts: new WebSocket()${takesEvent}`,
       // For node:worker_threads.

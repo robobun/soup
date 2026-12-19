@@ -181,6 +181,14 @@ const dir = String(
             ws.onopen = () => ws.close();
             ws.onclose = resolve;
           }),
+        webSocketStream: async (seen, env) => {
+          const stream = new WebSocketStream("ws://127.0.0.1:" + env.httpPort + "/ws");
+          const { readable, writable } = await stream.opened; seen("after opened");
+          const writer = writable.getWriter();
+          await writer.write("ping"); seen("after write()");
+          await readable.pipeTo(new WritableStream({ write() { seen("sink write"); return writer.close(); } })); seen("after pipeTo()");
+          await stream.closed; seen("after closed");
+        },
         bunServe: async seen => {
           const closed = defer();
           const server = Bun.serve({

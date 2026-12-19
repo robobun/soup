@@ -103,7 +103,7 @@ function findAnew(entry: DumpedEntry): unknown {
 const quietCommand = process.platform === "win32" ? ["cmd", "/c", "exit 0"] : ["/bin/sh", "-c", "exit 0"];
 // To construct one of these starts a thread, opens a connection or evaluates text.
 const neverConstructed =
-  /^(Worker|WebSocket|EventSource|Proxy|Function|AsyncFunction|GeneratorFunction|AsyncGeneratorFunction|ShadowRealm)$/;
+  /^(Worker|WebSocket|WebSocketStream|EventSource|Proxy|Function|AsyncFunction|GeneratorFunction|AsyncGeneratorFunction|ShadowRealm)$/;
 const operandLists: unknown[][] = [
   [],
   ["x"],

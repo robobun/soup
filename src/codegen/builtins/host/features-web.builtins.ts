@@ -161,6 +161,14 @@ export default b.declarations(
     ...nativeBindings("Bindgen", "Scheduler.bind.ts", "enqueue", "setPriority"),
     ...nativeBindings("Cpp", "SchedulerBinding.cpp", "createSchedulerBinding"),
   ),
+  // src/js/internal/websocket_stream.ts: a WebSocket that a stream has to itself, its two streams, and the signal of its handshake.
+  extendAll(
+    [...webSocketFeatures, "AbortSignal", "WebStreams", "Url"],
+    "WebSocketError",
+    "WebSocketStream",
+    ...nativeBindings("Bindgen", "WebSocket.bind.ts", "createWebSocketForStream", "sendForStream", "validateForStream"),
+    ...nativeBindings("Cpp", "WebSocketStreamBinding.cpp", "createWebSocketStreamBinding"),
+  ),
   extendAll(abortSignalFeatures, "AbortSignal", "AbortController"),
   extendAll(["Headers"], "Headers"),
   extendAll(["FormData", "Bodies"], "FormData"),

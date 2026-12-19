@@ -503,6 +503,10 @@ impl WebSocket {
     }
 
     pub(super) fn did_drain(&self) {
+        // A stream hears of it once for each write that was left in the queue.
+        if !self.is_ws_mode() && !self.set(Flags::AWAITS_DRAIN, false) {
+            return;
+        }
         let _scope = VirtualMachine::get().enter_event_loop_scope();
         if self.state.get() != State::Closed {
             self.tell_handler(Handler::Drain);
@@ -611,7 +615,7 @@ impl WebSocket {
             return;
         }
         self.state.set(State::Closing);
-        if !self.is_ws_mode() {
+        if !self.options.reports_to_handlers {
             return;
         }
         self.tell(|cx, this| {

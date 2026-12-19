@@ -144,3 +144,38 @@ export const detach = b.fn({ args: { socket: b.instance(() => WebSocket) } });
 export const remoteAddress = b.fn({ args: { socket: WebSocket }, returns: WsRemoteAddress.optional });
 export const feed = b.fn({ args: { socket: WebSocket, chunk: b.any }, ...js });
 export const streamClosed = b.fn({ args: { socket: WebSocket }, ...js });
+
+// `WebSocketStream` (src/js/internal/websocket_stream.ts).
+
+/**
+ * The serialized URL that a stream for `url` and `options.protocols` connects to. It throws a `SyntaxError` `DOMException`
+ * where `new WebSocket()` throws a `SyntaxError`.
+ */
+export const validateForStream = b.fn({
+  rustPath: "crate::webcore::websocket::for_stream::validate_for_stream",
+  args: { url: b.string.usv, options: b.object },
+  returns: b.string,
+  ...forWs,
+});
+/**
+ * As `new WebSocket(url, options)` with `binaryType` "arraybuffer". It also calls `handlers.drain()` on `owner` when a
+ * message that `sendForStream()` left in the send queue has gone, and `handlers.conclude(code, reason)` for the Close
+ * frame of the peer.
+ */
+export const createWebSocketForStream = b.fn({
+  rustPath: "crate::webcore::websocket::for_stream::create_web_socket_for_stream",
+  args: { url: b.string.usv, options: b.object, owner: b.object, handlers: b.object },
+  uses: { options: kept, owner: kept, handlers: called },
+  returns: b.instance(() => WebSocket),
+  ...forWs,
+});
+/**
+ * Sends a `BufferSource` as a binary message and anything else as text. 0: the socket is not open. 1: the transport
+ * took all of it. 2: a part of it waits in the send queue, and `handlers.drain()` follows.
+ */
+export const sendForStream = b.fn({
+  rustPath: "crate::webcore::websocket::for_stream::send_for_stream",
+  args: { socket: WebSocket, chunk: b.any },
+  returns: b.u8,
+  ...forWs,
+});

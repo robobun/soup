@@ -56,7 +56,7 @@ for (const holder of holders) {
   for (let at = value; at && at !== Object.prototype && at !== Function.prototype; at = Object.getPrototypeOf(at))
     for (const key of Object.getOwnPropertyNames(at)) names.add(key);
   for (const key of names) {
-    if (!isName(key) || never.test(key) || /^(caller|callee|arguments|prototype|name|length|eval|Function|Bun|process|require|module|exports|globalThis|self|navigator|console|Loader|WebSocket|EventSource|BroadcastChannel|MessageChannel|MessagePort|ShadowRealm|WebAssembly|HTMLRewriter|postMessage|onmessage|onerror|addEventListener|removeEventListener|dispatchEvent)$/.test(key)) continue; // prettier-ignore
+    if (!isName(key) || never.test(key) || /^(caller|callee|arguments|prototype|name|length|eval|Function|Bun|process|require|module|exports|globalThis|self|navigator|console|Loader|WebSocket|WebSocketStream|EventSource|BroadcastChannel|MessageChannel|MessagePort|ShadowRealm|WebAssembly|HTMLRewriter|postMessage|onmessage|onerror|addEventListener|removeEventListener|dispatchEvent)$/.test(key)) continue; // prettier-ignore
     let member: unknown;
     try {
       member = value[key];

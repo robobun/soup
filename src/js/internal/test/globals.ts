@@ -71,10 +71,21 @@ function restoreListeners() {
 // The first call takes the snapshot. Later calls restore it.
 export default function restoreGlobals() {
   if (!env) {
-    // `scheduler` and its classes are getters on globalThis, which the walk does not call. These are what they return.
+    // `scheduler`, its classes and the two classes of `WebSocketStream` are getters on globalThis, which the walk does
+    // not call. These are what they return.
     const { scheduler, Scheduler, TaskController, TaskSignal, TaskPriorityChangeEvent } = require("internal/scheduler");
+    const { WebSocketStream, WebSocketError } = require("internal/websocket_stream");
     restoreProperties = saveProperties(
-      [globalThis, scheduler, Scheduler, TaskController, TaskSignal, TaskPriorityChangeEvent],
+      [
+        globalThis,
+        scheduler,
+        Scheduler,
+        TaskController,
+        TaskSignal,
+        TaskPriorityChangeEvent,
+        WebSocketStream,
+        WebSocketError,
+      ],
       isTracked,
       isReplacedByWindow,
     );

@@ -27,6 +27,8 @@ mod deflate;
 mod diagnostics;
 #[path = "websocket/events.rs"]
 mod events;
+#[path = "websocket/for_stream.rs"]
+pub(crate) mod for_stream;
 #[path = "websocket/for_ws.rs"]
 pub(crate) mod for_ws;
 #[path = "websocket/native.rs"]
@@ -91,6 +93,8 @@ bitflags::bitflags! {
         const PROXY_REJECTS_UNAUTHORIZED = 1 << 4;
         /// `requestTracer` has a value.
         const IS_TRACED = 1 << 5;
+        /// A write of a `WebSocketStream` was left in the send queue, and waits for `handlers.drain`.
+        const AWAITS_DRAIN = 1 << 6;
     }
 }
 

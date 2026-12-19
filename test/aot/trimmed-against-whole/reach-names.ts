@@ -181,7 +181,7 @@ const neverCalled =
   /^(exit|reallyExit|abort|kill|_kill|_debugProcess|_debugEnd|_rawDebug|dlopen|chdir|umask|setuid|seteuid|setgid|setegid|setgroups|initgroups|setPriority|openInEditor|spawn|spawnSync|exec|execSync|execFile|execFileSync|fork|openStdin|prompt|alert|confirm|sleepSync|sleep|wait|waitAsync|pause|waitForDebugger|segfault|crash|panic|raise|\$|chroot|execve|loadEnvFile|setInterval|start|open|close|closeSync|fsyncSync|fdatasyncSync|ftruncateSync|setTimeZone|setRandomSeed|writeHeapSnapshot|generateHeapSnapshot|getHeapSnapshot|takeHeapSnapshot|profile|startSamplingProfiler|startRemoteDebugger|Worker|Terminal|WebView|memoryFootprint)$/;
 const neverCalledIn = /^(node:)?(child_process|cluster|worker_threads)$/;
 const calledWithoutArguments = /^(node:)?(dns|dns\/promises|net|tls|http|https|http2|dgram|undici|ws|child_process|cluster|inspector|inspector\/promises|worker_threads|readline|readline\/promises|wasi)$/;
-const reachesOutside = /^(fetch|WebSocket|EventSource|connect|listen|udpSocket|serve|dns|S3Client|s3|sql|SQL|postgres|redis|RedisClient|WebView|Worker|BroadcastChannel|Terminal|cron)$/;
+const reachesOutside = /^(fetch|WebSocket|WebSocketStream|EventSource|connect|listen|udpSocket|serve|dns|S3Client|s3|sql|SQL|postgres|redis|RedisClient|WebView|Worker|BroadcastChannel|Terminal|cron)$/;
 
 function probe([root, path, type]: Reflected, context: Context): string {
   const { random, isPlain } = context;

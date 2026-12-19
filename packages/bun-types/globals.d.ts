@@ -2038,6 +2038,67 @@ declare var EventSource: Bun.__internal.UseLibDomIfAvailable<
   }
 >;
 
+// lib.dom.d.ts does not declare the two names below, up to TypeScript 7.1.
+interface WebSocketStream extends Bun.BunWebSocketStream {}
+/**
+ * A WebSocket client whose messages are read and written as streams. The
+ * streams apply backpressure: Bun stops reading from the connection while
+ * about 64 KiB of messages wait in `readable`, and the promise of a write to
+ * `writable` waits until the message has left the send queue.
+ *
+ * It follows a draft for the WebSockets standard that can still change.
+ *
+ * @experimental
+ * @example
+ * ```ts
+ * const stream = new WebSocketStream("wss://example.com/feed");
+ * const { readable, writable } = await stream.opened;
+ *
+ * const writer = writable.getWriter();
+ * await writer.write("subscribe");
+ *
+ * for await (const message of readable) {
+ *   console.log(typeof message === "string" ? message : message.byteLength);
+ * }
+ * const { closeCode, reason } = await stream.closed;
+ * ```
+ */
+declare var WebSocketStream: {
+  prototype: WebSocketStream;
+  /**
+   * Starts to connect to `url`.
+   *
+   * @throws a `DOMException` named `SyntaxError` for a URL that
+   * `new WebSocket()` does not take or that has a fragment, and for a
+   * subprotocol that is invalid or listed twice
+   */
+  new (url: string | URL, options?: Bun.WebSocketStreamOptions): WebSocketStream;
+};
+
+interface WebSocketError extends Bun.BunWebSocketError {}
+/**
+ * The `DOMException` of a {@link WebSocketStream}. Its `name` is
+ * `"WebSocketError"`.
+ *
+ * @experimental
+ * @example
+ * ```ts
+ * const { readable } = await stream.opened;
+ * // Closes the connection with a code and a reason.
+ * await readable.cancel(new WebSocketError("done", { closeCode: 4000, reason: "no more" }));
+ * ```
+ */
+declare var WebSocketError: {
+  prototype: WebSocketError;
+  /**
+   * @throws a `DOMException` named `InvalidAccessError` for a `closeCode`
+   * other than `1000` and `3000` to `4999`, one named `SyntaxError` for a
+   * `reason` of more than 123 bytes, and a `TypeError` for a `closeCode`
+   * that is not a number from 0 to 65535
+   */
+  new (message?: string, init?: Bun.WebSocketCloseInfo): WebSocketError;
+};
+
 interface ProgressEvent<T extends EventTarget = EventTarget> extends Bun.__internal.LibEmptyOrBunProgressEvent<T> {}
 /**
  * An event that says how far an operation is. A {@link FileReader} fires one

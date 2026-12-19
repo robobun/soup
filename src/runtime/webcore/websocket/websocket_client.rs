@@ -73,12 +73,18 @@ pub(super) struct ConnectedOptions {
     pub max_payload_length: usize,
     pub auto_pong: bool,
     /// This client backs a `ws` module WebSocket. Text messages are validated and delivered as
-    /// UTF-8 bytes, `did_drain` fires when the send queue empties, and `ws` runs the close timer.
+    /// UTF-8 bytes, and `ws` runs the close timer.
     pub ws_mode: bool,
     /// Only with `ws_mode`: don't validate UTF-8 in text messages and close reasons.
     pub skip_utf8_validation: bool,
     pub role: Role,
+    /// The owner is a built-in module with a table of handlers: the `ws` module or a `WebSocketStream`.
+    /// `did_drain` fires when the send queue empties, the owner hears of the peer's Close frame, and
+    /// the `undici:websocket:*` channels of `node:diagnostics_channel` hear nothing.
+    pub reports_to_handlers: bool,
 }
+
+const _: () = assert!(size_of::<ConnectedOptions>() == 16);
 
 impl Default for ConnectedOptions {
     fn default() -> Self {
@@ -88,6 +94,7 @@ impl Default for ConnectedOptions {
             ws_mode: false,
             skip_utf8_validation: false,
             role: Role::Client,
+            reports_to_handlers: false,
         }
     }
 }
@@ -1299,7 +1306,7 @@ impl<const SSL: bool> Client<SSL> {
         if self.has_backpressure() {
             return;
         }
-        if self.options.ws_mode {
+        if self.options.reports_to_handlers {
             if let Some(ws) = self.owner.get() {
                 ws.did_drain();
             }

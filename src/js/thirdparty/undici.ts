@@ -664,5 +664,24 @@ const moduleExports = {
   WebSocket,
 };
 
+// The two classes of internal/websocket_stream. Their module loads where a program reads one of them.
+for (const name of ["WebSocketError", "WebSocketStream"] as const) {
+  Object.defineProperty(moduleExports, name, {
+    __proto__: null,
+    get: () => require("internal/websocket_stream")[name],
+    set(value: unknown) {
+      Object.defineProperty(moduleExports, name, {
+        __proto__: null,
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    },
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 (moduleExports as typeof moduleExports & { default?: unknown }).default = moduleExports;
 export default moduleExports;

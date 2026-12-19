@@ -45,6 +45,7 @@ fn connected_options(
         ws_mode: true,
         skip_utf8_validation,
         role,
+        reports_to_handlers: true,
     }
 }
 

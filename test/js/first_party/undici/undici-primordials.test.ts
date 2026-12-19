@@ -56,6 +56,8 @@ it("undici", () => {
     "RetryAgent",
     "RetryHandler",
     "WebSocket",
+    "WebSocketError",
+    "WebSocketStream",
     "buildConnector",
     "caches",
     "connect",

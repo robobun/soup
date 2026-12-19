@@ -22,6 +22,8 @@ export const classesWithInspectMethod = [
   "TransformStreamDefaultController",
   "URL",
   "URLSearchParams",
+  "WebSocketError",
+  "WebSocketStream",
   "WritableStream",
   "WritableStreamDefaultController",
   "WritableStreamDefaultWriter",

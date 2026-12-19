@@ -163,7 +163,7 @@ pub(super) fn publish_request<'a>(
 impl WebSocket {
     /// `None` if nobody is subscribed.
     fn hook(&self) -> Option<JSValue> {
-        if self.is_ws_mode() || self.native.handlers().is_some() {
+        if self.options.reports_to_handlers || self.native.handlers().is_some() {
             return None;
         }
         let hook = (self.context)

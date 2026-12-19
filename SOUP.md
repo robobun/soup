@@ -18803,6 +18803,432 @@ Files: `src/glob/lib.rs`, `src/bundler/entry_point_globs.rs`, `src/runtime/cli/t
 `docs/snippets/cli/test.mdx`, `test/cli/test/bun-test.test.ts`,
 `test/bundler/bun-build-api.test.ts`.
 
+### 2026-12-19: `WebSocketStream` and `WebSocketError`, a WebSocket client whose two streams slow the sender down
+
+A `WebSocket` has no backpressure. A server that sends faster than the program reads fills memory
+with `message` events, and `send()` queues without a limit: a program that cares reads
+`bufferedAmount` on a timer. Bun has `pause()` and `resume()` for the first half and nothing for
+the second. The platform's answer is `WebSocketStream`: a promise for the open connection, a
+`ReadableStream` of the messages and a `WritableStream` for what is sent. Chrome ships it, the
+draft for the WebSockets standard is whatwg/websockets#48, and undici 8 exports it beside
+`WebSocketError`. In Bun `typeof WebSocketStream` was `"undefined"`. Now both are globals, and
+they are marked as experimental, because the draft is not a part of the standard yet:
+
+```ts
+const stream = new WebSocketStream("wss://example.com/feed", {
+  protocols: ["v2"],
+  signal: AbortSignal.timeout(5_000), // for the handshake
+  headers: { Authorization: "Bearer token" }, // of Bun: headers, tls, proxy and perMessageDeflate
+});
+const { readable, writable, protocol, extensions } = await stream.opened;
+
+const writer = writable.getWriter();
+await writer.write("subscribe"); // fulfilled when the message has left the send queue
+await writer.write(new Uint8Array([1, 2, 3]));
+
+for await (const message of readable) {
+  // a string or a Uint8Array. While this loop is busy, the server waits.
+}
+const { closeCode, reason } = await stream.closed;
+```
+
+The rules:
+
+- The constructor connects. The URL and the subprotocols are checked by the code that checks them
+  for `new WebSocket()`: `http:` and `https:` become `ws:` and `wss:`, `url` is the result, and a
+  `ws+unix:` URL is taken. What that code refuses is a `SyntaxError` `DOMException` here, as the
+  draft says, also when the signal has aborted already. `new WebSocket()` throws a plain
+  `SyntaxError` for the same, and keeps doing so. `protocols` is a list: a string is a
+  `TypeError`.
+- `signal` aborts the handshake: `opened` and `closed` are rejected with its reason. A signal that
+  has aborted already makes no connection at all. Once the connection is open the signal does
+  nothing, and the stream has let go of it. A signal of a DOM library of a test (an object with
+  `aborted`, `addEventListener` and `removeEventListener`) is taken too, as `scheduler.postTask()`
+  takes one.
+- `headers`, `tls`, `proxy` and `perMessageDeflate` are the options of
+  `new WebSocket(url, options)`. The draft has none of them, and without them a server behind a
+  token, a private CA or a proxy cannot be reached. `new WebSocket()` leaves out a value that it
+  cannot use, and connects without a proxy where `proxy` names none. A stream throws a `TypeError`
+  with the name of the option: `tls: 42`, `headers: 42`, `proxy: true`, `proxy: { url: "" }`, a
+  `proxy` whose text is empty, a `perMessageDeflate` that is no boolean, and a `proxy` together
+  with a `ws+unix:` URL. An object that is no URL and has no `url` is a `SyntaxError`, because its
+  text is no URL. `undefined`, `null`, `false` and `""` are no proxy, as for `fetch()`.
+  `perMessageDeflate: undefined` offers the extension, where it does not for `new WebSocket()`.
+- `opened` is fulfilled with `{ extensions, protocol, readable, writable }`.
+- Reading. A text message is a string and a binary message is a `Uint8Array` of its own, not a
+  `Buffer`. `readable` holds about 64 KiB of messages that nobody has read. Past that, Bun stops
+  reading from the connection, and `pull` starts it again, so the server sees the backpressure of
+  TCP. Below it the socket reads on: a greeting that nobody reads does not stop the answers to
+  pings, and the end of the connection is seen. What Bun had read from the network when the mark
+  was passed is still enqueued: at most one read of 512 KiB.
+- Writing. An `ArrayBuffer` or a view of one is a binary message, and its bytes are copied before
+  `write()` returns. Everything else is converted to a string and sent as text, a `Blob` too,
+  because the draft says so. A resizable or shared buffer, and a value that has no string, reject
+  the write with a `TypeError` and error the stream, and the connection stays open for the other
+  half. The promise of a write is fulfilled when the message has left Bun's send queue. So
+  `await writer.write()`, `await writer.ready` and `pipeTo()` send no faster than the server
+  reads. A write that the system takes whole is fulfilled where it is made, and so is one that
+  sends nothing because the connection is closing. Of every 1,024 of those in a row the last one
+  waits for a task of its own, so a loop of writes does not starve timers and I/O, and the Close
+  frame of the server is read.
+- `close({ closeCode, reason })` starts the closing handshake. The code is 1000 or from 3000 to
+  4999, and the reason has at most 123 bytes of UTF-8: anything else throws an
+  `InvalidAccessError` or a `SyntaxError` `DOMException`, also when nothing would be sent. A
+  reason alone is sent with 1000. During the handshake `close()` fails the connection. On a
+  connection that is closing or closed it does nothing. The message that is being sent goes out
+  before the Close frame. A `write()` after `close()` is fulfilled and sends nothing, as the draft
+  has it, and so is a write that was still queued behind another one. A message that comes
+  after `close()` is dropped.
+- `writable.close()` sends the Close frame behind what was written, and its promise settles when
+  the closing handshake is complete. `writable.abort(reason)` and `readable.cancel(reason)` close
+  too. If the reason is a `WebSocketError`, its code and reason are sent.
+- `writable.abort()` while a write waits for the server to read drops the connection. The write
+  is rejected with the reason, the rest of its message is not sent, and `closed` is rejected with
+  `closeCode` 1006. A stream tells its sink of an abort only when the write in flight has
+  settled, which that write may never do, so the sink listens to the signal of its controller.
+- `closed` is fulfilled with the code and the reason of the server's Close frame (1005 if it had
+  none) when the connection has closed cleanly. Otherwise it is rejected with a `WebSocketError`,
+  and both streams are errored with the same object. The error of a connection that was lost has
+  `closeCode` 1006. A connection that never opened rejects `opened` with a `WebSocketError`
+  without a code, and `closed` with one that has 1006. The message is the one that the `error`
+  event of a `WebSocket` has, and `cause` is the error of that event, with its `code`
+  (`"ECONNREFUSED"`).
+- Messages that nobody has read outlive the connection. After a clean close the stream ends
+  behind them. After a lost connection `closed` is rejected at once, and `readable` has the error
+  behind them: an error empties the queue of a stream, so the stream is errored only when they
+  are read, in a task of its own, so that both branches of `tee()` have the last of them.
+- An `error` event of the socket that no `close` event follows (a binary message for which no
+  memory is left) ends the connection: a stream that went on would be one message short. Nothing
+  here can test that.
+- When the server's Close frame comes, `readable` ends there and `writable` is errored with an
+  `InvalidStateError`. If a message is still in the send queue at that moment, the close is not
+  clean. Bun sends the rest of the message and then its own Close frame, as it does for a
+  `WebSocket`. When the connection has closed, `closed` is rejected with a `WebSocketError` that
+  has the code and the reason of the server, and after it the write is rejected with the
+  `InvalidStateError` of the stream.
+- `WebSocketError` extends `DOMException`. Its `name` is `"WebSocketError"`, and `closeCode` is
+  `null` unless it is given. `new WebSocketError(message, { closeCode, reason })` checks the two
+  as `close()` does.
+- A promise that no program has read is not an unhandled rejection. A program that waits for
+  `opened` in a `try` block and never reads `closed` would end with one when the connection
+  fails, so `opened` and `closed` are marked as handled before they are rejected, as long as
+  their getter was never called. A promise that was read is a promise like any other.
+- A member that is called on another object throws `ERR_INVALID_THIS`. `opened` and `closed`
+  return a promise that is rejected with it, as WebIDL asks of an attribute that is a promise.
+- The two names are there in a Worker and in a ShadowRealm. `require("undici")` and
+  `import { WebSocketStream } from "undici"` give the same two classes.
+- `node:diagnostics_channel` publishes the handshake of a stream on the `undici:request:*`
+  channels, as a request like any other. It publishes nothing on the `undici:websocket:*`
+  channels, whose messages would hand out the socket that a stream has to itself.
+
+Three things follow from the backpressure, and the docs say them:
+
+- Past the 64 KiB the socket does not read. It then answers no ping, and it does not see the
+  server's Close frame or a lost connection, until the program reads.
+- Windows accepts a write of any size while the socket is writable, so a write seldom waits
+  there. Nothing of this commit ran on Windows. The tests for the backpressure of writes are
+  skipped there, and are not known to pass: they would need the write of 16 MiB that
+  `websocket-buffered-amount.test.ts` puts before the one that has to wait, and a Windows machine
+  to be written on.
+- When the context of a stream ends (a Worker that is terminated, a file under
+  `bun test --isolate`), the connection closes and nobody is told: `opened`, `closed` and a write
+  that waits stay pending. It is the same for the events of a `WebSocket`. A write after that
+  stays pending too, so a loop of writes does not spin.
+
+How it is built.
+
+- The two classes are TypeScript, `src/js/internal/websocket_stream.ts`. The module loads when a
+  program first reads one of the two globals or one of the two exports of undici.
+  `WebSocketStreamBinding.cpp` hands it the classes of the realm and a `setImmediate()` of its
+  own, because a test library can have its own on the global object at that moment, and the
+  module keeps the methods that it calls as they are when it loads. Two tests hold that: one
+  stores over the globals before the first read, and one over the methods after it.
+- A stream has a `WebSocket` to itself. `createWebSocketForStream()` makes it, in the new
+  `src/runtime/webcore/websocket/for_stream.rs`: a socket as `new WebSocket()` makes one, so the
+  check of the 101 response, the timeout of the closing handshake, permessage-deflate, TLS and
+  the proxy routes are the native ones. Its messages are `ArrayBuffer`s, and the module hears its
+  `open`, `message`, `error` and `close` events. `validateForStream()` in the same file is the
+  check of the URL and the subprotocols, which runs before the signal is looked at.
+- The one thing that a `WebSocket` could not say is "the bytes have left". Only
+  `Client::flush_send_queue` knows it, and it told `did_drain` only for the `ws` module
+  (`if self.options.ws_mode`). `ConnectedOptions` has a new field for that, `reports_to_handlers`,
+  which the `ws` module and a stream set when the socket is made. Three places read it where they
+  read `ws_mode`: the drain, the report of the peer's Close frame, and the hook of the
+  `undici:websocket:*` channels. For the `ws` module nothing changes.
+- `sendForStream()` sends one chunk and says whether the transport took all of it. If a part is
+  left in the queue, it sets a bit of the socket (`Flags::AWAITS_DRAIN`), and the module keeps the
+  promise of the write. `did_drain` takes the bit before it enters the VM, so the `drain` handler
+  runs once for a write that waited and never else: a `pause()` and `resume()` of the read half
+  makes two writable events, and neither calls into script.
+- `handlers.conclude` is the peer's Close frame. The module ends the readable stream there and
+  errors the writable one. For a write that waits it reads `bufferedAmount`: native code has
+  flushed the send queue on its way to the handler, and says nothing of that to `drain`. If the
+  queue is empty, the write is fulfilled. If it is not, the close is marked as not clean, and the
+  write is rejected where the `close` event comes, behind `closed`.
+- The two names are two rows of the static table of the global object, as the names of
+  `scheduler` are: no cell for each realm, and a getter that loads the module at the first read.
+  A store replaces the row with a value. `bun test --isolate=modules` has the two classes in its
+  snapshot of the globals, so what one file does to them is undone for the next.
+
+The tests of the web platform run as they are. `test/js/web/websocket/wpt` has seven of the nine
+files of `websockets/stream/tentative`, byte for byte, at web-platform-tests/wpt@5370066e7af, with
+the two scripts that they include. `pywebsocket.ts` there stands in for the seven Python handlers
+that the files connect to, and the driver runs each file for its `?default` and `?wss` variants:
+105 subtests, each one test of `bun:test`, so a rejection that nothing handles fails its subtest.
+The two files that are left out measure time: 8 MiB or 16 MiB has to take two seconds to pass a
+connection, which code that is right fails where the system lets the buffers of a socket grow.
+The cases for backpressure in `websocket-stream.test.ts` wait for what the peer says.
+
+The draft, Chrome and Bun. An earlier text of this commit said "where the draft and Chromium
+differ, this follows Chromium". That was false. `UPSTREAM.md` in that directory has a table of
+thirteen cases where Bun and Chrome 153.0.8010.52 answer differently, with the test that holds
+Bun's side of each, and `chrome-differences.mjs` beside it prints the lines of the table from
+Bun and from a page of headless Chrome. In short:
+
+- Bun has the draft's side where Chrome has another: `opened` and `closed` are rejected with the
+  reason of the signal (Chrome: an `AbortError` of its own), the URL and the protocols are
+  checked before the signal (Chrome: not at all when it has aborted), and a binary message is a
+  `Uint8Array` (Chrome stable: an `ArrayBuffer`). A close code of 70000 is a `TypeError`
+  (Chrome: an `InvalidAccessError`).
+- Bun has the side of Chrome and of the tests where the draft has another: `readable` ends and
+  `writable` is errored where the Close frame of the server comes, and a message that is in the
+  send queue then makes the close not clean.
+- Bun has a side of its own in four places. Messages that nobody has read can be read after the
+  connection has ended, where Chrome drops them and the draft drops them after a lost
+  connection. A signal that is no `AbortSignal` but has its members is taken. And as
+  `new WebSocket()` does here: `["chat", "CHAT"]` is a duplicate, a Close frame with a code that
+  the protocol does not have fails the connection, and a frame behind a Close frame is not read.
+- Two rows are not as they should be, and are left for now. `structuredClone()` of a
+  `WebSocketError` gives a `DOMException` without `closeCode`, where the draft and Chrome throw a
+  `DataCloneError`: to refuse it needs a native mark that `Scheduler` and `LockManager` lack too.
+  And the two names are accessors on the global object until a program stores over one, where
+  WebIDL has data properties: the four rows of `scheduler` are the same, and one change should
+  turn all six.
+
+Upstream. oven-sh/bun#50858, which is open and on hold, gives the undici module two exports of
+these names that throw when they are used. Its author gave the reason: real classes by the way of
+undici's web layer cost about 100 KB, which does not fit under the size check of that pull
+request. This commit goes the other way, over Bun's own client, and costs 40 KB (below). The day
+that pull request merges, the rebase stops in `src/js/thirdparty/undici.ts` and in
+`src/codegen/builtins/data/module-exports.txt`. The recipe:
+
+- In `undici.ts`, delete its two classes that throw, and put the two names into its table of
+  accessors in its own form: a getter that returns
+  `require("internal/websocket_stream").WebSocketStream`, the setter that goes with it, and the
+  same for `WebSocketError`.
+- In `module-exports.txt`, keep the two names once.
+- In its `test/js/first_party/undici/undici.test.ts`, take the two names out of "what is not
+  implemented can be imported, and throws when it is used": `new WebSocketStream("ws://a")` makes
+  a connection now.
+- In its `docs/runtime/module-resolution.mdx`, change the row that says that the two throw.
+
+A review of six designs chose this one before any code. The others:
+
+- No change. Both names stay undefined, and the exports of undici stay stubs.
+- The two classes in TypeScript over the public `WebSocket`, with no native line. A `WebSocket`
+  cannot say that its send queue is empty, so a write that waits would have to read
+  `bufferedAmount` on a timer. The review counted 827 timer callbacks a second for one write
+  that waits, and a timer that `bun --hot` cancels after a failed run without a word, so that the
+  write never settles.
+- The classes over the handler table of the `ws` module. It has the drain, and with it all of
+  `ws_mode`: the module would check the 101 response itself and run the two timeouts in script.
+- A `drain` event on every `WebSocket`. Every socket would enter the VM for each writable event,
+  or pay for a hook on its listeners, and an event that no standard has would ship for good.
+- A native class with a native source and sink. It costs a field in every `WebSocket` and four
+  more classes in every realm, and 1,150 to 1,500 lines of native code with no model in the
+  tree.
+
+A second review read the first text of the commit, and this is the second text. What it changed:
+
+- Three subtests of the platform left a rejection that nothing handled: the write that waited was
+  rejected where the Close frame came, a task before `closed`. It is rejected behind `closed`
+  now, as in Chromium, and the answer to the Close frame is no longer cut off by a `terminate()`,
+  which a server saw as 1006.
+- `writable.abort()` rejected the write that waited and then delivered its message. It drops the
+  connection now.
+- The socket stopped reading at the first message that nobody read, so one greeting stopped the
+  answers to pings: a `Bun.serve` with `idleTimeout: 8` dropped such a stream after 12 seconds.
+  The 64 KiB are for that. And 800 messages that nobody had read were gone after a reset, where
+  the docs said otherwise.
+- Sixty thousand writes ran in one turn, and a timer of 200 ms never fired between them.
+- The checks of the URL and of the subprotocols were a second copy in TypeScript, with about
+  twenty calls that a program could store over, and with the credentials of a URL in one message.
+  The native check is the only one now.
+- The options of Bun went to the lenient parser, behind the check of the signal.
+- The listener on a signal was added behind the socket and removed before the promises were
+  settled, so a signal that threw left a connection that nothing could close, or a promise that
+  stayed pending.
+- The handshake of a stream was missing from `undici:request:create`.
+- The types said that `closed` may have no `closeCode`, refused an `as const` list of protocols,
+  and had no `@experimental`. The hooks that print the two classes threw for the prototypes.
+
+What that review found and this commit leaves:
+
+- The two rows of the table above.
+- Where the signal has aborted, an option that only the native parser refuses (a header name, the
+  scheme of a proxy) is not looked at.
+- `util.inspect(WebSocketError.prototype)` throws, as `util.inspect(DOMException.prototype)` does
+  upstream. `console.log()` of it prints.
+- No test holds the `AWAITS_DRAIN` bit: without it the stream works, and the `drain` handler runs
+  for writable events that no write waits for. Only the count below holds it.
+- The `--trim` rows of the two names were never linked here: a debug build has no trim table.
+- The file of WebIDL for the two interfaces and a run of `idlharness.js`. The five modules of the
+  fork that finish a WebIDL interface by hand should share one finisher, in a commit of its own.
+- Under `bun test --environment=happy-dom`, `new WebSocketError("x") instanceof DOMException` is
+  false, because the `DOMException` of the global object is the library's then.
+
+Three readers then checked the second text, each with probes on the debug build: one the states
+of the module, one the tests, one every sentence of the docs and the types. They found no promise
+that is settled twice and none that stays pending, in about 4,600 runs of random operations over
+ws and wss. What they did find is in this commit:
+
+- A loop of writes behind `close()` or `cancel()` never gave the event loop a turn, so the Close
+  frame of the server was never read: 760,000 writes in 20 seconds, and no timer. Those writes
+  count towards the 1,024 now.
+- `tee()` lost the last message before a lost connection: the error came in the read that took
+  it, a microtask before `tee()` hands a chunk to its branches.
+- A `proxy` whose text is empty (`[]`, `new String("")`, `{ url: [] }`) connected without a
+  proxy.
+- Two subtests of `write.any.js` failed in half of the runs on a loaded machine, and always
+  where a send buffer may grow to 16 MiB: the stand-in read the 8 MiB of the test so fast that
+  the write was done before the client had read the Close frame. The stand-in has a receive
+  buffer of 64 KiB now. On Windows the three subtests that need such a write are `test.todo`.
+- Four tests could not fail: three counted the connections of a peer in the turn of the
+  constructor, when none can have come yet, and the proxy routes never asked whether the proxy
+  was used. One test for "the process ends when the connection has closed" had its server in the
+  same process, which keeps it alive.
+- Twelve sentences of the docs and the types, among them: 64 KiB is where Bun stops reading, and
+  up to 600 KiB can wait; `close()` also drops the writes that are queued behind the one in
+  flight; a code outside 0 to 65535 is a `TypeError`; the streams have the error of `closed`
+  only after a lost connection; the handshake is also on the `undici:client:*` channels.
+- `Source` and `Sink` inherited from `Object.prototype`, so a `type` that a program adds there
+  broke every stream. A signal that calls its listener where it is added kept the listener.
+
+And what they found that is left:
+
+- A stack overflow inside `readable.cancel()` leaves the flag of the module and the stream apart,
+  and the Close frame of the server then throws out of the module.
+- A `WebSocketError` that nothing catches is printed in 39 lines, with its private fields and the
+  25 constants of a `DOMException`, and without its `cause`. That is how Bun prints an error of a
+  class that extends `DOMException`.
+- Under `exactOptionalPropertyTypes`, `headers: undefined`, `tls: undefined` and
+  `proxy: undefined` are errors of the type, because the three types are those of
+  `new WebSocket()`.
+
+What it costs. The release builds are of this commit and of the commit before it, linux-x64,
+both made here. The counts are of debug builds.
+
+- The release binary grows by 40,960 bytes, from 161,060,744 to 161,101,704. `size` counts
+  40,187 bytes more of text and no byte more of data or bss. Of that, the bundled text of the
+  module is 19,939 bytes, and the native functions that are new are 7,032 bytes in 15 symbols
+  (`nm -S`): the binding that hands the module its classes (2,092), the three functions of the
+  bindgen with their thunks (4,675), the closure of the check (83), and the two getters and two
+  setters of the names (182). The rest is tables.
+- A program that uses `new WebSocket()` or the `ws` module pays nothing for a message or a send:
+  no line changes in `send_frame`, `encode`, `write`, `enqueue_encoded_bytes`, `dispatch_data`,
+  `did_receive_text` or `did_receive_frame`. `flush_send_queue`, which runs when a socket with a
+  full send queue can be written again, reads `reports_to_handlers` where it read `ws_mode`: one
+  byte as before. A drain report of the `ws` module tests one byte more.
+- Counted with breakpoints of gdb, on the first text of this commit, whose native half the second
+  text changes only where a stream is made. A plain `WebSocket` with 20 `pause()` and `resume()`
+  pairs, 200 small sends and one send of 16 MiB: `flush_send_queue` runs 24 times, and
+  `did_drain` is never called. A stream whose reader takes 51 messages, one for each turn of the
+  loop, and writes 51 small ones: `did_drain` is called twice and calls no script. A stream with
+  one write of 16 MiB to a peer that reads late and 1,000 small writes: the `drain` handler runs
+  once. While that write waits, the heap has no `Timeout` object.
+- No struct grows. `ConnectedOptions` stays at 16 bytes, which a `const` assertion holds, the new
+  bit is the seventh of the flags byte of a `WebSocket`, and `WebSocket` and `Client` get no
+  field.
+- A realm has no new cell before a program reads one of the names: 44 `CustomGetterSetter` cells
+  on the main thread and 42 in a Worker, before and after.
+- Internal modules that a program evaluates, before and after: 43 for an echo over
+  `new WebSocket()`, 44 for one over `require("ws")`, 46 for `require("undici")` and for
+  `import { fetch } from "undici"`. `bun test --isolate=modules` evaluates 72 where it evaluated
+  71, because its snapshot of the globals holds the two classes.
+- A stream pays for what it is built on: a message is a `MessageEvent` and, if it is binary, an
+  `ArrayBuffer` and a `Uint8Array`. A write that waits is one promise. One write in 1,024 is a
+  promise and an immediate.
+- The files of upstream that the native half touches, six of the WebSocket and two of the global
+  object, get 86 lines and lose 10. `for_stream.rs` is new, with 100 lines, and the module has
+  764 lines.
+
+What it is not:
+
+- Not a stream that is exact to the message. What one read of the network holds is enqueued past
+  the mark of the queue.
+- Not a way to see the end of a connection behind more than 64 KiB that nobody reads.
+- No `ping()`, no `binaryType`, no `bufferedAmount`: a stream has none of them in the draft.
+- Little backpressure of writes on Windows, and none that was tested. See above.
+- Not a server. `Bun.serve` has `ws.send()` with its return value and the `drain` handler.
+
+The rebase of the day, onto 10 commits of upstream (oven-sh/bun@2af5bdfce96), which change 101
+files. oven-sh/bun#50984 repairs three more copies of `Bun.write()`, and with oven-sh/bun#51152
+`fetch(request)` is rejected with the reason of its signal also after a garbage collection.
+
+- Nothing was dropped. The stack has 104 patches with this one.
+- 3 of the 103 patches had conflicts, and all were ported by hand. `append: true` sits on
+  upstream's new way to open the destination of a copy, which looks again whether the
+  destination is the source once a directory was made: both opens of it have the flags of an
+  append. Upstream also refuses a FIFO as a source before the destination is truncated. An
+  append truncates nothing and copies every source with its loop, so that check is for the
+  other copies. The transpiler cache is at version 72: two of upstream, then the one of
+  `import.meta.hot`. And one second text of `src/js/ahead-of-time`, that of `node:net`, has the
+  hash of its first text again, which `scheduler` changes.
+- One patch merged without a conflict and did not compile. `integrity` of `fetch()` read the
+  reason of a signal as upstream's `AbortReason`, which is gone: `reason_if_aborted()` gives the
+  value now. The fix is in its patch.
+- Two patches had an error of `cargo clippy` each, which the Rust lints of upstream refuse, and
+  which hid every crate above them from the lint: a `&u8` parameter in the `coerce()` of
+  `Bun.semver`, and two arguments of `cookies.setSigned()` that are copies because script runs
+  while they are held. Each fix is in its patch. `cargo clippy` passes for the workspace now.
+- `cargo mordant` names nothing in the files of this commit. It counts 141 findings above
+  upstream's baseline in 57 files of the older patches, after upstream changed how the baseline
+  counts (oven-sh/bun#50560, oven-sh/bun#50581). They were not worked on today.
+- The test files of the patches that share a file with today's 10 commits ran on a debug build
+  of the rebased stack: 2,610 tests in 22 files pass, `bun-write.test.js` and the tests of
+  `integrity`, `import.meta.hot` and `scheduler` among them. The other test files of the stack
+  did not run today.
+- GitHub Actions is still off for the fork: a dispatch answers "Actions has been disabled for
+  this repository", and no push since 2026-12-10 has a run. The source lints (269) pass with the
+  released Bun, which is how their workflow runs them, and the types test (32) passes with
+  `AOT_ENGINE_DIRECTORY` set.
+
+With this commit: the 109 tests of `websocket-stream.test.ts` and the 105 subtests of the platform
+pass on the debug build, and all of them fail on the released 1.4.2. A build of the first text of
+this commit failed six subtests of the platform and a test for each change that the second review
+asked for, 23 in all. With a busy loop on their processor, the file of the platform passes five
+times in a row and the other file twice. The tests of the file: a write that waits on ws, on wss
+and on the three proxy routes, `pipeTo()`, the Close frame of a server, `abort()` and `close()`
+behind such a write, a reader that stops, both at once, the messages before a lost connection, the
+options, the signal, the rule for unhandled rejections, a program that has stored over the
+globals, a Worker, a ShadowRealm, undici and `node:diagnostics_channel`. The 58 test files of
+`test/js/web/websocket`, `test/js/first_party/ws` and `test/js/first_party/undici` pass (4,238
+tests), but for one test of `websocket.test.js` that collects garbage thirty times and reaches the
+five seconds of a test when 58 files run in one process: it passes alone. `isolation.test.ts`
+(235) passes, and its new test fails without the two classes in the snapshot.
+`module-graph-callbacks.test.ts` has a row for a stream: its callbacks run in the
+`Bun.ModuleGraph` that made it. The other suites that use the testharness shim pass (1,425 tests
+in 8 files). Six files of `test/aot/builtins` that hold the tables of built-ins pass, with more
+than the five seconds of a test for some, because the AOT compiler is slow on a debug build.
+
+Files: `src/js/internal/websocket_stream.ts` (new),
+`src/runtime/webcore/websocket/for_stream.rs` (new),
+`src/jsc/bindings/WebSocketStreamBinding.cpp` and `.h` (new),
+`src/runtime/webcore/WebSocket.bind.ts`, `src/runtime/webcore/WebSocket.rs`,
+`src/runtime/webcore/websocket/websocket_client.rs`, `events.rs`, `diagnostics.rs` and
+`for_ws.rs` there, `src/jsc/bindings/ZigGlobalObject.cpp`, `ZigGlobalObject.lut.txt`,
+`src/js/thirdparty/undici.ts`, `src/js/internal/test/globals.ts`, four files of
+`src/codegen/builtins/host`, `src/codegen/builtins/data/module-exports.txt`,
+`packages/bun-types/bun.d.ts`, `packages/bun-types/globals.d.ts`,
+`docs/runtime/http/websockets.mdx`, `docs/runtime/web-apis.mdx`, `docs/runtime/globals.mdx`,
+`test/js/web/websocket/websocket-stream.test.ts` (new), `test/js/web/websocket/wpt` (new: nine
+vendored files, `websocketstream-wpt.test.ts`, `pywebsocket.ts`, `UPSTREAM.md`,
+`chrome-differences.mjs`), `test/js/third_party/wpt-testharness-shim.ts`,
+`test/cli/test/isolation.test.ts`, `test/js/bun/module-graph/module-graph-callbacks.test.ts`,
+`test/integration/bun-types/fixture/globals.ts`,
+`test/integration/bun-types/bun-types.test.ts`,
+`test/js/first_party/undici/undici-primordials.test.ts`, three lists of names in `test/aot`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

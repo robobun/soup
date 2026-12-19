@@ -95,6 +95,8 @@
   URLPattern                      Bun::Bindgen::Generated::URLPattern::getURLPatternConstructor PropertyCallback
   URLSearchParams                 Bun::Bindgen::Generated::DOMURL::getURLSearchParamsConstructor DontEnum|PropertyCallback
   WebSocket                       Bun::Bindgen::Generated::WebSocket::getWebSocketConstructor PropertyCallback
+  WebSocketError                  webSocketErrorConstructor                            DontEnum|CustomAccessor
+  WebSocketStream                 webSocketStreamConstructor                           DontEnum|CustomAccessor
   Worker                          Bun::Bindgen::Generated::Worker::getWorkerConstructor PropertyCallback
   WritableStream                  WritableStreamConstructorCallback                    DontEnum|PropertyCallback
   WritableStreamDefaultController WritableStreamDefaultControllerConstructorCallback   DontEnum|PropertyCallback

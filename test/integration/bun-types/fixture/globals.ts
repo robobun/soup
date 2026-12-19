@@ -434,6 +434,57 @@ clearTimeout(1);
 setImmediate(() => {});
 clearImmediate(1);
 
+// WebSocketStream
+{
+  const stream = new WebSocketStream("wss://localhost:3000/feed", {
+    protocols: ["v1", "v2"],
+    signal: AbortSignal.timeout(1000),
+    headers: { Authorization: "Bearer token" },
+    tls: { rejectUnauthorized: false },
+    proxy: "http://localhost:8080",
+  });
+  new WebSocketStream(new URL("ws://localhost:3000/feed"));
+  expectType<string>(stream.url);
+  const { readable, writable, protocol, extensions } = await stream.opened;
+  expectType<ReadableStream<string | Uint8Array<ArrayBuffer>>>(readable);
+  expectType<string>(protocol);
+  expectType<string>(extensions);
+  const writer = writable.getWriter();
+  await writer.write("text");
+  await writer.write(new Uint8Array(4));
+  await writer.write(new ArrayBuffer(4));
+  // @ts-expect-error a chunk is a string or a buffer
+  await writer.write(1);
+  for await (const message of readable) {
+    expectType<string | Uint8Array<ArrayBuffer>>(message);
+  }
+  stream.close();
+  stream.close({ closeCode: 4000, reason: "done" });
+  const closed = await stream.closed;
+  expectType<number>(closed.closeCode);
+  expectType<string>(closed.reason);
+  // @ts-expect-error a getter without a setter
+  stream.url = "ws://localhost/";
+  // @ts-expect-error protocols is a list
+  new WebSocketStream("ws://localhost:3000", { protocols: "v1" });
+  new WebSocketStream("ws://localhost:3000", { protocols: ["v1", "v2"] as const, perMessageDeflate: false });
+  new WebSocketStream("ws://localhost:3000", { protocols: undefined, signal: undefined, perMessageDeflate: undefined });
+  // @ts-expect-error it is a boolean
+  new WebSocketStream("ws://localhost:3000", { perMessageDeflate: {} });
+  stream.close({ closeCode: undefined, reason: undefined });
+
+  const error = new WebSocketError("done", { closeCode: 4000, reason: "no more" });
+  expectAssignable<DOMException>(error);
+  expectType<number | null>(error.closeCode);
+  expectType<string>(error.reason);
+  expectType<string>(new WebSocketError().name);
+  await readable.cancel(error);
+  // @ts-expect-error WebSocketStream is not any
+  WebSocketStream satisfies number;
+  // @ts-expect-error WebSocketError is not any
+  WebSocketError satisfies number;
+}
+
 const err = new Error("test");
 err.cause = "asdf";
 err.cause = new Error("asdf");

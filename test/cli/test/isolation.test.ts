@@ -2053,6 +2053,44 @@ describe.concurrent("bun test --isolate=modules", () => {
     ]);
   });
 
+  // The two names are getters that load a module too: the snapshot walks the two classes.
+  test("what a file did to WebSocketStream and WebSocketError is undone", async () => {
+    const state = `JSON.stringify([
+      WebSocketStream.prototype.close.name, "added" in WebSocketStream.prototype, "extra" in WebSocketStream,
+      typeof Object.getOwnPropertyDescriptor(WebSocketError.prototype, "closeCode")?.get, "added" in WebSocketError,
+      new WebSocketError("message", { reason: "a reason" }).closeCode,
+      ["WebSocketStream", "WebSocketError"].map(name => {
+        const { get, set, value, ...flags } = Object.getOwnPropertyDescriptor(globalThis, name) ?? {};
+        return [typeof get, typeof set, typeof value, flags];
+      }),
+    ])`;
+    const change = [
+      `WebSocketStream.prototype.close = function fakeClose() {}; WebSocketStream.prototype.added = 1; WebSocketStream.extra = 1;
+       delete WebSocketError.prototype.closeCode; WebSocketError.added = 1;`,
+      // A store turns the getter into a value, and a delete takes the name away. The next file has both names as getters again.
+      `globalThis.WebSocketStream = "stored"; delete globalThis.WebSocketError;`,
+      `delete globalThis.WebSocketStream; globalThis.WebSocketError = class Mine {};`,
+      ``,
+    ];
+    const files = Object.fromEntries(
+      change.map((code, i) => [`${i}.test.js`, `test("${i}", () => { console.log(${state}); ${code} });`]),
+    );
+    const lines = (await passes(files, change.length)).split("\n").filter(line => line.startsWith("["));
+    expect(lines).toEqual(Array(change.length).fill(lines[0]));
+    expect(JSON.parse(lines[0])).toEqual([
+      "close",
+      false,
+      false,
+      "function",
+      false,
+      1000,
+      [
+        ["function", "function", "undefined", { enumerable: false, configurable: true }],
+        ["function", "function", "undefined", { enumerable: false, configurable: true }],
+      ],
+    ]);
+  });
+
   // If this fails, load the module before the snapshot in src/js/internal/test/globals.ts.
   test("no other builtin module patches a global class when it loads", async () => {
     const files = {

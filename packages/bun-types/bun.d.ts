@@ -7632,6 +7632,155 @@ declare module "bun" {
     WebSocketOptionsProxy &
     WebSocketOptionsCompression;
 
+  /**
+   * The options of `new WebSocketStream()`.
+   *
+   * `protocols` and `signal` are the options that browsers have. `headers`,
+   * `tls`, `proxy` and `perMessageDeflate` are Bun-specific. They mean what
+   * they mean in `new WebSocket(url, options)`, but a value of the wrong type
+   * throws a `TypeError`, and a `proxy` that names no proxy throws too.
+   *
+   * @experimental
+   */
+  type WebSocketStreamOptions = {
+    /**
+     * The subprotocols to offer to the server. `protocol` of
+     * {@link WebSocketOpenInfo} is the one that the server selected.
+     */
+    protocols?: readonly string[] | undefined;
+    /**
+     * Aborts the opening handshake. `opened` and `closed` are then rejected
+     * with the reason of the signal. Once the connection is open, the signal
+     * does nothing.
+     */
+    signal?: AbortSignal | undefined;
+    /**
+     * Pass `false` to not offer the `permessage-deflate` extension to the
+     * server. `undefined` is `true` here. In `new WebSocket()` a member that
+     * is `undefined` is `false`.
+     *
+     * @default true
+     */
+    perMessageDeflate?: boolean | undefined;
+  } & WebSocketOptionsHeaders &
+    WebSocketOptionsTLS &
+    WebSocketOptionsProxy;
+
+  /**
+   * What the `opened` promise of a {@link WebSocketStream} is fulfilled with.
+   *
+   * @experimental
+   */
+  interface WebSocketOpenInfo {
+    /**
+     * The messages from the server, one chunk for each message: a string for
+     * a text message, and a `Uint8Array` for a binary message.
+     *
+     * While about 64 KiB of messages wait in the stream, Bun stops reading
+     * from the connection, and in time the server cannot send more.
+     *
+     * `readable.cancel(reason)` closes the connection. If `reason` is a
+     * {@link WebSocketError}, its `closeCode` and `reason` are sent to the
+     * server.
+     */
+    readable: ReadableStream<string | Uint8Array<ArrayBuffer>>;
+    /**
+     * Every chunk is sent as one message: an `ArrayBuffer` or a view of one
+     * as a binary message, and everything else as a text message. A
+     * `SharedArrayBuffer`, a resizable `ArrayBuffer` and a view of one are
+     * refused: the write is rejected with a `TypeError`, and the stream
+     * fails.
+     *
+     * The promise of a write is fulfilled when the message has left Bun's
+     * send queue. So `await writer.write(chunk)`, or `pipeTo()`, sends no
+     * faster than the server reads.
+     *
+     * `writable.close()` closes the connection once the queued messages are
+     * sent. `writable.abort(reason)` closes it like `readable.cancel(reason)`.
+     * If a write waits for the server to read, `abort()` drops the connection
+     * instead, and `closed` is rejected with `closeCode` 1006.
+     */
+    writable: WritableStream<string | BufferSource>;
+    /** The extensions that the server selected, for example `"permessage-deflate"`. */
+    extensions: string;
+    /** The subprotocol that the server selected, or `""`. */
+    protocol: string;
+  }
+
+  /**
+   * A close code and a reason: what `close()` of a {@link WebSocketStream}
+   * and `new WebSocketError()` take.
+   *
+   * @experimental
+   */
+  interface WebSocketCloseInfo {
+    /**
+     * `1000`, or a number from `3000` to `4999`. With a `reason` and no code,
+     * `1000` is sent.
+     */
+    closeCode?: number | undefined;
+    /** At most 123 bytes of UTF-8. */
+    reason?: string | undefined;
+  }
+
+  /**
+   * A WebSocket client whose messages are read and written as streams, so a
+   * slow reader slows the sender down, on both sides of the connection.
+   *
+   * It follows a draft for the WebSockets standard that can still change.
+   *
+   * @experimental
+   */
+  interface BunWebSocketStream {
+    /** The URL of the connection. An `http:` or `https:` URL is a `ws:` or `wss:` URL here. */
+    readonly url: string;
+    /**
+     * Fulfilled with the two streams when the connection is open. Rejected
+     * with a {@link WebSocketError} if the connection fails, and with the
+     * reason of `signal` if that aborts the handshake.
+     */
+    readonly opened: Promise<WebSocketOpenInfo>;
+    /**
+     * Fulfilled with the code and the reason of the server when the
+     * connection has closed cleanly. The code is `1005` if the Close frame
+     * of the server had none. Rejected with a {@link WebSocketError}
+     * otherwise, or with the reason of `signal` if that aborted the
+     * handshake.
+     *
+     * A program that never reads this property gets no unhandled rejection
+     * from it.
+     */
+    readonly closed: Promise<{ closeCode: number; reason: string }>;
+    /**
+     * Starts the closing handshake, or fails a connection that is not open
+     * yet. Does nothing if the connection is closing or closed.
+     *
+     * @throws a `DOMException` named `InvalidAccessError` for a `closeCode`
+     * other than `1000` and `3000` to `4999`, one named `SyntaxError` for a
+     * `reason` of more than 123 bytes, and a `TypeError` for a `closeCode`
+     * that is not a number from 0 to 65535
+     */
+    close(closeInfo?: WebSocketCloseInfo): void;
+  }
+
+  /**
+   * What the `closed` promise and the streams of a {@link WebSocketStream}
+   * are rejected with when the connection does not close cleanly. Pass one
+   * to `readable.cancel()` or `writable.abort()` to close the connection
+   * with a code and a reason.
+   *
+   * @experimental
+   */
+  interface BunWebSocketError extends DOMException {
+    /**
+     * The close code. `null` if there is none. An error from a connection
+     * can have a code that a program cannot send, such as `1006` for a
+     * connection that was lost.
+     */
+    readonly closeCode: number | null;
+    readonly reason: string;
+  }
+
   interface WebSocketEventMap {
     close: CloseEvent;
     error: ErrorEvent;

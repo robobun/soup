@@ -258,10 +258,10 @@ const eventHandlerAttributeKeptIn = (cell: string, eventTarget: b.TableType) => 
 const receiver = b.operand("this");
 const globalObject = b.builtin("globalThis");
 
-// ZigGlobalObject.lut.txt: five CustomAccessor rows of one module of the library (src/js/internal/scheduler.ts). The getter loads it at the first read and answers what it holds under the name.
+// ZigGlobalObject.lut.txt: the CustomAccessor rows of two modules of the library, five of src/js/internal/scheduler.ts and two of src/js/internal/websocket_stream.ts. The getter loads the module at the first read and answers what it holds under the name.
 // The setter defines a data property of that name on the object that it is called on, as setProcessPpid does: what a program stores there is what a read answers from then on.
 // Called on undefined, null or another primitive it defines nothing. WebIDL would have undefined and null stand for the global object, and no row can say that: a definition stands under the operand that gets it.
-const loadedWithScheduler = (name: string) =>
+const loadedWithLibraryModule = (name: string) =>
   ({
     this: b.any,
     getter: b.any,
@@ -2008,8 +2008,9 @@ export default b.declarations(
   b.static("FileReader", b.property(b.any)),
   b.static("ProgressEvent", b.property(b.any)),
   ...["scheduler", "Scheduler", "TaskController", "TaskPriorityChangeEvent", "TaskSignal"].flatMap(name =>
-    b.static(name, loadedWithScheduler(name)),
+    b.static(name, loadedWithLibraryModule(name)),
   ),
+  ...["WebSocketError", "WebSocketStream"].flatMap(name => b.static(name, loadedWithLibraryModule(name))),
   b.fn("addEventListener", [
     listenerRegistration(globalObject, eventsOfGlobalObjectWithoutRejections),
     listenerRegistration(globalObject),

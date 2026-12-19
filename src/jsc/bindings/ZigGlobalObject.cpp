@@ -2068,7 +2068,7 @@ JSC_DEFINE_CUSTOM_GETTER(taskPriorityChangeEventConstructor, (JSGlobalObject * l
 
 // [Replaceable]: a store defines a data property on the receiver and loads nothing. On this global object it keeps the row's enumerability.
 // A receiver that is no object gets nothing: the rows in globals.builtins.ts declare a definition on `this` alone. A bare call hands over the scope that holds its callee, and toThis() answers undefined for a scope. `scheduler = x` hands over this global object, a scope too.
-static bool replaceSchedulerGlobal(JSGlobalObject* lexicalGlobalObject, EncodedJSValue encodedThis, EncodedJSValue encodedValue, PropertyName propertyName, unsigned attributesOnGlobalObject)
+static bool replaceLibraryGlobal(JSGlobalObject* lexicalGlobalObject, EncodedJSValue encodedThis, EncodedJSValue encodedValue, PropertyName propertyName, unsigned attributesOnGlobalObject)
 {
     JSValue thisValue = JSValue::decode(encodedThis);
     JSObject* receiver = thisValue == lexicalGlobalObject ? lexicalGlobalObject : thisValue.toThis(lexicalGlobalObject, ECMAMode::strict()).getObject();
@@ -2083,27 +2083,50 @@ static bool replaceSchedulerGlobal(JSGlobalObject* lexicalGlobalObject, EncodedJ
 
 JSC_DEFINE_CUSTOM_SETTER(setSchedulerGlobal, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
 {
-    return replaceSchedulerGlobal(lexicalGlobalObject, thisValue, value, propertyName, 0);
+    return replaceLibraryGlobal(lexicalGlobalObject, thisValue, value, propertyName, 0);
 }
 
 JSC_DEFINE_CUSTOM_SETTER(setSchedulerConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
 {
-    return replaceSchedulerGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
+    return replaceLibraryGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
 }
 
 JSC_DEFINE_CUSTOM_SETTER(setTaskControllerConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
 {
-    return replaceSchedulerGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
+    return replaceLibraryGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
 }
 
 JSC_DEFINE_CUSTOM_SETTER(setTaskSignalConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
 {
-    return replaceSchedulerGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
+    return replaceLibraryGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
 }
 
 JSC_DEFINE_CUSTOM_SETTER(setTaskPriorityChangeEventConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
 {
-    return replaceSchedulerGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
+    return replaceLibraryGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
+}
+
+// Two more CustomAccessor rows, for the classes of src/js/internal/websocket_stream.ts.
+JSC_DEFINE_CUSTOM_GETTER(webSocketStreamConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue, PropertyName))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return JSValue::encode(BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalWebsocketStream, "WebSocketStream", "WebSocketStream"_s));
+}
+
+JSC_DEFINE_CUSTOM_GETTER(webSocketErrorConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue, PropertyName))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return JSValue::encode(BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalWebsocketStream, "WebSocketError", "WebSocketError"_s));
+}
+
+JSC_DEFINE_CUSTOM_SETTER(setWebSocketStreamConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
+{
+    return replaceLibraryGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
+}
+
+JSC_DEFINE_CUSTOM_SETTER(setWebSocketErrorConstructor, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName propertyName))
+{
+    return replaceLibraryGlobal(lexicalGlobalObject, thisValue, value, propertyName, PropertyAttribute::DontEnum | 0);
 }
 
 // `localStorage` is a property of the global object only when `--localstorage-file` names the

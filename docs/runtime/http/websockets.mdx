@@ -508,6 +508,90 @@ file.once("drain", () => {
 });
 ```
 
+### `WebSocketStream`
+
+[`WebSocketStream`](https://developer.mozilla.org/en-US/docs/Web/API/WebSocketStream) is a WebSocket client with promises and [streams](/runtime/streams) in place of events. The streams apply backpressure in both directions, so you don't call `pause()` or read `bufferedAmount` yourself.
+
+<Note>
+  `WebSocketStream` is **experimental**. It follows a [draft](https://github.com/whatwg/websockets/pull/48) for the
+  WebSockets standard, which can still change. Chrome has the class too, and [differs in some
+  details](#differences-from-chrome).
+</Note>
+
+```ts
+const stream = new WebSocketStream("wss://example.com/feed");
+const { readable, writable, protocol, extensions } = await stream.opened;
+
+const writer = writable.getWriter();
+await writer.write("subscribe"); // a string is a text message
+await writer.write(new Uint8Array([1, 2, 3])); // an ArrayBuffer or a view is a binary message
+
+for await (const message of readable) {
+  // a string for a text message, a Uint8Array for a binary message
+  console.log(message);
+}
+
+const { closeCode, reason } = await stream.closed;
+```
+
+- **`opened`** is fulfilled with `readable`, `writable`, `protocol` and `extensions` when the connection is open. It is rejected with a `WebSocketError` if the connection fails.
+- **`readable`** has one chunk for each message. When about 64 KiB of messages wait unread, Bun stops reading from the connection, so a server that sends faster than you read has to wait. What Bun has already read still arrives: up to about 600 KiB can wait, or one message of any size.
+- **`writable`** sends one message for each chunk. The promise of `write()` is fulfilled when the message has left Bun's send queue. With `await writer.write(chunk)`, `await writer.ready` or `source.pipeTo(writable)`, you send no faster than the server reads.
+- **`closed`** is fulfilled with `{ closeCode, reason }` from the server's Close frame when the connection has closed cleanly. Otherwise it is rejected with a `WebSocketError`, for example with `closeCode: 1006` for a connection that was lost. The streams of a connection that was lost fail with the same error.
+
+To close the connection, call `stream.close()`, close the writable stream, or cancel the readable stream:
+
+```ts
+stream.close({ closeCode: 4000, reason: "done" });
+
+await writer.close(); // sends what is queued, then closes; fulfilled when the connection has closed
+
+// A WebSocketError carries a close code and a reason to cancel() and abort()
+await readable.cancel(new WebSocketError("done", { closeCode: 4000, reason: "done" }));
+```
+
+A close code that you send is `1000` or a number from `3000` to `4999`, and a reason is at most 123 bytes of UTF-8. `close()` and `new WebSocketError()` throw a `DOMException` for another code and for a longer reason. For a code that is not a number from 0 to 65535 they throw a `TypeError`.
+
+The second argument takes `protocols` (an array of subprotocols) and `signal` (an `AbortSignal` that aborts the handshake, and does nothing once the connection is open). In Bun, it also takes the `headers`, `tls`, `proxy` and `perMessageDeflate` options of [`new WebSocket()`](#connect-to-a-websocket-server). _These four do not work in browsers._ The constructor throws for a value that it can't use, such as `tls: true` or a `proxy` object without a `url`. `new WebSocket()` ignores some of these. `perMessageDeflate` is `true` or `false`, and `undefined` means `true`.
+
+```ts
+const stream = new WebSocketStream("wss://example.com/feed", {
+  protocols: ["v2"],
+  signal: AbortSignal.timeout(5_000), // give up if the connection isn't open in 5 seconds
+  headers: { Authorization: "Bearer token" },
+});
+```
+
+Keep these in mind:
+
+- **Read the stream, or cancel it.** While 64 KiB or more of messages wait in `readable`, Bun doesn't read from the connection. Like a `WebSocket` that is paused, it then doesn't reply to pings, and it doesn't see the server's Close frame or a lost connection until you read.
+- **Messages that you have not read outlive the connection.** When the connection ends, you can still read the messages that arrived before. After them the stream ends, or, if the connection was lost, the next read is rejected with the `WebSocketError`. Messages that arrive after you close the connection are dropped.
+- **A write that waits makes a close unclean.** When the server's Close frame comes, `readable` ends and `writable` fails with an `InvalidStateError`. If a message is still in the send queue then, the close is not clean. Bun sends the rest of the message and then its own Close frame. When the connection has closed, `closed` is rejected with a `WebSocketError` that has the server's code and reason, and after it the write is rejected with the `InvalidStateError`.
+- **`stream.close()` doesn't wait for writes.** Only the message that is being sent goes out before the Close frame. A write that is still queued behind it when you call `stream.close()` is fulfilled, and nothing is sent for it. The same goes for a `write()` after `stream.close()`. To send everything first, use `await writer.close()`.
+- **`writable.abort()` drops a connection whose write waits.** The write is rejected with the abort reason, the rest of its message isn't sent, and `closed` is rejected with `closeCode: 1006`. When no write waits, `abort()` closes the connection like `cancel()`.
+- **A loop of writes lets other work run.** Most writes are fulfilled at once. Every 1,024th write in a row is fulfilled in a later turn of the event loop, so timers and I/O get their turn.
+- **Unhandled rejections.** If you never read `stream.opened` or `stream.closed`, its rejection isn't reported as unhandled. So `await stream.opened` in a `try` block is enough to handle a failed connection. A promise that you read before it is rejected behaves like any other promise.
+- A `WebSocketError` from a failed connection has the underlying error as its `cause`, for example one with `code: "ECONNREFUSED"`.
+- `node:diagnostics_channel` publishes the handshake on the `undici:client:*` and `undici:request:*` channels, and nothing on the `undici:websocket:*` channels.
+- Write backpressure isn't tested on Windows. There, the system accepts a write of any size while the socket is writable, so a write seldom waits.
+
+#### Differences from Chrome
+
+Where the draft and Chrome differ, Bun follows the draft:
+
+- A binary message is a `Uint8Array`. In Chrome it is an `ArrayBuffer`.
+- When `signal` aborts the handshake, `opened` and `closed` are rejected with the signal's reason, for example a `TimeoutError` for `AbortSignal.timeout()`. Chrome rejects them with an `AbortError` of its own.
+- After a clean close, messages that you have not read can still be read. Chrome keeps at most one of them.
+- A close code that is not a number from 0 to 65535 is a `TypeError`. In Chrome it is an `InvalidAccessError`.
+
+After a lost connection, Bun also lets you read the messages that you have not read, before the error. The draft and Chrome drop them.
+
+And as `new WebSocket()` does in Bun:
+
+- Two subprotocols that differ only in case, such as `"chat"` and `"CHAT"`, are duplicates, and the constructor throws.
+- A Close frame from the server with a code that the protocol doesn't allow, such as `999`, fails the connection with `closeCode: 1006`.
+- The close is clean when both Close frames were exchanged, whatever arrives after the server's Close frame.
+
 ---
 
 ## Reference

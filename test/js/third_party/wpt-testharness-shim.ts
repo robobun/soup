@@ -4,7 +4,8 @@
 //
 //   test / promise_test / async_test
 //   assert_{equals,not_equals,true,false,array_equals,object_equals,
-//           unreached,throws_js,throws_exactly,throws_dom,greater_than}
+//           unreached,throws_js,throws_exactly,throws_dom,greater_than,
+//           greater_than_equal}
 //   promise_rejects_{js,exactly,dom}
 //   t.step / t.step_func / t.step_func_done / t.unreached_func / t.add_cleanup
 //   step_timeout
@@ -224,6 +225,14 @@ function assert_greater_than(actual: any, expected: any, description?: string) {
   if (!(typeof actual === "number" && actual > expected)) {
     fail(
       `assert_greater_than: ${description ?? ""} expected a number greater than ${format_value(expected)} but got ${format_value(actual)}`,
+    );
+  }
+}
+
+function assert_greater_than_equal(actual: any, expected: any, description?: string) {
+  if (!(typeof actual === "number" && actual >= expected)) {
+    fail(
+      `assert_greater_than_equal: ${description ?? ""} expected a number greater than or equal to ${format_value(expected)} but got ${format_value(actual)}`,
     );
   }
 }
@@ -602,6 +611,7 @@ g.assert_false = assert_false;
 g.assert_array_equals = assert_array_equals;
 g.assert_object_equals = assert_object_equals;
 g.assert_greater_than = assert_greater_than;
+g.assert_greater_than_equal = assert_greater_than_equal;
 g.assert_own_property = assert_own_property;
 g.assert_inherits = assert_inherits;
 g.assert_class_string = assert_class_string;
