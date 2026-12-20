@@ -7,6 +7,8 @@ export default b.module({ rustPath: "crate::webcore::blob" });
 const js = { capability: "js", throws: true } as const;
 const method = { returns: b.any.returning("Promise"), ...js } as const;
 const unlink = { ...method, args: { options: b.any }, length: 0 } as const;
+/** The promise is for a `FileLock`, or for `null` from `tryLock()`. What the call throws rejects the promise. */
+const locks = { ...method, rejects: true } as const;
 
 export const Blob = b.class({
   rustPath: "bun_jsc::webcore_types::RefCountedBlob",
@@ -32,6 +34,8 @@ export const Blob = b.class({
     lastModified: { getter: b.f64 },
     /** `this.stream().lines()`, in `src/js/builtins/Blob.ts` */
     lines: { builtin: true, length: 0 },
+    /** `options.signal` ends the wait. */
+    lock: { ...locks, args: { options: b.any }, length: 0 },
     /** `file.name = new String("a")` keeps the object. */
     name: {
       getter: b.any.returning("string", "String", "undefined", "null"),
@@ -50,6 +54,7 @@ export const Blob = b.class({
     stat: { returns: b.any.returning("Promise", "undefined"), ...js },
     stream: { ...js, args: { chunkSize: b.any }, returns: b.any.returning("ReadableStream"), passThis: true },
     text: method,
+    tryLock: locks,
     type: { getter: b.any.returning("string"), capability: "js" },
     unlink,
     write: { ...method, args: { data: b.any, options: b.any } },

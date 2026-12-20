@@ -424,6 +424,20 @@ const membersOfBlob = {
   },
   json: { ...readsBlob(parsedJSON), ...parsedBody },
   lastModified: measuredNumber,
+  // `signal` is read off the options during the call, and native code follows that signal until the lock is granted.
+  // A receiver that is no Blob gets a rejected promise, as every other error of the two does.
+  lock: {
+    ...operandCodeOnly,
+    this: b.any,
+    args: { options: anythingOrAbsent },
+    returns: settledWithAnyReason(b.instance("FileLock")),
+    uses: {
+      this: stateRead,
+      options: [...membersInspected("signal"), b.memberStoredIn(["signal"], b.nativeMemory)],
+    },
+    reads: externalState,
+    writes: externalState,
+  },
   // The setter keeps undefined, null, a string or a String object and ignores any other value.
   name: {
     getter: b.union(b.string, b.null, b.instance("String")),
@@ -469,6 +483,14 @@ const membersOfBlob = {
     writes: externalState,
   },
   text: readsBlob(b.string),
+  tryLock: {
+    ...nativeOnly,
+    this: b.any,
+    returns: settledWithAnyReason(b.union(b.instance("FileLock"), b.strictNull)),
+    uses: { this: stateRead },
+    reads: externalState,
+    writes: externalState,
+  },
   type: {
     getter: b.string,
     capability: "heap",

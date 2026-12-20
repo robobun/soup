@@ -141,6 +141,8 @@ pub enum Tag {
     GcRepeating,
     FakeTimersTick,
     ViWait,
+    /// The next try of a `Bun.file(path).lock()` that waits.
+    FileLockRetry,
     /// An N-API addon's `uv_timer_t`.
     UvTimer,
     WorkerWaitsForRoom,
@@ -190,6 +192,7 @@ impl Tag {
             | Tag::CronJob
             | Tag::FakeTimersTick
             | Tag::ViWait
+            | Tag::FileLockRetry
             | Tag::UvTimer
             | Tag::WorkerWaitsForRoom
             | Tag::SchedulerDelay

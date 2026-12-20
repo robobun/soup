@@ -101,6 +101,13 @@ const openFileSink: Open = () => {
   return { value: sink, close: () => sink.end() };
 };
 
+// A file for each: the lock of the one before may still be held.
+let fileLocks = 0;
+const openFileLock: Open = async () => {
+  const lock = await Bun.file(`native-contract-lock-${fileLocks++}.txt`).lock();
+  return { value: lock, close: () => lock.unlock() };
+};
+
 // What `writer()` of a file in a bucket answers. Nothing listens at the endpoint, so what it sends is refused.
 const openNetworkSink: Open = () => {
   const client = new Bun.S3Client({ endpoint: "http://127.0.0.1:1", accessKeyId: "a", secretAccessKey: "b", bucket: "c" });
@@ -342,6 +349,7 @@ const openers: (Open & { className?: string })[] = [
   openSubprocess,
   openResourceUsage,
   openFileSink,
+  openFileLock,
   openUDPSocket,
   openRedisClient,
   openS3Client,

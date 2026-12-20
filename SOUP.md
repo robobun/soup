@@ -19229,6 +19229,276 @@ vendored files, `websocketstream-wpt.test.ts`, `pywebsocket.ts`, `UPSTREAM.md`,
 `test/integration/bun-types/bun-types.test.ts`,
 `test/js/first_party/undici/undici-primordials.test.ts`, three lists of names in `test/aot`.
 
+### 2026-12-20: `Bun.file(path).lock()` and `tryLock()`, a lock on a file that other processes wait for and that the system gives back after a crash
+
+Two processes that change one file have to take turns, and a JavaScript program has no way to
+say so. `node:fs` has no `flock`. Programs make a lock file with `fs.openSync(path, "wx")`,
+which stays behind when the process is killed. Or they take `proper-lockfile`, which makes a
+directory and compares times. Or they start a helper program in another language.
+oven-sh/bun#26230 asks for `lock()`, `tryLock()` and `unlock()` on `BunFile`. It was closed as
+not planned in November, for lack of votes, with the offer to look again for a concrete use
+case. That use case came on the day of this commit: one Bun process at a time on a shared
+file, on Linux and on Windows, with a lock that the system gives back when the process
+crashes. Bun itself has the system call, for `bunx` and `bun install` (`bun_sys::flock`). Now
+a program has it too:
+
+```ts
+{
+  using lock = await Bun.file("counter.lock").lock();
+  const count = Number(await Bun.file("counter.txt").text());
+  await Bun.write("counter.txt", String(count + 1));
+} // the lock is given back here
+
+const only = await Bun.file("/tmp/my-app.lock").tryLock();
+if (!only) process.exit(1); // another instance is running
+
+const lock = await Bun.file("build.lock").lock({ signal: AbortSignal.timeout(5000) });
+lock.unlock();
+```
+
+The rules:
+
+- `lock()` resolves to a `FileLock` when the process holds the lock. `tryLock()` never waits:
+  it resolves to `null` when somebody else holds the lock. A `FileLock` has `unlock()` and
+  `[Symbol.dispose]()`, so `using` and `await using` work. The lock is free when `unlock()`
+  returns, and the second call does nothing.
+- The system gives the lock back when the process ends, also after `SIGKILL`.
+- A `FileLock` is one holder. Another `Bun.file()` of the same file waits for it, in the same
+  process, in a `Worker` and under another name of the file (a hard link), as another process
+  does. The lock is on the whole file, also through `file.slice()`.
+- The locks that one thread waits for are granted in the order of the calls. Processes, and
+  the threads of one process, do not queue.
+- On a local file system the lock is advisory. It holds back `lock()`, `tryLock()` and
+  `flock(2)`, and on Windows a `LockFileEx` over the whole file. Nobody is kept from reading
+  or writing the file. On a network file system the mount decides what `flock(2)` does, so
+  the docs say to lock a file of its own and not the file with the data.
+- The file is made, empty, if it does not exist. No directory is made: a missing one is
+  `ENOENT`. A directory is `EISDIR`, and a file that the process may not write is `EACCES`,
+  because the file is opened for reading and writing. Over NFS an exclusive lock needs that.
+- The lock is on the file that the path leads to when the lock is granted. A file that takes
+  the name while the lock is waited for is the one that gets locked.
+- `signal` ends the wait, and the promise is rejected with `signal.reason`. The process does
+  not hold the lock when `abort()` returns, also if a try had just been granted. A signal that
+  has fired already opens nothing. After the lock is granted the signal does nothing. There is
+  no timeout option: `AbortSignal.timeout()` is one.
+- Only a file with a path has a lock. `Bun.file(fd)`, `Bun.stdin`, an S3 file and a `Blob` of
+  bytes are a `TypeError` with the code `ERR_INVALID_THIS`, and so is `/dev/fd/3` on macOS,
+  which opens a descriptor that the program has already. The two methods never throw: what is
+  wrong with a call rejects its promise, also a `this` that is no `Blob`.
+- The garbage collector gives no lock back. A lock is held until `unlock()`, until the
+  process ends, until its `Worker` ends, until its `Bun.ModuleGraph` is disposed, or under
+  `bun test --isolate` until its test file ends. `bun --hot` keeps the locks over a reload, as
+  it keeps timers: no part of the program stops then.
+- A lock that another process or thread holds keeps the process alive while the program
+  waits for it. A lock that the program holds does not, and neither does a wait for a lock
+  of the same thread, which only that thread can give back. A program whose entry point
+  waits for its own lock ends with exit code 13, as for any `await` that cannot settle.
+- `jest.useFakeTimers()` does not stop a wait. It is on the real clock.
+
+How it is built.
+
+- `src/runtime/webcore/blob/file_lock.rs` is 579 lines. A `FileLock` opens the file for
+  itself (`O_RDWR | O_CREAT | O_CLOEXEC`), never shows the descriptor to script, and closes
+  it itself. So nothing else can close the descriptor, pass it to a child or lock through
+  it, and a lock lasts exactly as long as its object says. `Bun.file(fd)` has no lock for
+  that reason: two calls through one descriptor would both be granted.
+- Nothing waits inside the kernel. A try is one `bun_jsc::Job` of the work pool: it opens
+  the path, asks for the lock without waiting, and closes the file again if the lock is
+  taken. So only a lock that is held has a descriptor, and no thread is held by a wait. A
+  try that is granted looks at the path once more. If another file has the name by then, it
+  gives the lock back and opens the path again, up to four times.
+- Each thread has the list of the locks that it waits for, in the order of the calls, and
+  the list of the files that it holds a lock on. For each file only the first in the list
+  asks the system, on a timer of the event loop, after 1 ms, then 2, up to 32. The timer has
+  a new tag, `FileLockRetry`. The others wait for the first. While a lock of the thread is
+  held on the file, nobody asks at all: `unlock()` wakes the first. A try that is granted
+  gives its descriptor to the call that came first, whichever call sent the try. That makes
+  the order, and 4,500 waits on one file cost no descriptor and no timer.
+- A lock and its try on the work pool share a small record behind a mutex: whether the wait
+  was given up, and which descriptor a try has locked and not brought back yet. `abort()` and
+  the stop of a context set the first and unlock the second, on the JavaScript thread. So a
+  try that the system granted just before the abort holds nothing when `abort()` returns.
+- `unlock()` unlocks on the JavaScript thread, so the lock is free when it returns, and
+  closes the descriptor on the work pool: the close of a file that was just written to can
+  take milliseconds.
+- The object is rooted while the lock is waited for or held, and it is armed on the
+  `ScriptExecutionContext` of the script that asked (`AbortHandle::arm_owner`). That is what
+  ends it with a `Worker`, a module graph or a test file, without running script. The handle
+  says that it only waits to be closed, so a held lock does not make the main thread wait
+  for an entry point that cannot go on. `options.signal` is followed with
+  `AbortHandle::follow_owner` until the grant.
+- `bun_sys` has a new pair beside `flock`: `try_lock_advisory()` and `unlock_advisory()`.
+  On POSIX they are `flock(LOCK_EX | LOCK_NB)` and `flock(LOCK_UN)`. On Windows `LockFileEx`
+  keeps every other handle from reading and writing the bytes that it locks, so the pair
+  locks one byte that no file has, at offset 2^63 - 2, and the file itself stays usable.
+  `flock` is not changed, and `bunx` and `bun install` keep their lock of the whole file.
+- `lock` and `tryLock` are the first members of a class with `rejects: true`. The table of
+  built-ins of the ahead-of-time compiler has a row for each, written by hand: both take any
+  `this`, `lock` reads `signal` off its options and keeps that signal, and `tryLock` runs no
+  script.
+- A program that never locks a file pays for two rows of the prototype of `Blob` and for the
+  new class, which is made at its first use. `Bun.file()`, `Bun.write()` and a `Blob` have
+  no new field and no new branch.
+
+It was tried before. oven-sh/bun#33992, a pull request from July, has
+`Bun.file().lock({ exclusive, nonblocking, signal })` and a `FileLock` with `unlock()`. Its
+tests passed on Linux, macOS and Windows, and it was closed by a sweep of stale pull requests
+in September without a review. This commit takes its shape, `Bun.file(path).lock()` resolves
+to a `FileLock` and `signal` ends the wait, and some of its tests. Four things differ, each
+for a reason:
+
+- There the wait was a loop on a thread of the work pool, one thread for each `lock()` that
+  waits. A program with as many waits as the pool has threads could no longer read a file,
+  and a holder that has to read one before it unlocks never unlocked. Here no thread waits.
+- There `LockFileEx` locked the whole file, so on Windows nothing but the `FileLock` could
+  read or write it, and the `FileLock` had six methods for that (`text()`, `write()`,
+  `truncate()` and so on). Here the lock is beside the data and the file is read and written
+  as always, so the object has `unlock()` and nothing else.
+- There `Bun.file(fd)` could be locked and unlocked. A descriptor that the program owns can
+  be locked twice, closed, or inherited by a child, and each breaks the lock. It is a
+  `TypeError` here.
+- There `nonblocking: true` rejected with an error of the system when the lock was taken.
+  Here `tryLock()` resolves to `null`.
+
+What a review of the finished commit changed. The first version of this commit was on the
+fork for an hour and a half. It had one descriptor and one timer for each `lock()` that
+waited, and `unlock()` woke every one of them.
+
+- A wait that `signal` ended could still take the lock. Its try was on the work pool, the
+  system granted it, and the process held the lock until the JavaScript thread came back to
+  the event loop: another process found the lock taken in nine of nine checks. The record
+  behind the mutex is the repair, and a test asks from another process while the thread is
+  busy.
+- 400 waits of one thread had 400 descriptors, were granted out of order, and took 1.5 s to
+  hand the lock around, because each `unlock()` made all of them ask. 4,500 waits ran into
+  the limit of open files, and an unrelated `Bun.file().text()` failed with `EMFILE`. The
+  two lists are the repair: 4,500 waits have no descriptor and hand the lock around in 0.4 s
+  on the debug build, in the order of the calls.
+- A waiter kept its descriptor while the file under the path was replaced, and then locked
+  the old file. Each try opens the path now, and a granted try checks the path again.
+- A held lock made a program hang whose entry point waits for something that cannot happen,
+  where it should end with exit code 13. The handle of the context says now that a lock
+  only waits to be closed.
+- The rows of the table of built-ins said that a `this` that is no `Blob` throws, and it
+  rejects. The differential test of the table, which this entry first said needs a release
+  build, runs row by row on the debug build: it found the difference, and passes for the
+  four new rows now. `lock()` was on its list of functions that are never called, and is
+  not any more, because a wait behind a lock of the same thread costs nothing.
+- The test for the close-on-exec flag could not fail, and reads the flag from `/proc` now.
+  The test for descriptors counted nothing outside Linux, and lists `/dev/fd` now. New
+  tests take the lock with `flock(2)` through `bun:ffi`, dispose a `Bun.ModuleGraph`, and
+  replace the file under a waiter.
+- The docs said "advisory on every platform" and "at most every 32 ms". They say now what
+  holds on a network file system and on Windows, that a lock file is not to be deleted
+  after `unlock()`, and that a process can wait for seconds behind one that takes the lock
+  again and again.
+
+What it is not:
+
+- No shared lock for readers. Nobody asked for one in oven-sh/bun#26230, and on Windows a
+  shared `LockFileEx` keeps every handle from writing.
+- No queue between processes or between threads. Whoever asks first after the lock is free
+  gets it. Behind a process that takes the lock again every 20 ms, another process waited
+  between 10 ms and 10 s in 36 runs, and 1.5 s at the median. A thread that waits inside
+  `flock(2)` gets the lock in order, and nothing in Bun can call such a thread back, so that
+  is left for later.
+- No lock through a descriptor, none for `Bun.stdin` or an S3 file, and none for a file that
+  the process may not write.
+- A lock file that is deleted after `unlock()` can be locked twice: once by a process that
+  had opened it already, and once by the next process, which makes it again. The docs say to
+  delete it before `unlock()` or not at all.
+- `bun --hot` gives no lock back on a reload. The docs say to keep a lock on `globalThis` or
+  to `unlock()` before the next `lock()`.
+- `docs/runtime/file-io.mdx` does not name `navigator.locks`, which upstream does not have.
+  The page of the workers points to the new section.
+- Not run on Windows or macOS. `cargo check` passes for Windows on x64 and for macOS on
+  arm64. That the file stays readable and writable under the one-byte lock is what
+  Microsoft's documentation of `LockFileEx` says. The refusal of `/dev/fd` paths is for
+  macOS and FreeBSD alone and has a test that only runs there.
+
+Numbers, all from the debug build with AddressSanitizer, so a release build is faster:
+
+- Two tasks of one process that pass the lock to each other 1,000 times wait 197
+  microseconds for it at the median and 0.5 ms at the 99th percentile, from `unlock()` to
+  the grant. That is one trip to the work pool.
+- A `lock()` with its `unlock()` takes 140 microseconds when nobody else has the lock.
+- 4,500 calls of `lock()` that wait behind one holder in the same thread have no descriptor
+  while they wait, and are granted in the order of the calls in 414 ms after the holder
+  unlocks.
+- Two processes that take one lock 100 times each and hold it for 2 ms are done after 649 ms,
+  of which 400 ms are the time that the lock is held. A `lock()` waits 0.2 ms at the median,
+  and the longest wait was 258 ms.
+- The commit has about 1,850 lines: 579 in `file_lock.rs`, about 700 in the tests and 270
+  in this entry. In the sources and docs that upstream owns it adds 120 lines and changes
+  one, the line of `Blob.prototype` in the list of own properties.
+- The size of a release binary is not measured: a release build ran the container, which has
+  16 GB, out of memory.
+
+The rebase of the day, onto 15 commits of upstream (oven-sh/bun@bf1961009cf). Nothing was
+dropped, and the stack has 105 patches with this one.
+
+- Four patches had conflicts. oven-sh/bun#51159 rewrote how `Bun.write()` writes a short
+  string: the write on the JavaScript thread can stop halfway and is finished by a job, and a
+  file that is rewritten in place is read to its end first. `append` was ported onto that:
+  the flag goes through the new `WriteFile::finish()`, the short write does not cut an
+  appended file, and a copy that appends uses upstream's `start_of_slice()` for the place it
+  reads from. `import.meta.hot` has version 73 of the transpiler cache, after upstream's 72.
+  `db.backup()` keeps its row beside a new row of upstream in the table of built-ins. The
+  scheduler patch has the new hash of `node/_http_client.ts` in the second text of that
+  module.
+- One patch merged and did not build: upstream's new `write_whole_stream()` makes the task
+  that `append` gave a field. The fix is folded into that patch.
+- Four test files of older patches had imports that `bun fmt` writes in another order with
+  the plugin for imports, which is how the format workflow runs it:
+  `s3-conditional-write.test.ts`, `smtp.test.ts`, `sea.test.ts` and
+  `postgres-cursor.test.ts`. The new order is folded into each patch and the four files
+  pass. `bun fmt --check --changed=origin/main` with the plugin finds nothing in the stack.
+- The 171 test files that the stack touches ran on a debug build of the rebased stack with
+  the first version of this commit, one process each: 22,650 tests pass. 18 fail as on the
+  days before, none in a test of the stack: ten of `sql.test.ts`, three of
+  `sql-debug.test.ts`, and one each of `test-aot.test.ts`, `serve.test.ts`,
+  `serve-types.test.ts`, `snapshot.test.ts` and `process.test.js`.
+  `test-environment.test.ts` (174) and `bundler_compile_aot.test.ts` (11) pass with a timeout
+  of two minutes and not with the default of five seconds. No build of upstream alone was
+  made to compare with.
+- GitHub Actions is still off for the fork: no push since 2026-12-10 has a run, and a manual
+  run is refused with "Actions has been disabled for this repository". The source lints (269)
+  and the types test (32) ran in the container and pass.
+
+With this commit: the 24 new tests of `bun-file.test.ts` pass on the debug build, 15 runs in
+a row and 24 runs with six at a time, each with exit code 0, but for the one that is for
+macOS alone. They are about exclusion between processes, between tasks and under two names of
+a file, `flock(2)` on both sides, a holder that is killed, a file that is replaced under a
+waiter, the order of 64 waits and their descriptors, a wait that keeps the process alive and
+the ones that do not, eight waits with a work pool of two threads, `signal` before, during
+and just after a try, what a wait leaves behind, a `Worker` that ends, a `Bun.ModuleGraph`
+that is disposed, `bun test --isolate`, `jest.useFakeTimers()`, the close-on-exec flag, and
+the receivers and options that are refused. None of them sleeps, and a clock is read only for
+the deadline of a poll. The 23 that run on Linux fail on the released 1.4.3
+(`USE_SYSTEM_BUN=1`). Without the wake of `unlock()` the waits of one thread never end, so
+the tests of the order hold it. Two clauses only make a hand-over faster and no test holds
+them: the try that asks once more after an `unlock()` that came while it was on the work
+pool, and the timer that starts again at 1 ms. Of the tests of the table of built-ins,
+`own-properties` and `proven-returns` pass, the four new rows pass the differential worker,
+and the fixture of the openers makes a `FileLock`.
+
+The second version of this commit was on the fork for nine minutes. One of its tests made two
+requests that fail and awaited them one after the other. In one run of twenty the second
+failed before anything waited for it, and the run ended with an unhandled rejection and no
+failed test. Each request is awaited where it is made now.
+
+Files: `src/runtime/webcore/blob/file_lock.rs` (new), `src/runtime/webcore/FileLock.bind.ts`
+(new), `src/runtime/webcore/Blob.rs`, `src/runtime/webcore/Blob.bind.ts`, `src/sys/lib.rs`,
+`src/windows_sys/externs.rs`, `src/event_loop/EventLoopTimer.rs`, `src/runtime/dispatch.rs`,
+`src/codegen/builtins/data/own-properties.txt`,
+`src/codegen/builtins/host/web-classes.builtins.ts`,
+`src/codegen/builtins/host/unseen-code.builtins.ts`,
+`src/codegen/builtins/host/features-web.builtins.ts`, `packages/bun-types/bun.d.ts`,
+`docs/runtime/file-io.mdx`, `docs/runtime/module-graph.mdx`, `docs/runtime/workers.mdx`,
+`test/js/bun/util/bun-file.test.ts`, `test/integration/bun-types/bun-types.test.ts`,
+`test/integration/bun-types/fixture/bun.ts`,
+`test/aot/builtins/native-contract/host-instances.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

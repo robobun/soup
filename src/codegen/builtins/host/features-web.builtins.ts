@@ -206,6 +206,7 @@ export default b.declarations(
   ),
 
   extendAll(["Bodies"], "Blob", "Bun.embeddedFiles", "File"),
+  extendAll(["Bodies"], "%FileLock%"),
   extendAll(["Bodies", "WebStreams", "FileSink"], "Bun.stderr", "Bun.stdin", "Bun.stdout"),
   extendAll(["Bodies", "WebStreams"], "Request", "Response"),
   extendAll(

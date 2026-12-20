@@ -270,6 +270,65 @@ writer.ref();
 
 ---
 
+## Locking files (`file.lock()`)
+
+Two processes that change the same files have to take turns. `file.lock()` takes the lock on a file. The promise resolves when the process holds the lock. Another process that asks for the same lock waits until the first gives it back.
+
+Lock a file of its own, which nobody reads or writes, and not the file with the data:
+
+```ts
+{
+  using lock = await Bun.file("counter.lock").lock();
+
+  const count = Number(await Bun.file("counter.txt").text());
+  await Bun.write("counter.txt", String(count + 1));
+} // `using` gives the lock back here
+```
+
+`lock()` resolves to a `FileLock`. The process holds the lock until `lock.unlock()`, until the `using` block ends, or until the process ends. The operating system gives the lock back when the process crashes or is killed, so a lock never stays behind the way a file from `fs.openSync(path, "wx")` does.
+
+```ts
+const lock = await Bun.file("build.lock").lock();
+try {
+  await build();
+} finally {
+  lock.unlock();
+}
+```
+
+`file.tryLock()` does not wait. It resolves to `null` when somebody else holds the lock. Use it to run one instance of a program at a time:
+
+```ts
+const lock = await Bun.file("/tmp/my-app.lock").tryLock();
+if (!lock) {
+  console.error("my-app is already running");
+  process.exit(1);
+}
+// The process holds the lock until it ends.
+```
+
+To give up after some time, pass an `AbortSignal`. The promise then rejects with the reason of the signal, and the process does not hold the lock. Once the lock is held, the signal does nothing.
+
+```ts
+const lock = await Bun.file("build.lock").lock({ signal: AbortSignal.timeout(5000) });
+```
+
+What to know about the lock:
+
+- It is **advisory** on a local file system. It holds back other calls of `lock()` and `tryLock()`, and other programs that lock the file with `flock(2)` or, on Windows, with `LockFileEx` over the whole file. It does not stop anybody from reading or writing the file.
+- On a network file system the mount decides what the lock does. Over SMB it can keep every other descriptor from reading and writing the file, which is one more reason to lock a file of its own. Check that two machines exclude each other on your mount before you rely on it.
+- It is a lock on the whole file, also when you take it through `file.slice()`.
+- It belongs to the `FileLock`, not to the process. A second `lock()` on the same file waits for the first, also in the same process and in a `Worker`. Two tasks of one program exclude each other the way two processes do.
+- The locks that one thread waits for are granted in the order of the calls. Processes, and the threads of one process, do not queue: a process that waits asks again every few milliseconds, and whoever asks first after the lock is given back gets it. A process that takes the lock again and again can keep another one waiting for seconds.
+- The file is created, empty, if it does not exist. Its directory has to exist. The process needs the right to write the file.
+- The lock is on the file that the path leads to when the lock is granted. Do not delete a lock file after `unlock()`: a process that waits may hold the lock on the deleted file while the next one makes the file again and locks that. To delete or replace the file, do it before `unlock()`.
+- While a lock is held, Bun has the file open. On Windows a file that is open cannot be replaced with a rename, and its directory cannot be renamed.
+- The garbage collector does not give a lock back. A `FileLock` that you lose track of is held until the process ends. A lock also ends with the `Worker` or the [`Bun.ModuleGraph`](/runtime/module-graph) that took it, and under `bun test --isolate` with its test file. `bun --hot` keeps the locks of the code that it loads again: keep a lock on `globalThis`, or call `unlock()` before you lock again.
+- A lock that the program waits for keeps the process alive while another process or thread holds it. A lock that the program holds does not, and neither does one that waits for a lock of its own thread.
+- Only a file with a path has a lock. `Bun.file(fd).lock()`, `Bun.stdin.lock()` and the `lock()` of an S3 file reject with a `TypeError`. So does a path such as `/dev/fd/3` on macOS, which opens a descriptor that the program has already.
+
+---
+
 ## Directories
 
 Bun's implementation of `node:fs` is fast. Use `node:fs` for working with directories in Bun.
@@ -367,6 +426,12 @@ interface BunFile {
   writer(params?: { highWaterMark?: number; append?: boolean }): FileSink;
   exists(): Promise<boolean>;
   delete(): Promise<void>;
+  lock(options?: { signal?: AbortSignal }): Promise<FileLock>;
+  tryLock(): Promise<FileLock | null>;
+}
+
+export interface FileLock extends Disposable {
+  unlock(): void;
 }
 
 export interface FileSink {

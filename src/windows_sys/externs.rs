@@ -1007,6 +1007,14 @@ pub mod kernel32 {
             nNumberOfBytesToLockHigh: DWORD,
             lpOverlapped: *mut OVERLAPPED,
         ) -> BOOL;
+        /// The range is the one that `LockFileEx` locked: the same `Offset` and the same length.
+        pub fn UnlockFileEx(
+            hFile: HANDLE,
+            dwReserved: DWORD,
+            nNumberOfBytesToUnlockLow: DWORD,
+            nNumberOfBytesToUnlockHigh: DWORD,
+            lpOverlapped: *mut OVERLAPPED,
+        ) -> BOOL;
         /// `CreateProcessW` (`processthreadsapi.h`).
         pub fn CreateProcessW(
             lpApplicationName: LPCWSTR,
@@ -1416,6 +1424,7 @@ impl Win32Error {
     pub const MOD_NOT_FOUND: Win32Error = Win32Error(126);
     pub const DIR_NOT_EMPTY: Win32Error = Win32Error(145);
     pub const SIGNAL_REFUSED: Win32Error = Win32Error(156);
+    pub const NOT_LOCKED: Win32Error = Win32Error(158);
     pub const BAD_PATHNAME: Win32Error = Win32Error(161);
     pub const ALREADY_EXISTS: Win32Error = Win32Error(183);
     pub const BAD_EXE_FORMAT: Win32Error = Win32Error(193);

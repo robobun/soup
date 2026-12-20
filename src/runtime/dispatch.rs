@@ -1372,6 +1372,12 @@ pub(crate) unsafe fn fire_timer(
                 unsafe { (*c).on_timer_fire(now, vm) }
             }
         ),
+        EventLoopTimerTag::FileLockRetry => {
+            use crate::webcore::blob::file_lock::FileLock;
+            feature_timer_arm!([Bodies], FileLock, timer, |c, _now, _vm| {
+                FileLock::on_timer_fire(c)
+            })
+        }
         EventLoopTimerTag::UvTimer => {
             use crate::napi::uv::UvTimerNode;
             in_features!(

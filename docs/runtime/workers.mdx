@@ -367,7 +367,7 @@ const { held, pending } = await navigator.locks.query();
 // held: [{ name: "stats.json", mode: "exclusive", clientId: "bun-4242-1" }], pending: []
 ```
 
-A worker that waits for a lock held by another thread stays alive until it gets the lock. When a worker exits or is terminated, the locks it held are released and its pending requests are dropped. The same happens to the locks of a [`Bun.ModuleGraph`](/runtime/module-graph) that is disposed, and to what a test file leaves behind under `bun test --isolate`. Locks do not reach outside the process, and two threads that wait for each other's locks wait forever, as with any lock. The same `LockManager` is exported as `locks` from `node:worker_threads`.
+A worker that waits for a lock held by another thread stays alive until it gets the lock. When a worker exits or is terminated, the locks it held are released and its pending requests are dropped. The same happens to the locks of a [`Bun.ModuleGraph`](/runtime/module-graph) that is disposed, and to what a test file leaves behind under `bun test --isolate`. Locks do not reach outside the process: for a lock between processes, use [`Bun.file(path).lock()`](/runtime/file-io#locking-files-file-lock). Two threads that wait for each other's locks wait forever, as with any lock. The same `LockManager` is exported as `locks` from `node:worker_threads`.
 
 ## Worker Events
 

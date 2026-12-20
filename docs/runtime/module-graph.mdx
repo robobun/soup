@@ -37,6 +37,7 @@ Each graph has its own context for timers and I/O. What its code opens belongs t
 - workers
 - database connections
 - files opened through `Bun.file().writer()`, `bun:sqlite` and `node:sqlite`
+- file locks held, and waited for, through [`Bun.file().lock()`](/runtime/file-io#locking-files-file-lock)
 - locks held, and lock requests waiting, through [`navigator.locks`](/runtime/workers#locks-with-navigator-locks)
 - graphs its code makes
 

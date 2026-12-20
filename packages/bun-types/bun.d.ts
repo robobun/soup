@@ -4029,6 +4029,77 @@ declare module "bun" {
      *  Provides useful information about the file.
      */
     stat(): Promise<import("node:fs").Stats>;
+
+    /**
+     * Take the lock on this file. The promise resolves when the process holds it.
+     *
+     * One holder has the lock at a time: another process, or another call in this process, waits
+     * until it is given back. The system gives it back when the process ends, also when it crashes.
+     * The file is created if it does not exist. Lock a file of its own, which nobody reads or
+     * writes, and not the file with the data.
+     *
+     * On a local file system the lock is advisory. It holds back whoever asks for it with `lock()`
+     * or `tryLock()`, with `flock(2)`, or with a lock of the whole file on Windows. It does not stop
+     * anybody from reading or writing the file. On a network file system the mount decides, and
+     * over SMB a lock can keep others from reading and writing the file.
+     *
+     * The locks that one thread waits for are granted in the order of the calls. Processes do not
+     * queue: a process that waits asks again every few milliseconds.
+     *
+     * Only a file with a path has a lock: `Bun.file(fd)`, `Bun.stdin` and an S3 file reject with a
+     * `TypeError`.
+     *
+     * @example
+     * ```ts
+     * {
+     *   using lock = await Bun.file("counter.lock").lock();
+     *   const count = Number(await Bun.file("counter.txt").text());
+     *   await Bun.write("counter.txt", String(count + 1));
+     * } // the lock is given back here
+     * ```
+     *
+     * @example
+     * ```ts
+     * // Wait for at most five seconds.
+     * const lock = await Bun.file("build.lock").lock({ signal: AbortSignal.timeout(5000) });
+     * ```
+     *
+     * @param options.signal Ends the wait. The promise rejects with `signal.reason`. Once the lock
+     * is held the signal does nothing.
+     */
+    lock(options?: { signal?: AbortSignal }): Promise<FileLock>;
+
+    /**
+     * Take the lock on this file if nobody holds it. The promise resolves to `null` when another
+     * process, or another call in this process, holds the lock. It never waits for the lock.
+     *
+     * @example
+     * ```ts
+     * const lock = await Bun.file("app.lock").tryLock();
+     * if (!lock) {
+     *   console.error("Another instance is running");
+     *   process.exit(1);
+     * }
+     * ```
+     */
+    tryLock(): Promise<FileLock | null>;
+  }
+
+  /**
+   * The lock on a file, which the process holds: what {@link BunFile.lock} and
+   * {@link BunFile.tryLock} resolve to.
+   *
+   * The process holds the lock until `unlock()`, until the end of a `using` block, or until it
+   * ends. The garbage collector does not give a lock back.
+   *
+   * While the lock is held, Bun has the file open. On Windows a file that is open cannot be
+   * replaced with a rename.
+   */
+  interface FileLock extends Disposable {
+    /**
+     * Give the lock back. It is free when this returns. The second call does nothing.
+     */
+    unlock(): void;
   }
 
   type CSRFAlgorithm = "blake2b256" | "blake2b512" | "sha256" | "sha384" | "sha512" | "sha512-256";

@@ -35,6 +35,21 @@ import * as tsd from "./utilities";
   tsd.expectType<FileBlob>(f);
 }
 {
+  const f = Bun.file("asdf.lock");
+  tsd.expectType(f.lock()).is<Promise<Bun.FileLock>>();
+  tsd.expectType(f.lock({ signal: AbortSignal.timeout(1000) })).is<Promise<Bun.FileLock>>();
+  tsd.expectType(f.tryLock()).is<Promise<Bun.FileLock | null>>();
+  const lock = {} as Bun.FileLock;
+  tsd.expectType(lock.unlock()).is<void>();
+  lock[Symbol.dispose]();
+  // @ts-expect-error signal is an AbortSignal
+  f.lock({ signal: 1000 });
+  // @ts-expect-error tryLock() does not wait, so it has no signal
+  f.tryLock({ signal: AbortSignal.timeout(1000) });
+  // @ts-expect-error a Blob that is no file has no lock
+  new Blob(["bytes"]).lock();
+}
+{
   Bun.spawn(["anything"], {
     env: process.env,
   });

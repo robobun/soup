@@ -2613,6 +2613,23 @@ mod posix_impl {
             }
         }
     }
+    /// An exclusive lock that, on a local file system, holds back only its other takers, on Windows too. It never waits:
+    /// `Ok(false)` when another open file holds it. Closing `fd` releases it.
+    pub fn try_lock_advisory(fd: Fd) -> Maybe<bool> {
+        flock(fd, FileLockMode::Exclusive, true)
+    }
+    /// Releases what [`try_lock_advisory`] took.
+    pub fn unlock_advisory(fd: Fd) -> Maybe<()> {
+        loop {
+            if safe_libc::flock(fd.native(), libc::LOCK_UN) == 0 {
+                return Ok(());
+            }
+            match last_errno() {
+                libc::EINTR => continue,
+                e => return Err(Error::from_code_int(e, Tag::flock).with_fd(fd)),
+            }
+        }
+    }
     pub fn getcwd(buf: &mut [u8]) -> Maybe<usize> {
         // SAFETY: `buf` is a valid exclusive slice; `getcwd` writes at most
         // `buf.len()` bytes (including the NUL).
@@ -3533,6 +3550,46 @@ mod windows_impl {
         match locked {
             Ok(()) => Ok(true),
             Err(w::Win32Error::LOCK_VIOLATION) if nonblocking => Ok(false),
+            Err(er) => Err(Error::new(er.to_e(), Tag::flock).with_fd(fd)),
+        }
+    }
+    /// `LockFileEx` keeps every other handle from reading and writing the bytes that it locks. So the lock is one byte that no file
+    /// has, and the file itself is read and written as before. A lock of the whole file, as [`flock`] takes, still excludes it.
+    const ADVISORY_LOCK_OFFSET: u64 = i64::MAX as u64 - 1;
+    /// # Safety
+    /// `ol` is the request that `complete_overlapped` lends to its callback.
+    unsafe fn at_advisory_lock(
+        ol: *mut bun_windows_sys::OVERLAPPED,
+    ) -> *mut bun_windows_sys::OVERLAPPED {
+        // SAFETY: fn contract.
+        unsafe {
+            (*ol).Offset = ADVISORY_LOCK_OFFSET as u32;
+            (*ol).OffsetHigh = (ADVISORY_LOCK_OFFSET >> 32) as u32;
+        }
+        ol
+    }
+    /// As on POSIX.
+    pub fn try_lock_advisory(fd: Fd) -> Maybe<bool> {
+        use w::kernel32::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY};
+        let flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+        let locked = w::sync_io::complete_overlapped(|ol| {
+            // SAFETY: `ol` outlives the request.
+            unsafe { w::kernel32::LockFileEx(fd.native(), flags, 0, 1, 0, at_advisory_lock(ol)) }
+        });
+        match locked {
+            Ok(()) => Ok(true),
+            Err(w::Win32Error::LOCK_VIOLATION) => Ok(false),
+            Err(er) => Err(Error::new(er.to_e(), Tag::flock).with_fd(fd)),
+        }
+    }
+    /// As on POSIX, where to unlock what is not locked is no error either.
+    pub fn unlock_advisory(fd: Fd) -> Maybe<()> {
+        let unlocked = w::sync_io::complete_overlapped(|ol| {
+            // SAFETY: `ol` outlives the request.
+            unsafe { w::kernel32::UnlockFileEx(fd.native(), 0, 1, 0, at_advisory_lock(ol)) }
+        });
+        match unlocked {
+            Ok(()) | Err(w::Win32Error::NOT_LOCKED) => Ok(()),
             Err(er) => Err(Error::new(er.to_e(), Tag::flock).with_fd(fd)),
         }
     }

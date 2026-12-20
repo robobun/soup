@@ -341,6 +341,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "FetchHeaders.bind.ts": "typeof globalThis",
   "FetchSession.bind.ts": "typeof Bun",
   "FetchTasklet.bind.ts": null,
+  "FileLock.bind.ts": null,
   "FileSink.bind.ts": null,
   "FormData.bind.ts": "typeof globalThis",
   "FrameworkRouter.bind.ts": null,
@@ -742,7 +743,9 @@ describe("@types/bun integration test", () => {
       "GlobalScope.bind.ts: dispatchEvent is not published",
       // An S3File is a Blob with more members, which C++ adds and no schema describes.
       "S3Client.bind.ts: new S3Client().file() has no readable, bucket, presign, presignPost, copyTo",
+      "S3Client.bind.ts: new S3Client().file().lock is not published",
       "S3Client.bind.ts: new S3Client().file().stat() is Promise<unknown> | undefined, not Promise<S3Stats>",
+      "S3Client.bind.ts: new S3Client().file().tryLock is not published",
       "S3Client.bind.ts: new S3Client().file().lastModified is not published",
       // bun.d.ts and s3.d.ts do not declare these.
       "Sink.bind.ts: ArrayBufferSink is not published as a function",

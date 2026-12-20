@@ -48,6 +48,8 @@ pub(crate) mod copy_file;
 #[cfg(not(windows))]
 #[path = "blob/fd_job.rs"]
 mod fd_job;
+#[path = "blob/file_lock.rs"]
+pub(crate) mod file_lock;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "blob/memfd.rs"]
 mod memfd;
@@ -233,6 +235,8 @@ pub(crate) trait BlobExt {
         options: JsLocal<'_>,
     ) -> JsResult<JSValue>;
     fn unlink(&self, cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue>;
+    fn lock(&self, cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue>;
+    fn try_lock(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue>;
     fn exists(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue>;
     fn pipe_readable_stream_to_blob(
         &self,
@@ -1009,6 +1013,16 @@ impl BlobExt for Blob {
             store::Data::File(file) => file.unlink(&cx),
             store::Data::Bytes(_) => unreachable!(), // validate_writable_blob should have caught this
         }
+    }
+
+    fn lock(&self, cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
+        let cx = cx.js_thread();
+        let signal = file_lock::signal_option(cx.global(), options.to_js())?;
+        file_lock::FileLock::request(self, &cx, true, signal)
+    }
+
+    fn try_lock(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        file_lock::FileLock::request(self, &cx.js_thread(), false, None)
     }
 
     // This mostly means 'can it be read?'
