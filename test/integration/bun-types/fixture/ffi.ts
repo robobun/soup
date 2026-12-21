@@ -1,4 +1,18 @@
-import { dlopen, FFIType, JSCallback, read, suffix, type CString, type Pointer } from "bun:ffi";
+import {
+  cc,
+  CFunction,
+  dlopen,
+  FFIType,
+  JSCallback,
+  linkSymbols,
+  read,
+  suffix,
+  viewSource,
+  type CString,
+  type FFICallableFunction,
+  type FFIFunction,
+  type Pointer,
+} from "bun:ffi";
 import * as tsd from "./utilities";
 
 // `suffix` is either "dylib", "so", or "dll" depending on the platform
@@ -167,6 +181,66 @@ tsd.expectType<string | null>(lib2.symbols.sqlite3_libversion());
 tsd.expectType<void>(lib2.symbols.multi_args(1, 2));
 tsd.expectTypeEquals<ReturnType<(typeof lib2)["symbols"]["no_returns"]>, undefined>(true);
 tsd.expectTypeEquals<Parameters<(typeof lib2)["symbols"]["no_args"]>, []>(true);
+
+// A `nonblocking` symbol returns a promise for what the blocking function returns.
+const nonblocking = dlopen(path, {
+  sleep: { args: [FFIType.u32], returns: FFIType.u32, nonblocking: true },
+  version: { args: [], returns: "cstring", nonblocking: true },
+  no_returns: { args: ["i32"], nonblocking: true },
+  no_args: { returns: FFIType.u64, nonblocking: true },
+  blocking: { args: [FFIType.i32], returns: FFIType.i32, nonblocking: false },
+});
+tsd.expectType(nonblocking.symbols.sleep(1)).is<Promise<number>>();
+tsd.expectType(nonblocking.symbols.version()).is<Promise<string | null>>();
+tsd.expectType(nonblocking.symbols.no_returns(1)).is<Promise<undefined>>();
+tsd.expectType(nonblocking.symbols.no_args()).is<Promise<bigint>>();
+tsd.expectType(nonblocking.symbols.blocking(1)).is<number>();
+
+const nonblocking_as_const_test = {
+  sleep: { args: [FFIType.u32], returns: FFIType.u32, nonblocking: true },
+  blocking: { args: [FFIType.u32], returns: FFIType.u32 },
+} as const;
+const nonblockingLib2 = dlopen(path, nonblocking_as_const_test);
+tsd.expectType(nonblockingLib2.symbols.sleep(1)).is<Promise<number>>();
+tsd.expectType(nonblockingLib2.symbols.blocking(1)).is<number>();
+tsd.expectTypeEquals<Parameters<(typeof nonblockingLib2)["symbols"]["sleep"]>, [number]>(true);
+
+// A flag that is no literal: the function returns one or the other.
+declare const isNonblocking: boolean;
+const eitherWay = dlopen(path, { sleep: { args: [FFIType.u32], returns: FFIType.u32, nonblocking: isNonblocking } });
+tsd.expectType(eitherWay.symbols.sleep(1)).is<number | Promise<number>>();
+
+// A definition that is declared, and not written where it is used, goes to every function that takes one.
+declare const definition: FFIFunction;
+declare const definitions: Record<string, FFIFunction>;
+dlopen(path, definitions);
+linkSymbols(definitions);
+new JSCallback(() => {}, definition);
+new JSCallback(() => {}, { ...definition, threadsafe: true });
+cc({ source: "./lib.c", symbols: definitions });
+viewSource(definitions);
+viewSource(definition, true);
+
+// Where the option is supported, a declared definition has it.
+declare const callable: FFICallableFunction;
+dlopen(path, { sleep: callable });
+linkSymbols({ sleep: callable });
+CFunction({ ...callable, ptr: 0n });
+
+// A callback runs where native code calls it, and a function of cc() runs on the thread of its call.
+// @ts-expect-error
+new JSCallback(() => {}, { args: [], nonblocking: true });
+new JSCallback(() => {}, { args: [], nonblocking: false });
+// @ts-expect-error
+new JSCallback(() => {}, callable);
+// @ts-expect-error
+cc({ source: "./lib.c", symbols: { sleep: { args: [], nonblocking: true } } });
+// @ts-expect-error
+cc({ source: "./lib.c", symbols: { sleep: callable } });
+// @ts-expect-error
+viewSource({ sleep: { args: [], nonblocking: true } });
+// @ts-expect-error
+viewSource({ args: [], nonblocking: true }, true);
 
 tsd.expectType<number>(read.u8(ptr));
 tsd.expectType<number>(read.u8(ptr, 0));

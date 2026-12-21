@@ -44,5 +44,6 @@ Things to check for a successful upgrade:
 
 - Did Source/JavaScriptCore/runtime/JSType.h change? The enum values must align with Bun's mirror in src/jsc/JSType.rs.
 - Do JavaScriptCore or WTF call ICU in another way (functions, arguments, number skeletons, pattern letters), or did icu/source.json change? src/icu has only what is called: see src/icu/README.md.
+- Did `ffiCall()` in Source/JavaScriptCore/ffi/FFICallHost.cpp or `JSFFIFunction::create()` in JSFFIFunction.cpp change? A `nonblocking` function of bun:ffi repeats both in src/jsc/bindings/JSCFFIBridge.cpp (`Bun__CreateJSCFFINonblockingFunction`, `Bun__FFINonblockingCall__*`).
 - Were there any changes to the WebCore code generator? If there are C++ compilation errors, check for differences in the generated reference code in vendor/WebKit/Source/WebCore/bindings/scripts/test/JS/
 - If the merge touched the fork's .github/workflows, the release tarball names must still match prebuiltSuffix() in scripts/build/deps/webkit.ts

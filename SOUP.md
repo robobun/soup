@@ -19499,6 +19499,427 @@ Files: `src/runtime/webcore/blob/file_lock.rs` (new), `src/runtime/webcore/FileL
 `test/integration/bun-types/fixture/bun.ts`,
 `test/aot/builtins/native-contract/host-instances.ts`.
 
+### 2026-12-21: `nonblocking: true` in `bun:ffi`, a native call that runs on another thread and returns a promise
+
+A function of `bun:ffi` runs where it is called, on the JavaScript thread. While the C function
+sleeps, listens or computes, no timer fires and no request is answered. oven-sh/bun#5490 has
+asked since September 2023 how to call a native function "without blocking the main thread". It
+has 14 votes and no pull request. In January 2024 an engineer of Replit wrote there that this
+kept Bun out of their production, and that they went to a Node-API module. The last request for
+the option of Deno is from 2026-12-03. The docs said "Async functions are not supported". Now a
+symbol takes that option:
+
+```ts
+import { dlopen } from "bun:ffi";
+
+const {
+  symbols: { sleep, abs },
+} = dlopen("libc.so.6", {
+  sleep: { args: ["u32"], returns: "u32", nonblocking: true },
+  abs: { args: ["i32"], returns: "i32" },
+});
+
+const slept = sleep(1); // a Promise, at once
+abs(-42); // 42, on this thread, as before
+setTimeout(() => console.log("the event loop runs"), 100);
+await slept; // a second later
+```
+
+The rules:
+
+- `dlopen()`, `linkSymbols()` and `CFunction()` take `nonblocking`, and so do `native.dlopen`
+  and the functions of `Bun.FFI` behind them. A call returns a promise at once. The arguments
+  are converted before that, as a blocking call converts them, and the promise resolves to what
+  the blocking function returns: `void` is `undefined`, an `i64` is a BigInt, a `cstring` is a
+  string or `null`. An argument that is not passed converts as `undefined` does.
+- What a blocking call throws rejects the promise, with the same error. Nothing is thrown where
+  the function is called.
+- The native function runs on a thread of a pool named `Bun FFI`, which only these calls use.
+  The pool has no thread before the first call and at most 32, for the process and its
+  Workers together. Deno has that limit off Windows, for each of its workers. Call 33 waits
+  for a thread, with no error. The work pool, which file I/O, `crypto` and compression wait
+  for, is not used: with `UV_THREADPOOL_SIZE=2` and 32 calls that do not return, `readFile()`
+  and `crypto.subtle.digest()` settle. A thread of the pool has a stack of 18 MB, which is
+  what the main thread has on macOS and on Windows.
+- A `TypedArray`, `DataView` or `ArrayBuffer` that is passed where the signature has a pointer
+  is kept alive and where it is until the native function has returned. It is not copied: the
+  native function sees the bytes that are there when it runs. A `transfer()` in that time
+  copies, and the buffer stays attached, as for a pending `fs.read()`. A resizable
+  `ArrayBuffer` and the buffer of a `WebAssembly.Memory` reject the promise, because `resize()`
+  and `grow()` free the bytes of a pinned buffer. A `SharedArrayBuffer` that grows is taken.
+  A buffer whose address `ptr()` gave to the function that makes the call is kept alive too,
+  but not in place.
+- A JavaScript string for a `cstring` is copied for the call and lives until the function
+  returns. A `cstring` result is copied on the thread of the call, as soon as the function has
+  returned, because the JavaScript thread reads the result later.
+- A `JSCallback` has to be `threadsafe`: the native function calls it from its own thread.
+  One that is not rejects the promise, in every form that leads to its address: the object,
+  its `ptr`, a BigInt, an object with a `ptr`, a `u64`, and a nonblocking function that is
+  made over its `ptr`. The calls that the native function made of a callback before it
+  returned run, in their order, before the promise settles. A `close()` of the callback while
+  the call is in flight, also the one of a `using` declaration, closes it at once. The native
+  function then calls nothing, and no other callback gets the entry of the closed one before
+  the call has returned.
+- `close()` unloads the library when the last call in flight has returned. From `close()` on, a
+  call rejects with the error that a function of a closed `cc()` library throws:
+  `bun:ffi: cannot call 'sleep' because its library was closed`. A blocking function of a closed
+  library still crashes, which the types call undefined behavior.
+- A call in flight keeps the process alive. `process.exit()` on the main thread does not wait
+  for it. A `Worker` ends only when its calls have returned: `worker.terminate()` and a
+  `process.exit()` in the Worker stop its script at once, and the `exit` event waits.
+- `nonblocking` is a boolean. `undefined`, `null` and `false` make a blocking function, and
+  anything else is a `TypeError` where the symbol is declared. The two kinds of function return
+  different things, so `1` and `"false"` make neither.
+- `cc()`, `JSCallback` and both forms of `viewSource()` throw a `TypeError` for `true`:
+  `nonblocking is only supported in bun:ffi dlopen/linkSymbols/CFunction, not in cc()`. A
+  function of `cc()` runs on another thread through `linkSymbols()` over its `ptr`, and the docs
+  show how.
+- In the types the key is on `FFICallableFunction`, which `dlopen()`, `linkSymbols()` and
+  `CFunction()` take. `cc()`, `JSCallback` and `viewSource()` take an `FFIFunction`, which
+  has no such key. So a declared `FFIFunction` goes where it went before, and
+  `nonblocking: true` is an error of the compiler at the four places that throw. A flag that
+  is a `boolean` and no literal gives `Promise<T> | T`.
+- The function has what a blocking one has: `name`, `length`, `ptr`, and `native`, which is the
+  function itself.
+
+How it is built.
+
+- Upstream makes the functions of `dlopen()` inside JavaScriptCore: a `JSC::JSFFIFunction` with
+  machine code for its signature, which the optimizing compilers call directly. That engine is
+  a prebuilt that a commit here cannot change, and it has no hook that moves the call to
+  another thread. So the commit is built on what the engine exports, and on what its own slow
+  path does in `ffiCall()`: `writeSlotFromJSValue()` converts each argument to a 64-bit slot,
+  the thunk of the signature (`Signature::invokeThunk()`, or `invokeThroughStub()` in a
+  `bun build --compile --aot` executable) enters the native function with the slots, and
+  `jsValueFromSlot()` converts the result. The thunk touches nothing of the VM. Here the first
+  step runs on the JavaScript thread, the second on the pool, and the third on the JavaScript
+  thread again.
+- Signatures are read in one place, `generate_symbol_for_function()`, and the functions of
+  `dlopen()`, `linkSymbols()` and `CFunction()` are made in one place,
+  `create_jsc_ffi_function()`. The reader has one more key, and an argument that each of its
+  seven callers has to give: `Nonblocking::Taken` or `Nonblocking::RefusedBy("cc()")`. The maker
+  has one branch. `src/js/bun/ffi.ts` and its second text are not changed, so `native.dlopen`
+  and `Bun.FFI.*`, which do not pass through that module, take the option too.
+- A nonblocking function is one `Zig::JSFFIFunction`, the cell of a Node-API function.
+  `Bun__CreateJSCFFINonblockingFunction()` in `JSCFFIBridge.cpp` puts the signature into its data
+  pointer and the address of the native function beside it, defines `ptr` and `native` with the
+  attributes that the engine gives them, and stores the library under a private name, so that
+  the function keeps its library alive. There is no new class and no field of the global
+  object. 1,000 such functions are 1,000 `Function` and 1,000 `NativeExecutable` cells, as
+  1,000 blocking ones are, and none is left after `close()` and a collection.
+- The host function of all of them, `Bun__FFI__callNonblocking`, is a bindgen export with
+  `rejects: true`. Its body is `src/runtime/ffi/nonblocking.rs`: 276 lines with one
+  `unsafe impl Send`, for the record of a call. The record is a C++ object
+  (`Bun::FFINonblockingCall`) with the slots, the signature and a `StringArena` of its own,
+  because the arena of the engine is a stack that a call empties when it returns, which is
+  before a nonblocking call runs. A `bun_jsc::Job` takes the record to the pool. What stays on
+  the JavaScript thread is the promise, the pins and roots of the arguments, and a guard of the
+  library and of each callback. The job drops them there when the native function has
+  returned, or when it never runs: also for a `Worker` that ends and for a test file that
+  `bun test --isolate` has left.
+- A buffer is pinned before its pointer is read. To pin a small typed array moves its bytes out
+  of the memory of the collector, once.
+- The pool is a `ThreadPool` of its own without spare threads, as `dns.lookup()` has one for
+  `getaddrinfo()`. It differs from that one in two points. The limit is a constant and not the
+  number of processors, so that the three calls of the issue, which never return, behave alike
+  on every machine. And it never falls back to the work pool: if the system refuses the first
+  thread, the call rejects.
+- `struct FFI` has two new fields, `closed` and `calls_in_flight`. `close()` sets the first and
+  drops the library only if the second is 0. Otherwise the guard of the last call drops it.
+- A call in flight holds each `JSCallback` that it was given with the count that the engine
+  keeps for a threadsafe callback: the calls that it has accepted and not made yet
+  (`tryBeginThreadsafeInvocation()`). The `close()` of the engine asks that count on every
+  path, also on the prototype of the cell, which `JSCallback.prototype.close` does not pass
+  through. With a count that is not zero it closes the callback and leaves its entry bound, so
+  a call of the entry finds a closed callback and does nothing. The guard of the call gives
+  the count back on the JavaScript thread, and the entry is free then.
+- A callback that is not threadsafe is known by its address. Every `JSCallback` comes from
+  one maker in the bridge, which keeps the entry addresses of those callbacks in a set for the
+  process, under a lock. `close()` takes an address out. The engine's own `close()` and a VM
+  that ends leave an address behind, and that is harmless: the address is in the memory of
+  the JIT or in the table of entries, where only the next callback can get it, and the maker
+  takes it out for a threadsafe one. A nonblocking call asks the set for each converted
+  pointer and each integer of 64 bits, and for the address that its function was made over.
+  An address that native code kept, or one inside a buffer, is not seen: oven-sh/WebKit#717,
+  which is open, queues such a call in the engine, and with it this check can go.
+- What a call has to keep for an argument is decided in the bridge, by a `switch` over the
+  types of the engine without a default, so a type that the engine gets later stops the
+  build. The Rust side has no list of pointer types any more. Two more such switches say
+  which types can be the address of a callback and which result is read from native memory.
+- `ptr()` roots its buffer for as long as the function that called it runs
+  (`FFIPointerRoots`, of upstream). The host function asks those roots for the buffer that
+  holds a converted address (`bufferAt()`, which is new) and roots that buffer for the call.
+  It does not pin it: to pin a small view moves its bytes away from the number.
+- The bridge repeats two functions of the engine: `ffiCall()` of `FFICallHost.cpp` and
+  `JSFFIFunction::create()`. The file of `ffiCall()` last changed on 2026-10-25, with the
+  ahead-of-time compiler. Such a change compiles here unseen, so the notes for an upgrade of
+  WebKit name both functions now. The maker of the function is provisional:
+  oven-sh/bun#49937 and oven-sh/WebKit#1118, two drafts, give `JSFFIFunction::create()` a host
+  function as a parameter. If such a function can be entered through its host function alone,
+  a nonblocking function is a `JSC::JSFFIFunction`, and the maker here goes.
+- A program that never says `nonblocking` pays for one more property read in each signature
+  that it declares, for 8 bytes in each library object, and for one operation on a hash set
+  under a lock where a `JSCallback` is made or closed. Its calls are what they were: a
+  blocking function is made by the same line of C++ as before, with the same machine code.
+- The table of built-ins of the ahead-of-time compiler names the key in its two lists of
+  signature fields. Without that name the differential test of the table fails for
+  `viewSource()` and `linkSymbols()` with `get "nonblocking" on argument 0`, which was tried.
+  The host function has no row: a bindgen export that only native code makes callable gets
+  none.
+
+What a review of the finished commit changed. The first version of this commit was pushed
+before its review had ended, with what the probes of the review had shown by then. The review
+ended half an hour later. It kept the feature and its shape, raised 37 points, and asked for an
+amend. This is that amend:
+
+- The types broke programs that never use the option. `new JSCallback(fn, definition)` with a
+  declared `FFIFunction`, and `cc()` over a `Record<string, FFIFunction>`, did not compile any
+  more, because the key was on `FFIFunction` and the two functions asked for `false`.
+  `test/js/bun/ffi/cc.test.ts` of this repository is such a program. The key is on a type of
+  its own now.
+- A flag that is a `boolean` was typed as a blocking function. The helper distributes over
+  the flag now, as the one of Deno does.
+- A plain `JSCallback` that was passed as its `ptr`, which the docs recommend for speed, was
+  not refused: the call never settled and the process never ended. Nine of ten forms got
+  through in the probes of the review. All ten reject now.
+- The first amend held a callback in `Bun__JSCFFICallbackClose()`, and the engine's own
+  `close()` does not pass through it. The hold is the count of the engine now. It also
+  changes what a `close()` under a call does: the first amend still called the callback, and
+  now nothing is called, because the engine refuses a call of a closed callback. What the
+  hold is for is the entry, which in a `bun build --compile --aot` executable the next
+  callback took.
+- `fn(ptr(buffer))` let the buffer be freed under the call when the function that made the
+  call had returned. In ten of ten runs of the review a new array at the same address was
+  overwritten. The call roots that buffer now.
+- A native function that needs between 4 and 8 MB of stack returned as a blocking call and
+  ended the process as a nonblocking one. The threads of the pool have 18 MB now.
+- One of the two programs for the ahead-of-time compiler printed two results in the order in
+  which they settled, and failed its driver in 3 of 19 runs of the review. It prints by the
+  place of the call now. A third program makes a nonblocking call where no memory can be made
+  executable. Its driver runs on the lanes for macOS, Windows and Alpine, which the first two
+  programs do not reach.
+- The child processes of four tests polled without a deadline. A call that was rejected
+  showed only as a timeout of five seconds and left a process behind. The polls have a
+  deadline of four seconds now, and a rejection that is not expected ends the child with 1.
+- 20 tests are new, for what no test held: the order of the callbacks and the promise, every
+  form of a plain callback, `ptr()` as a number and in an object, an object with a `ptr`, a
+  view that is passed for a `buffer` and for a `cstring`, the one move of a small view, a
+  view of a `SharedArrayBuffer` that is decoded while the native function writes it, what a
+  rejected call gives back, `close()` from a getter and from `valueOf()` while the arguments
+  are converted, a text result whose storage the next call of its thread overwrites, a first
+  thread that the system refuses (a `pthread_create()` that fails), 6 MB of stack,
+  collections under 1,000 calls of which most wait for a thread, a Worker that calls
+  `process.exit()`, a Worker that holds all 32 threads, and a function of `cc()` with its
+  `errno`. Two tests of a callback that is closed under its call say the opposite of what
+  they said. The check that a library is unloaded is for glibc alone now: `dlclose()` of musl
+  never unmaps.
+- The docs say what was missing: that calls run at the same time and the library has to be
+  thread-safe, that the native function must not call Node-API, whose `errno` a call sets,
+  that a buffer belongs to the native function until the promise settles and that a
+  `SharedArrayBuffer` is the way to share one, that small arrays move, the order of callbacks
+  and promise, what `process.exit()` does on the main thread, in a Worker and on macOS, and
+  that `close()` promises no unload.
+
+What the review asked for and did not get, each with the reason:
+
+- A branch in `Global::exit` that ends with `_exit()` while a call is in flight. A later
+  point of the same review advised against it, and it is not built: the fault is older than
+  the option, because a blocking call in a Worker shows it on the same builds (8 of 10 runs
+  here), and the review counts five ways into it, of which the branch closes one. It was
+  handed off as a fault of upstream, and the docs name macOS.
+- A budget of 32 calls for each VM in place of one pool for the process. It is a design of
+  its own, with a queue on each JavaScript thread. The docs say what one pool means for
+  Workers, and a test holds it.
+- One helper for the signature in the two makers of the bridge, and one pool type for
+  `dns.lookup()` and for these calls. Both rewrite lines of upstream that the daily rebase
+  has to carry.
+- Tests for a `Bun.ModuleGraph` that is disposed and for `bun test --isolate` under a call.
+  The review ran both and found that the call gives everything back. The docs have the
+  sentence.
+- A run on macOS and on Windows, and a release build of the parent for the cost of a
+  declaration. There is no such machine here, and the commit message says what ran where.
+- Three smaller tests: an exit handler of a library that runs under a call, which would fail
+  on the builds that end with `exit()` until that fault is fixed, a refused thread in an
+  ahead-of-time compiled executable, and `buffer_length` in the table of types.
+
+What it is not:
+
+- Not for `cc()`. A function of `cc()` is entered through a wrapper that TinyCC compiles, and
+  that wrapper converts arguments in its own way: the same value can reach C differently
+  through the engine. `linkSymbols()` over the `ptr` of the function is the way, with the
+  conversions of `dlopen()`, and the `cc()` library has to stay open until the calls have
+  settled.
+- A `JSCallback` whose address Bun cannot see is not refused and not held: one that native
+  code kept from an earlier call, and one whose address is inside a buffer. If it is not
+  threadsafe and the native function calls it from the pool, the callback does not run and
+  the native function does not return: the call never settles and its thread is lost to the
+  pool.
+- Deno runs a callback of such a call on the JavaScript thread and hands its result back to C.
+  Here a threadsafe callback runs later, and C gets no result, as the docs of threadsafe
+  callbacks say. The other behaviour needs a change in the engine.
+- Nothing ends a native function that runs. There is no `signal` and no timeout.
+- `worker.terminate()` waits without a limit for a call that never returns, and so does the
+  end of a Worker that called `process.exit()`. `process.exit()` on the main thread does not
+  wait: the process ends under a native function that runs. A release build on Linux ends
+  with `quick_exit()`, which runs no exit handler of a library. macOS ends with `exit()` and
+  Windows with `ExitProcess()` (read in `Global.rs`, not run). The debug build ends with
+  `exit()` too, and there a C++ library with a global map ended the process with an abort in
+  most runs, with a nonblocking call and with a blocking call in a Worker alike. The docs say
+  to let such calls return first.
+- With 32 calls that never return, call 33 never starts, and nothing says so. The pool is one
+  for the process, so a Worker with 32 such calls takes the threads of every other Worker and
+  of the main thread. Under `bun --hot` a module that starts three such calls fills the pool
+  with its tenth reload, because the calls of the old versions still run. The threads of
+  the pool do not end: a program that once had 32 calls in flight keeps 32 idle threads. A
+  Worker whose call still waits for a thread cannot be terminated before a thread is free.
+- The pool takes threads that the engine may ask for later. With `ulimit -u 3` the call
+  rejects with `bun:ffi: failed to start a thread for the nonblocking call`, and a second call
+  does too. With a limit that the 32 threads use up (40 calls under `ulimit -u 40`) the
+  process aborts in `WTF::Thread::create()`, where the compiler of the engine starts a thread
+  of its own and asserts that it gets one. A program without the calls survives that limit.
+- A number from `ptr()` keeps its buffer alive only where the function that called `ptr()`
+  makes the call before it returns or awaits. And it never keeps the bytes in place. The
+  bytes of a typed array of up to 1,000 elements move when its `.buffer` is first read, or
+  when the array is first passed to a nonblocking call: `ptr()` returns another address after
+  that, also on Bun 1.4.3, and a native function that got the first number writes to the old
+  place. The docs say to pass the buffer, which is pinned before its address is read.
+- The native function and the script share a buffer while the call runs. Script that reads it
+  in that time reads what is written so far. One reader of upstream is not safe then:
+  `buffer.toString("utf8")` measures the text, allocates, and converts with no bound, so
+  bytes that change between the two steps make it write past its allocation. It needs no FFI:
+  AddressSanitizer reports a heap-buffer-overflow in `non_ascii_to_utf16_alloc()` for a
+  32 MB buffer that is decoded while a `fs.read()` fills it. That fault is upstream's and is
+  not fixed here. The docs say to leave the buffer alone until the promise has settled.
+- Each call can run on another thread of the pool, and calls that are not awaited one by one
+  run at the same time. So the library has to be thread-safe, and its `errno` is that of the
+  thread of the call: a blocking call that reads it afterwards reads the one of the
+  JavaScript thread. The docs show a wrapper in C that returns the error through a pointer.
+  A native function that calls Node-API from there is not stopped.
+- Struct arguments by value, the first pick of the day, are not here. They need the thunks of
+  the engine, which are in the WebKit fork.
+
+Numbers, on 12 processors. The release build is one of this commit without LTO, made for these
+numbers and to run the tests without AddressSanitizer:
+
+- The pool has 0 threads before the first call, 2 after one call, and 32 while 40 calls wait in
+  native code. The 8 others run after the first have returned.
+- A call with its `await` takes 10 to 13 microseconds on the release build when the function
+  returns at once, and about 1 when 5,000 calls are started together. A blocking call takes 5 or
+  6 nanoseconds there. On the debug build the three numbers are 42, 30 and 50. So the option is
+  for a function that takes longer than the way to the pool and back.
+- After 12,000 calls that were awaited, 2,000 of them with a typed array, the heap has 3 objects
+  more and no protected object, and the array can be transferred again. After 6,000 calls with
+  a threadsafe callback, half of them with a callback of their own that is closed right after
+  the call is made, the heap has 10 objects more, and the one callback that is still open is
+  the one cell of its kind. Of the 3,000 callbacks that were closed, 4 or 5 were called: where
+  the native function was faster than the `close()`.
+- Three blocking functions, one each of `dlopen()`, `linkSymbols()` and `CFunction()`, still
+  get 3 call stubs and the direct calls of both optimizing compilers
+  (`$vm.ffiCompileCounts()` on the debug build). A nonblocking function gets none.
+- The new code is 8.8 KB in the release binary, which `llvm-nm` sums over 33 symbols. The
+  stripped binary has 157,788,096 bytes, as many as with the first version of the commit.
+- A thread of the pool has a stack of 18 MB on the release build and of 32 MB on the debug
+  build, where every pool thread of a build with AddressSanitizer asks for that. The main thread
+  has 8 MB.
+- Not measured: the instructions of a blocking call and of a declaration before and after the
+  commit, and the size of a binary with LTO. They need a release build of the parent, and the
+  container ran out of memory on a build with LTO the day before.
+
+The rebase of the day, onto 7 commits of upstream (oven-sh/bun@00feebc7061). Nothing was
+dropped, and the stack has 106 patches with this one.
+
+- No patch had a conflict in its text. One patch merged and did not build: the cursors of
+  `Bun.SQL`. oven-sh/bun#51218 moved the functions that deliver the result of a query from a
+  slot of the VM into the `GlobalScope` object of their realm, and `Cursor.rs` read the slot.
+  It asks `realm_callback()` now, as upstream's `on_result` does. The fix is folded into the
+  patch, and the 106 tests of `postgres-cursor.test.ts` pass.
+- The first build of the day ended in the middle: with the 14 jobs that the build starts by
+  default, `rustc` ran out of the 16 GB of the container on `bun_aot`. `bun bd -j5` builds.
+- The 172 test files that the stack touches ran on a debug build of the rebased stack with this
+  commit, one process each: 23,055 tests pass. 19 fail, none for a reason in the stack. 17 are
+  those of the days before: nine of `sql.test.ts`, three of `sql-debug.test.ts` (the MariaDB of
+  the container refuses `root`), and one each of `test-aot.test.ts`, `serve.test.ts`,
+  `serve-types.test.ts`, `snapshot.test.ts` and `process.test.js`. Two are of
+  `bundler_compile_aot.test.ts`: they build several executables at once and are not done after
+  two minutes on the debug build, whose executables are 1.8 GB each.
+  `test-environment.test.ts` (174), `cli.test.ts` (170) and `watch.test.ts` (40) pass with a
+  timeout of two minutes and not with the default of five seconds. No build of upstream alone
+  was made to compare with.
+- Four of those files needed `bun install` in `test/` first. The image of the container has no
+  `semver`, `ms`, `change-case` and `pixelmatch`.
+- Five faults of upstream were found on the way and are not fixed here. Four were handed off.
+  The first two hand-offs were not taken up. The one for `process.exit()` went to a session of
+  its own, and the one for `ptr()` had no answer when this was written.
+  - On a debug build, a program that subtracts BigInts aborts under
+    `bun build --compile --aot`:
+    `function sub(a, b) { return a - b; } console.log(String(sub(2n ** 70n, 1n)));` ends with
+    `ASSERTION FAILED: vm.isInitializingObject()` in
+    `JSC::AOT::BigIntArithmetic::HeapPlace::finish()`. Every frame is in the prebuilt engine.
+    `test/aot/builtins/exports.test.ts` fails by it on the debug build.
+  - The decoder that writes past its allocation, under "What it is not".
+  - The address from `ptr()` that the first read of `.buffer` makes stale, also there.
+  - `process.exit()` where Bun ends with `exit()`: the exit handlers of a native library run
+    while another thread is still in the library. A blocking call in a Worker shows it.
+  - Not handed off, because only script that is written for it gets there: in an `--aot`
+    executable a blocking function of `dlopen()` stops at `ASSERTION FAILED: callback` if the
+    `ptr` getter of a later argument closes the `JSCallback` that an earlier argument was.
+- GitHub Actions is still off for the fork: no push since 2026-12-10 has a run, and a manual
+  run is refused with "Actions has been disabled for this repository". It is a setting of the
+  repository and was not changed from here. The source lints (270)
+  pass with the released Bun, as the workflow runs them, and on the debug build, where three
+  files need more than the five seconds of a test. The types test (32) passes. One of its
+  tests and the tests of the table of built-ins look for the `aot` folder of the engine, which
+  is in the prebuilt WebKit here: `AOT_ENGINE_DIRECTORY` names it.
+
+With this commit: `ffi.test.js` has 48 new tests. 47 pass on the debug build, and all 48 on the
+release build. The one for a function of `cc()` is skipped on the debug build, as the tests of
+`cc()` are: TinyCC is not run under AddressSanitizer. On the debug build they passed six runs in
+a row, and twice under `BUN_JSC_validateExceptionChecks=1`, `BUN_DESTRUCT_VM_ON_EXIT=1` and
+LeakSanitizer, which finds no leak in them. On the release build they passed eight runs in a
+row. No test waits for a time. A native function of the fixture waits at a gate, an `int32` that
+the test writes to, so the test decides when a call ends, and a clock is read only for the
+deadline of a poll in a child process. The tests are about the thread of the call and its stack,
+timers and file reads while three calls wait, the five ways to declare such a function, every
+type of argument and result against the blocking function, texts and a text result that is
+overwritten, ten kinds of buffer under a collection and a `transfer()`, the one move of a small
+view, shared memory that is read while it is written, a buffer behind `ptr()` and an object with
+a `ptr`, the buffers that are refused, a callback in every form and its calls before the
+promise, a callback that is closed or disposed under its calls, `close()` of a library with a
+call in flight and from inside the conversion of an argument, what a rejected call gives back,
+the values of the option, a function of `cc()` and its `errno`, the properties of the function,
+collections under a thousand calls, the 32 threads with a work pool of two, a first thread that
+is refused, the end of a process with a call in flight and with one that never returns, a Worker
+that is terminated and one that calls `process.exit()` under a call, a Worker that holds every
+thread, and a Bun without the JIT. On the released 1.4.3 (`USE_SYSTEM_BUN=1`) the block fails in
+its `beforeAll`: a function that ignored the option would never come back from a gate. The whole
+file has 204 tests that pass on the debug build and 205 on the release build, and the other test
+files of `test/js/bun/ffi` pass. Three programs are for the ahead-of-time compiler. Two under
+`test/aot/parallel` pass in the four ways of the runner, and one under
+`test/aot/without-executable-memory` passes where no memory can be made executable. Of the tests
+of the table of built-ins, the rows of `bun:ffi` pass the differential test and
+`native-contract`, and `rows-of-the-host`, `own-properties` and `proven-returns` pass. The
+source lints (270) and the types test (32) pass. Two checks ran on the commit before its first
+amend, and not again: `cargo check` of `bun_runtime` for Windows on x64 and for macOS on arm64,
+and the 172 test files of the stack. `JSCFFIBridge.cpp` compiles with `BUN_DISABLE_FFI`, which a
+`--ffi=off` build defines. Nothing ran on Windows or macOS, and no `--ffi=off` build was linked.
+One thing has no test of its own: that the entry of a closed callback is kept in an
+ahead-of-time compiled executable can only fail the second program there, and only because the
+next callback gets the entry of the closed one, which the pinned engine does and no line
+promises.
+
+Files: `src/runtime/ffi/nonblocking.rs` (new), `src/runtime/ffi/ffi_body.rs`,
+`src/runtime/ffi/ffi.bind.ts`, `src/runtime/ffi/mod.rs`, `src/jsc/bindings/JSCFFIBridge.cpp`,
+`src/jsc/bindings/FFIPointerRoots.cpp`, `src/jsc/bindings/FFIPointerRoots.h`,
+`src/jsc/bindings/BunClientData.h`, `src/codegen/builtins/host/globals.builtins.ts`,
+`packages/bun-types/ffi.d.ts`, `docs/runtime/ffi.mdx`, `.claude/commands/upgrade-webkit.md`,
+`test/js/bun/ffi/ffi.test.js`, `test/js/bun/ffi/ffi-nonblocking-fixture.c` (new),
+`test/aot/parallel/what-bun-ffi-hands-out/a-function-that-is-declared-nonblocking-answers-a-promise.js`
+(new),
+`test/aot/parallel/what-bun-ffi-hands-out/a-callback-that-is-closed-under-a-nonblocking-call-is-not-called.js`
+(new), `test/aot/without-executable-memory/nonblocking-foreign-functions.ts` (new),
+`test/integration/bun-types/fixture/ffi.ts`,
+`test/internal/source-lints/vm-thread-door.inventory.json`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

@@ -115,6 +115,18 @@ unsafe extern "C" {
         return_type: u8,
         threadsafe: bool,
     ) -> JSValue;
+
+    /// `call` becomes the host function of what it returns.
+    fn Bun__CreateJSCFFINonblockingFunction(
+        global: *const JSGlobalObject,
+        symbol_name: *const EncodedSlice,
+        arg_types: *const u8,
+        arg_count: u32,
+        return_type: u8,
+        target: *mut c_void,
+        owner: JSValue,
+        call: jsc::JSHostFn,
+    ) -> JSValue;
 }
 
 /// `Ok(JSValue::ZERO)` is the C++ side's "could not create" without a
@@ -128,17 +140,34 @@ fn create_jsc_ffi_function(
     owner: JSValue,
 ) -> JsResult<JSValue> {
     let arg_types: Vec<u8> = function.arg_types.iter().map(|t| *t as u8).collect();
+    let arg_types_ptr = if arg_types.is_empty() {
+        core::ptr::null()
+    } else {
+        arg_types.as_ptr()
+    };
+    let arg_count = u32::try_from(arg_types.len()).expect("int cast");
+    if function.nonblocking {
+        // SAFETY: as below.
+        return jsc::call_check_slow(global, || unsafe {
+            Bun__CreateJSCFFINonblockingFunction(
+                global,
+                symbol_name,
+                arg_types_ptr,
+                arg_count,
+                function.return_type as u8,
+                target,
+                owner,
+                crate::generated_bindgen::ffi::Bun__FFI__callNonblocking,
+            )
+        });
+    }
     // SAFETY: `global` is a live JSC handle and `arg_types` outlives the call.
     jsc::call_check_slow(global, || unsafe {
         Bun__CreateJSCFFIFunction(
             global,
             symbol_name,
-            if arg_types.is_empty() {
-                core::ptr::null()
-            } else {
-                arg_types.as_ptr()
-            },
-            u32::try_from(arg_types.len()).expect("int cast"),
+            arg_types_ptr,
+            arg_count,
             function.return_type as u8,
             target,
             owner,
@@ -205,6 +234,10 @@ pub(crate) struct FFI {
     pub functions: ManuallyDrop<Cell<StringArrayHashMap<Function>>>,
     /// Leaked like `functions`, which call into it.
     pub shared_code: ManuallyDrop<Cell<Option<TCC::CompiledCode>>>,
+    /// `close()` was called. A nonblocking function of the library rejects from then on.
+    pub closed: Cell<bool>,
+    /// The nonblocking calls of the library that have not settled. Each can be inside `dylib`, on a thread of the FFI pool.
+    pub calls_in_flight: Cell<u32>,
 }
 
 impl Default for FFI {
@@ -213,6 +246,24 @@ impl Default for FFI {
             dylib: ManuallyDrop::new(Cell::new(None)),
             functions: ManuallyDrop::new(Cell::new(StringArrayHashMap::default())),
             shared_code: ManuallyDrop::new(Cell::new(None)),
+            closed: Cell::new(false),
+            calls_in_flight: Cell::new(0),
+        }
+    }
+}
+
+impl FFI {
+    /// A nonblocking call of the library starts. `call_ended` follows, on this thread.
+    pub(super) fn call_started(&self) {
+        self.calls_in_flight.set(self.calls_in_flight.get() + 1);
+    }
+
+    /// The native function of a nonblocking call has returned, or will never run. The last call of a closed library unloads it.
+    pub(super) fn call_ended(&self) {
+        let in_flight = self.calls_in_flight.get() - 1;
+        self.calls_in_flight.set(in_flight);
+        if in_flight == 0 && self.closed.get() {
+            self.dylib.set(None);
         }
     }
 }
@@ -979,7 +1030,12 @@ impl FFI {
             ));
         };
 
-        if let Some(val) = generate_symbols(global_this, &mut compile_c.symbols.map, symbols)? {
+        if let Some(val) = generate_symbols(
+            global_this,
+            &mut compile_c.symbols.map,
+            symbols,
+            Nonblocking::RefusedBy("cc()"),
+        )? {
             return Err(global_this.throw_value(val));
         }
 
@@ -1181,9 +1237,9 @@ impl FFI {
         }
 
         let lib = FFI {
-            dylib: ManuallyDrop::new(Cell::new(None)),
             shared_code: ManuallyDrop::new(Cell::new(Some(shared_code))),
             functions: ManuallyDrop::new(Cell::new(core::mem::take(&mut compile_c.symbols.map))),
+            ..FFI::default()
         };
 
         let js_object = lib.to_js(global_this);
@@ -1220,7 +1276,12 @@ impl FFI {
         let mut function = Function::default();
         let func = &mut function;
 
-        if let Some(val) = generate_symbol_for_function(global_this, interface, func)? {
+        if let Some(val) = generate_symbol_for_function(
+            global_this,
+            interface,
+            func,
+            Nonblocking::RefusedBy("JSCallback"),
+        )? {
             return Ok(val);
         }
 
@@ -1277,7 +1338,11 @@ impl FFI {
                 .filter_map(|function| function.compiled_code.take())
                 .for_each(TCC::CompiledCode::leak);
         }
-        self.dylib.set(None);
+        self.closed.set(true);
+        // A nonblocking call that is still running is inside the library, so the last of them unloads it.
+        if self.calls_in_flight.get() == 0 {
+            self.dylib.set(None);
+        }
         // C code with a `napi_env` can register callbacks into itself that are never unregistered, so leak it.
         let has_napi_env = functions.values().iter().any(Function::needs_napi_env);
         if let Some(code) = self.shared_code.take()
@@ -1295,7 +1360,12 @@ impl FFI {
         }
 
         let mut function = Function::default();
-        if let Some(val) = generate_symbol_for_function(global, object, &mut function)? {
+        if let Some(val) = generate_symbol_for_function(
+            global,
+            object,
+            &mut function,
+            Nonblocking::RefusedBy("viewSource"),
+        )? {
             return Ok(val);
         }
 
@@ -1323,7 +1393,12 @@ impl FFI {
         };
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        if let Some(val) = generate_symbols(global, &mut symbols, obj)? {
+        if let Some(val) = generate_symbols(
+            global,
+            &mut symbols,
+            obj,
+            Nonblocking::RefusedBy("viewSource"),
+        )? {
             // an error while validating symbols
             // keys/arg_types freed by Drop
             return Ok(val);
@@ -1479,7 +1554,7 @@ impl FFI {
         }
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        if let Some(val) = generate_symbols(global, &mut symbols, object)? {
+        if let Some(val) = generate_symbols(global, &mut symbols, object, Nonblocking::Taken)? {
             // an error while validating symbols
             return Ok(val);
         }
@@ -1603,7 +1678,7 @@ impl FFI {
         };
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        if let Some(val) = generate_symbols(global, &mut symbols, object)? {
+        if let Some(val) = generate_symbols(global, &mut symbols, object, Nonblocking::Taken)? {
             // an error while validating symbols
             return Ok(val);
         }
@@ -1673,7 +1748,9 @@ impl FFI {
         }
 
         let mut function = Function::default();
-        if let Some(err) = generate_symbol_for_function(global, options, &mut function)? {
+        if let Some(err) =
+            generate_symbol_for_function(global, options, &mut function, Nonblocking::Taken)?
+        {
             return Ok(err);
         }
         let Some(target) = function.symbol_from_dynamic_library else {
@@ -1700,10 +1777,20 @@ impl FFI {
     }
 }
 
+/// What the reader of a signature does with `nonblocking: true`.
+#[derive(Clone, Copy)]
+pub(super) enum Nonblocking {
+    /// It makes a function whose native call runs on the FFI pool.
+    Taken,
+    /// It makes no such function: an error, which names the API.
+    RefusedBy(&'static str),
+}
+
 pub(super) fn generate_symbol_for_function(
     global: &JSGlobalObject,
     value: JSValue,
     function: &mut Function,
+    nonblocking: Nonblocking,
 ) -> JsResult<Option<JSValue>> {
     jsc::mark_binding();
 
@@ -1763,6 +1850,24 @@ pub(super) fn generate_symbol_for_function(
         threadsafe = threadsafe_value.to_boolean();
     }
 
+    let mut is_nonblocking = false;
+    if let Some(nonblocking_value) = value.get(global, "nonblocking")?
+        && !nonblocking_value.is_null()
+    {
+        // The functions of the two kinds return different things, so nothing is guessed from another value.
+        if !nonblocking_value.is_boolean() {
+            return Ok(Some(global.to_invalid_arguments(format_args!(
+                "Expected \"nonblocking\" to be a boolean"
+            ))));
+        }
+        is_nonblocking = nonblocking_value.as_boolean();
+    }
+    if is_nonblocking && let Nonblocking::RefusedBy(api) = nonblocking {
+        return Ok(Some(global.to_invalid_arguments(format_args!(
+            "nonblocking is only supported in bun:ffi dlopen/linkSymbols/CFunction, not in {api}"
+        ))));
+    }
+
     'brk: {
         if let Some(ret_value) = value.get_truthy(global, "returns")? {
             if ret_value.is_any_int() {
@@ -1812,6 +1917,7 @@ pub(super) fn generate_symbol_for_function(
     function.arg_types = abi_types;
     function.return_type = return_type;
     function.threadsafe = threadsafe;
+    function.nonblocking = is_nonblocking;
 
     if let Some(ptr) = value.get(global, "ptr")? {
         if ptr.is_number() {
@@ -1837,6 +1943,7 @@ pub(super) fn generate_symbols(
     global: &JSGlobalObject,
     symbols: &mut StringArrayHashMap<Function>,
     object: &JSObject,
+    nonblocking: Nonblocking,
 ) -> JsResult<Option<JSValue>> {
     jsc::mark_binding();
 
@@ -1860,7 +1967,8 @@ pub(super) fn generate_symbols(
         }
 
         let mut function = Function::default();
-        if let Some(val) = generate_symbol_for_function(global, value, &mut function)? {
+        if let Some(val) = generate_symbol_for_function(global, value, &mut function, nonblocking)?
+        {
             return Ok(Some(val));
         }
         let base_name = prop.to_owned_slice_z();
@@ -1883,6 +1991,8 @@ pub(crate) struct Function {
     pub return_type: ABIType,
     pub arg_types: Vec<ABIType>,
     pub threadsafe: bool,
+    /// The native call runs on the FFI pool, and the function returns a promise.
+    pub nonblocking: bool,
     // allocator field dropped — global mimalloc
 }
 
@@ -1895,6 +2005,7 @@ impl Default for Function {
             return_type: ABIType::Void,
             arg_types: Vec::new(),
             threadsafe: false,
+            nonblocking: false,
         }
     }
 }

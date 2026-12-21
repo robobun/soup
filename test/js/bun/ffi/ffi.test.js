@@ -1,6 +1,19 @@
-import { afterAll, describe, expect, it } from "bun:test";
-import { existsSync } from "fs";
-import { bunEnv, bunExe, compileFixture, isDebug, isGlibcVersionAtLeast, isWindows, tempDir } from "harness";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { existsSync, readFileSync, realpathSync } from "fs";
+import {
+  bunEnv,
+  bunExe,
+  compileFixture,
+  isASAN,
+  isDebug,
+  isGlibc,
+  isGlibcVersionAtLeast,
+  isLinux,
+  isMusl,
+  isWindows,
+  tempDir,
+} from "harness";
+import { StringDecoder } from "node:string_decoder";
 import { platform } from "os";
 import { join } from "path";
 
@@ -11,6 +24,7 @@ import {
   dlopen,
   JSCallback,
   linkSymbols,
+  native,
   ptr,
   read,
   suffix,
@@ -21,9 +35,11 @@ import {
 
 let FFI_FIXTURE_PATH = null;
 let ABI_FIXTURE_PATH = null;
+let NONBLOCKING_FIXTURE_PATH = null;
 try {
   FFI_FIXTURE_PATH = compileFixture(import.meta.dir + "/ffi-test.c");
   ABI_FIXTURE_PATH = compileFixture(import.meta.dir + "/ffi-abi-fixture.c");
+  NONBLOCKING_FIXTURE_PATH = compileFixture(import.meta.dir + "/ffi-nonblocking-fixture.c");
 } catch (e) {
   if (!String(e?.message ?? e).includes("no C compiler")) throw e;
   console.warn(`[ffi.test] fixture-dependent tests skipped: ${e?.message ?? e}`);
@@ -1955,5 +1971,1355 @@ describe.skipIf(!ABI_FIXTURE_PATH)("ABI conformance", () => {
       cbM.close();
       cbL.close();
     }
+  });
+});
+
+describe.skipIf(!NONBLOCKING_FIXTURE_PATH || !ABI_FIXTURE_PATH || !FFI_FIXTURE_PATH)("nonblocking", () => {
+  const lib = NONBLOCKING_FIXTURE_PATH;
+
+  // A native function that waits at a gate returns after open(). So a test decides when a call ends, and nothing
+  // waits for a clock. See ffi-nonblocking-fixture.c.
+  const gate = () => new Int32Array(new SharedArrayBuffer(4));
+  const open = gate => Atomics.store(gate, 0, 1);
+  const isSet = flag => Atomics.load(flag, 0) === 1;
+  // One turn of the event loop.
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const until = async condition => {
+    while (!condition()) await turn();
+  };
+  // The class and the message of what a promise is rejected with, or undefined for one that is fulfilled.
+  const rejection = promise =>
+    promise.then(
+      () => undefined,
+      error => `${error.constructor.name}: ${error.message}`,
+    );
+
+  const addAtGate = { args: ["ptr", "i32", "i32"], returns: "i32", nonblocking: true };
+  const fillAtGate = { args: ["ptr", "ptr", "ptr", "u64", "u8"], returns: "void", nonblocking: true };
+  const refused = api => `nonblocking is only supported in bun:ffi dlopen/linkSymbols/CFunction, not in ${api}`;
+
+  // A function that ignored the option would block, and a call that waits at a gate would never return.
+  beforeAll(() => {
+    const library = dlopen(lib, { nb_nothing: { returns: "void", nonblocking: true } });
+    try {
+      expect(library.symbols.nb_nothing()).toBeInstanceOf(Promise);
+    } finally {
+      library.close();
+    }
+  });
+
+  it("the function returns a promise, and the native function runs on another thread", async () => {
+    const here = dlopen(lib, { nb_thread: { returns: "u64" } });
+    const there = dlopen(lib, { nb_thread: { returns: "u64", nonblocking: true } });
+    try {
+      const result = there.symbols.nb_thread();
+      expect(result).toBeInstanceOf(Promise);
+      const thread = await result;
+      expect(typeof thread).toBe("bigint");
+      expect(thread).not.toBe(here.symbols.nb_thread());
+    } finally {
+      here.close();
+      there.close();
+    }
+  });
+
+  it("a native function that uses 6 MB of stack returns", async () => {
+    const library = dlopen(lib, { nb_burn: { args: ["i32"], returns: "i32", nonblocking: true } });
+    try {
+      // More than the 4 MB that a thread of the work pool has in a release build for Linux or macOS. The function
+      // writes one byte in every 4096 of them, and returns how many it wrote.
+      expect(await library.symbols.nb_burn(6)).toBe((6 << 20) / 4096);
+    } finally {
+      library.close();
+    }
+  });
+
+  it("timers and file reads are served while three native calls wait", async () => {
+    const library = dlopen(lib, { nb_add_at_gate: addAtGate });
+    const { nb_add_at_gate } = library.symbols;
+    const g = gate();
+    try {
+      const all = Promise.all([nb_add_at_gate(g, 1, 2), nb_add_at_gate(g, 3, 4), nb_add_at_gate(g, 5, 6)]);
+      let isSettled = false;
+      all.finally(() => (isSettled = true)).catch(() => {});
+
+      // The timer is what is tested: it fires although none of the three calls can return.
+      const fired = Promise.withResolvers();
+      setTimeout(fired.resolve, 1);
+      await fired.promise;
+      expect((await Bun.file(import.meta.path).text()).length).toBeGreaterThan(0);
+      await turn();
+      expect(isSettled).toBe(false);
+
+      open(g);
+      expect(await all).toEqual([3, 7, 11]);
+    } finally {
+      open(g);
+      library.close();
+    }
+  });
+
+  it("dlopen(), linkSymbols(), CFunction() and the functions of Bun.FFI behind them take the option", async () => {
+    const signature = { args: ["i32", "i32"], returns: "i32", nonblocking: true };
+    const opened = dlopen(lib, { nb_add: signature });
+    const withAddress = { ...signature, ptr: opened.symbols.nb_add.ptr };
+    const linked = linkSymbols({ add: withAddress });
+    const openedByNative = native.dlopen(lib, { nb_add: signature });
+    const linkedByBunFFI = Bun.FFI.linkSymbols({ add: withAddress });
+    try {
+      const functions = {
+        dlopen: opened.symbols.nb_add,
+        linkSymbols: linked.symbols.add,
+        CFunction: new CFunction(withAddress),
+        "native.dlopen": openedByNative.symbols.nb_add,
+        "Bun.FFI.linkSymbols": linkedByBunFFI.symbols.add,
+      };
+      for (const [api, add] of Object.entries(functions)) {
+        const result = add(40, 2);
+        expect([api, result instanceof Promise]).toEqual([api, true]);
+        expect([api, await result]).toEqual([api, 42]);
+      }
+    } finally {
+      for (const library of [opened, linked, openedByNative, linkedByBunFFI]) library.close();
+    }
+  });
+
+  it("a call resolves to what a blocking call returns, for every type", async () => {
+    const signatures = {
+      abi_i8: { args: ["i8"], returns: "i8" },
+      abi_u8: { args: ["u8"], returns: "u8" },
+      abi_i16: { args: ["i16"], returns: "i16" },
+      abi_u16: { args: ["u16"], returns: "u16" },
+      abi_i32: { args: ["i32"], returns: "i32" },
+      abi_u32: { args: ["u32"], returns: "u32" },
+      abi_i64: { args: ["i64"], returns: "i64" },
+      abi_u64: { args: ["u64"], returns: "u64" },
+      abi_f32: { args: ["f32"], returns: "f32" },
+      abi_f64: { args: ["f64"], returns: "f64" },
+      abi_bool: { args: ["bool"], returns: "bool" },
+      abi_char: { args: ["char"], returns: "char" },
+      abi_sum_i32_x10: { args: Array(10).fill("i32"), returns: "i64" },
+      abi_sum_f64_x10: { args: Array(10).fill("f64"), returns: "f64" },
+      abi_sum_f32_x10: { args: Array(10).fill("f32"), returns: "f64" },
+      abi_sum_u8_x12: { args: Array(12).fill("u8"), returns: "i64" },
+      abi_mix12: { args: Array.from({ length: 12 }, (_, index) => (index % 2 ? "f64" : "i32")), returns: "f64" },
+      abi_mix_i64f64: { args: Array.from({ length: 10 }, (_, index) => (index % 2 ? "f64" : "i64")), returns: "i64" },
+      abi_bools_x10: { args: Array(10).fill("bool"), returns: "i32" },
+    };
+    const fast = {
+      abi_i64: { args: ["i64_fast"], returns: "i64_fast" },
+      abi_u64: { args: ["u64_fast"], returns: "u64_fast" },
+    };
+    const pointers = { identity_ptr: { args: ["ptr"], returns: "ptr" } };
+    const count = length => Array.from({ length }, (_, index) => index + 1);
+    const cases = [
+      [signatures, "abi_i8", -128],
+      [signatures, "abi_u8", 255],
+      [signatures, "abi_i16", -32768],
+      [signatures, "abi_u16", 65535],
+      [signatures, "abi_i32", -2147483648],
+      [signatures, "abi_u32", 4294967295],
+      [signatures, "abi_i64", -(2n ** 63n)],
+      [signatures, "abi_u64", 2n ** 64n - 1n],
+      [signatures, "abi_f32", 0.1],
+      [signatures, "abi_f64", Math.PI],
+      [signatures, "abi_f64", NaN],
+      [signatures, "abi_bool", true],
+      [signatures, "abi_bool", false],
+      [signatures, "abi_char", 65],
+      [signatures, "abi_sum_i32_x10", ...count(10)],
+      [signatures, "abi_sum_f64_x10", ...count(10).map(value => value + 0.5)],
+      [signatures, "abi_sum_f32_x10", ...count(10).map(value => value + 0.25)],
+      [signatures, "abi_sum_u8_x12", ...count(12).map(value => 255 - value)],
+      [signatures, "abi_mix12", ...count(12).map(value => (value % 2 ? value : value + 0.5))],
+      [signatures, "abi_mix_i64f64", ...count(10).map(value => (value % 2 ? 2n ** 40n + BigInt(value) : value + 0.5))],
+      [signatures, "abi_bools_x10", ...count(10).map(value => value % 3 === 0)],
+      [fast, "abi_i64", -42],
+      [fast, "abi_i64", -(2n ** 62n)],
+      [fast, "abi_u64", 42],
+      [fast, "abi_u64", 2n ** 63n],
+      [pointers, "identity_ptr", 1234],
+      [pointers, "identity_ptr", null],
+      [pointers, "identity_ptr", 2n ** 60n],
+    ];
+    const nonblocking = symbols =>
+      Object.fromEntries(
+        Object.entries(symbols).map(([name, signature]) => [name, { ...signature, nonblocking: true }]),
+      );
+    const path = symbols => (symbols === pointers ? FFI_FIXTURE_PATH : ABI_FIXTURE_PATH);
+    const libraries = new Map(
+      [signatures, fast, pointers].map(symbols => [
+        symbols,
+        { blocking: dlopen(path(symbols), symbols), nonblocking: dlopen(path(symbols), nonblocking(symbols)) },
+      ]),
+    );
+    try {
+      for (const [symbols, name, ...args] of cases) {
+        const library = libraries.get(symbols);
+        const expected = library.blocking.symbols[name](...args);
+        expect([name, args, await library.nonblocking.symbols[name](...args)]).toEqual([name, args, expected]);
+      }
+    } finally {
+      for (const { blocking, nonblocking } of libraries.values()) {
+        blocking.close();
+        nonblocking.close();
+      }
+    }
+  });
+
+  it("an argument that is not passed converts as undefined does, and a void function resolves to undefined", async () => {
+    const library = dlopen(lib, {
+      nb_add: { args: ["i32", "i32"], returns: "i32", nonblocking: true },
+      nb_nothing: { returns: "void", nonblocking: true },
+    });
+    try {
+      expect(await library.symbols.nb_add(40)).toBe(40);
+      expect(await library.symbols.nb_add(40, 2, 1000)).toBe(42);
+      expect(await library.symbols.nb_nothing()).toBeUndefined();
+    } finally {
+      library.close();
+    }
+  });
+
+  it("a value that the type refuses rejects the promise with the error of a blocking call", async () => {
+    const signature = { args: ["i32", "i32"], returns: "i32" };
+    const blocking = dlopen(lib, { nb_add: signature });
+    const nonblocking = dlopen(lib, { nb_add: { ...signature, nonblocking: true } });
+    try {
+      const thrown = (() => {
+        try {
+          blocking.symbols.nb_add(Symbol("not a number"), 1);
+        } catch (error) {
+          return error;
+        }
+      })();
+      expect(thrown).toBeInstanceOf(TypeError);
+
+      // Nothing is thrown where the function is called.
+      const result = nonblocking.symbols.nb_add(Symbol("not a number"), 1);
+      expect(result).toBeInstanceOf(Promise);
+      const rejected = await result.then(
+        () => undefined,
+        error => error,
+      );
+      expect(rejected).toBeInstanceOf(TypeError);
+      expect(rejected.message).toBe(thrown.message);
+    } finally {
+      blocking.close();
+      nonblocking.close();
+    }
+  });
+
+  it("a text is passed and returned as in a blocking call", async () => {
+    const texts = dlopen(FFI_FIXTURE_PATH, {
+      returns_cstring: { returns: "cstring", nonblocking: true },
+      returns_null_cstring: { returns: "cstring", nonblocking: true },
+      echoes_cstring: { args: ["cstring"], returns: "cstring", nonblocking: true },
+    });
+    const library = dlopen(lib, {
+      nb_strlen_at_gate: { args: ["ptr", "cstring"], returns: "u64", nonblocking: true },
+    });
+    const g = gate();
+    try {
+      expect(await texts.symbols.returns_cstring()).toBe("engine cstring");
+      expect(await texts.symbols.returns_null_cstring()).toBeNull();
+      expect(await texts.symbols.echoes_cstring("héllo, wörld ✓")).toBe("héllo, wörld ✓");
+      expect(await texts.symbols.echoes_cstring(Buffer.from("from a buffer\0"))).toBe("from a buffer");
+      expect(await texts.symbols.echoes_cstring(null)).toBeNull();
+
+      // Each call has the bytes of its own text for as long as it runs, also when the texts are garbage by then.
+      const lengths = Promise.all(
+        ["one", "a longer one", "héllo"].map(text => library.symbols.nb_strlen_at_gate(g, text + "!")),
+      );
+      await turn();
+      Bun.gc(true);
+      open(g);
+      expect(await lengths).toEqual([4n, 13n, 7n]);
+    } finally {
+      open(g);
+      texts.close();
+      library.close();
+    }
+  });
+
+  it("a text result is copied when the native function returns, before its storage is written again", async () => {
+    // The copy of the fixture that has nb_text_in_scratch(), which returns the one buffer of its thread.
+    const copy = compileFixture(import.meta.dir + "/ffi-nonblocking-fixture.c", {
+      flags: ["-DFFI_FIXTURE_WITH_SCRATCH"],
+    });
+    const library = dlopen(copy, { nb_text_in_scratch: { args: ["cstring"], returns: "cstring", nonblocking: true } });
+    // More calls than the pool has threads, so that a thread makes more than one.
+    const texts = Array.from({ length: 100 }, (_, index) => `text ${index}`);
+    try {
+      // The JS thread settles no promise while it starts the calls. So a text that it read from the buffer when it
+      // settles a promise would be that of a later call of the same thread.
+      expect(await Promise.all(texts.map(text => library.symbols.nb_text_in_scratch(text)))).toEqual(texts);
+    } finally {
+      library.close();
+    }
+  });
+
+  describe("what the native code writes to", () => {
+    const kinds = [
+      ["a small Uint8Array", () => new Uint8Array(16), true],
+      ["a large Uint8Array", () => new Uint8Array(1 << 20), true],
+      ["a Float64Array", () => new Float64Array(8), true],
+      ["a view in the middle of an ArrayBuffer", () => new Uint8Array(new ArrayBuffer(256), 64, 32), true],
+      // The ArrayBuffer of the pool belongs to every small Buffer, so the test does not transfer it.
+      ["a Buffer of the pool", () => Buffer.allocUnsafe(32), false],
+      ["a DataView", () => new DataView(new ArrayBuffer(64)), true],
+      ["an ArrayBuffer", () => new ArrayBuffer(64), true],
+      ["a view of a SharedArrayBuffer", () => new Uint8Array(new SharedArrayBuffer(64)), false],
+      // The other types that a buffer is passed for.
+      ["a Uint8Array for a `buffer`", () => new Uint8Array(16), true, "buffer"],
+      ["a Uint8Array for a `cstring`", () => new Uint8Array(16), true, "cstring"],
+    ];
+    it.each(kinds)("%s stays where it is until the call has returned", async (_, make, canTransfer, type = "ptr") => {
+      const library = dlopen(lib, { nb_fill_at_gate: { ...fillAtGate, args: ["ptr", "ptr", type, "u64", "u8"] } });
+      const g = gate();
+      const entered = gate();
+      // Nothing but the call holds what it writes to.
+      const start = () => {
+        const target = make();
+        return {
+          weak: new WeakRef(target),
+          call: library.symbols.nb_fill_at_gate(g, entered, target, target.byteLength, 0x5a),
+        };
+      };
+      try {
+        const { weak, call } = start();
+        await until(() => isSet(entered));
+        Bun.gc(true);
+        const target = weak.deref();
+        expect(target).toBeDefined();
+
+        const buffer = ArrayBuffer.isView(target) ? target.buffer : target;
+        const bytes = () =>
+          ArrayBuffer.isView(target) ? Buffer.from(buffer, target.byteOffset, target.byteLength) : Buffer.from(buffer);
+        // While the native code can write to the bytes, a transfer copies them and the buffer stays attached.
+        if (canTransfer) {
+          buffer.transfer();
+          expect(buffer.detached).toBe(false);
+        }
+
+        open(g);
+        await call;
+        expect(bytes().equals(Buffer.alloc(target.byteLength, 0x5a))).toBe(true);
+
+        if (canTransfer) {
+          buffer.transfer();
+          expect(buffer.detached).toBe(true);
+        }
+      } finally {
+        open(g);
+        library.close();
+      }
+    });
+
+    it("the first call moves the bytes of a small view that has no ArrayBuffer, and no later call does", async () => {
+      const library = dlopen(lib, { nb_fill_at_gate: fillAtGate });
+      // The gate is open, so each call returns at once.
+      const g = gate();
+      open(g);
+      const views = {
+        small: new Uint8Array(16),
+        smallOverAnArrayBuffer: new Uint8Array(new ArrayBuffer(16)),
+        large: new Uint8Array(1001),
+      };
+      const addresses = () => Object.values(views).map(view => ptr(view));
+      const fill = byte =>
+        Promise.all(
+          Object.values(views).map(view => library.symbols.nb_fill_at_gate(g, gate(), view, view.length, byte)),
+        );
+      try {
+        const before = addresses();
+        await fill(1);
+        const after = addresses();
+        await fill(2);
+        // The docs say so: an address that ptr() returned for such a view before the first call is not its address
+        // any more. Memory whose address native code keeps is to be a view over an ArrayBuffer.
+        expect({
+          movedByTheFirstCall: Object.keys(views).filter((_, index) => before[index] !== after[index]),
+          movedByTheSecondCall: Object.keys(views).filter((_, index) => after[index] !== addresses()[index]),
+          bytes: Object.values(views).map(view => view.every(byte => byte === 2)),
+        }).toEqual({ movedByTheFirstCall: ["small"], movedByTheSecondCall: [], bytes: [true, true, true] });
+      } finally {
+        library.close();
+      }
+    });
+
+    it("a view of a SharedArrayBuffer can be read as a text while the native function writes it", async () => {
+      const library = dlopen(lib, {
+        nb_rewrite_at_gate: { args: ["ptr", "ptr", "ptr", "u64"], returns: "void", nonblocking: true },
+      });
+      const g = gate();
+      const entered = gate();
+      const shared = Buffer.from(new SharedArrayBuffer(4096));
+      const decoder = new TextDecoder();
+      const stringDecoder = new StringDecoder("utf8");
+      try {
+        const call = library.symbols.nb_rewrite_at_gate(g, entered, shared, shared.length);
+        await until(() => isSet(entered));
+        // A reader measures the text and then converts it. Bytes that change between the two would make it write past
+        // what it allocated, so a reader takes a copy of shared memory first. Memory that is not shared has no such
+        // copy: the docs say to leave it alone until the promise has settled.
+        let longest = 0;
+        for (let round = 0; round < 200; round++) {
+          for (const text of [shared.toString("utf8"), decoder.decode(shared), stringDecoder.write(shared)]) {
+            longest = Math.max(longest, text.length);
+          }
+        }
+        open(g);
+        await call;
+        expect(longest).toBeWithin(1, shared.length + 1);
+      } finally {
+        open(g);
+        library.close();
+      }
+    });
+
+    const asNumber = address => address;
+    const inObject = address => ({ ptr: address });
+    it.each([
+      ["a small Uint8Array whose ptr() is passed", () => new Uint8Array(16), asNumber],
+      ["a large Uint8Array whose ptr() is passed", () => new Uint8Array(1 << 20), asNumber],
+      ["a small Uint8Array whose ptr() is passed in an object", () => new Uint8Array(16), inObject],
+      ["a large Uint8Array whose ptr() is passed in an object", () => new Uint8Array(1 << 20), inObject],
+    ])("%s is kept until the call has returned", async (_, make, pass) => {
+      const library = dlopen(lib, { nb_fill_at_gate: fillAtGate });
+      const g = gate();
+      const entered = gate();
+      // The function that called ptr() returns, and then nothing but the call holds the buffer.
+      const start = () => {
+        const target = make();
+        return {
+          weak: new WeakRef(target),
+          call: library.symbols.nb_fill_at_gate(g, entered, pass(ptr(target)), target.byteLength, 0x5a),
+        };
+      };
+      try {
+        const { weak, call } = start();
+        await until(() => isSet(entered));
+        Bun.gc(true);
+        const target = weak.deref();
+        expect(target).toBeDefined();
+
+        open(g);
+        await call;
+        expect(Buffer.alloc(target.byteLength, 0x5a).equals(target)).toBe(true);
+      } finally {
+        open(g);
+        library.close();
+      }
+    });
+
+    it("an object with a `ptr` is kept until the call has returned", async () => {
+      const library = dlopen(lib, { nb_fill_at_gate: fillAtGate });
+      const g = gate();
+      const entered = gate();
+      // Stands for native memory that a wrapper frees when its object is collected. The test keeps it.
+      const memory = new Uint8Array(16);
+      const collected = [];
+      const registry = new FinalizationRegistry(name => collected.push(name));
+      // Nothing but the call holds the object.
+      const start = () => {
+        const wrapper = { ptr: ptr(memory) };
+        registry.register(wrapper, "wrapper");
+        return {
+          weak: new WeakRef(wrapper),
+          call: library.symbols.nb_fill_at_gate(g, entered, wrapper, memory.byteLength, 0x5a),
+        };
+      };
+      try {
+        const { weak, call } = start();
+        await until(() => isSet(entered));
+        // The registry tells of an object that was collected in the turn after the collection.
+        Bun.gc(true);
+        await turn();
+        expect({ isAlive: weak.deref() !== undefined, collected }).toEqual({ isAlive: true, collected: [] });
+
+        open(g);
+        await call;
+        expect(memory.every(byte => byte === 0x5a)).toBe(true);
+      } finally {
+        open(g);
+        library.close();
+      }
+    });
+
+    it("a buffer that resize() or grow() can free is refused", async () => {
+      const library = dlopen(lib, { nb_fill_at_gate: fillAtGate });
+      const g = gate();
+      const entered = gate();
+      // The native function is not called. If it were, it would not wait.
+      open(g);
+      try {
+        const resizable = new Uint8Array(new ArrayBuffer(16, { maxByteLength: 64 }));
+        const memory = new Uint8Array(new WebAssembly.Memory({ initial: 1 }).buffer, 0, 16);
+        for (const target of [resizable, resizable.buffer, memory]) {
+          await expect(library.symbols.nb_fill_at_gate(g, entered, target, 16, 1)).rejects.toThrow(
+            "bun:ffi: a nonblocking function takes no resizable ArrayBuffer and no memory of a WebAssembly.Memory, which resize() and grow() free while the call runs",
+          );
+        }
+        expect(isSet(entered)).toBe(false);
+        expect(resizable.every(byte => byte === 0)).toBe(true);
+
+        // A SharedArrayBuffer that grows keeps its bytes where they are.
+        const growable = new Uint8Array(new SharedArrayBuffer(16, { maxByteLength: 64 }));
+        await library.symbols.nb_fill_at_gate(g, entered, growable, 16, 7);
+        expect(growable.every(byte => byte === 7)).toBe(true);
+      } finally {
+        library.close();
+      }
+    });
+  });
+
+  it("a JSCallback has to be threadsafe, in whatever form it reaches the function", async () => {
+    const signature = { args: ["i32"], returns: "void" };
+    const libraries = [];
+    const symbolsOf = library => {
+      libraries.push(library);
+      return library.symbols;
+    };
+    // nb_call_with(callback, value), with the callback declared as a type that can hold its address.
+    const taking = type => {
+      const symbols = { nb_call_with: { args: [type, "i32"], returns: "void", nonblocking: true } };
+      return symbolsOf(dlopen(lib, symbols)).nb_call_with;
+    };
+    const asCallback = taking("callback");
+    const asPointer = taking("ptr");
+    const asInteger = taking("u64");
+    // A nonblocking function whose native function is the JSCallback itself.
+    const over = callback => ({ ...signature, ptr: callback.ptr, nonblocking: true });
+    const linked = callback => symbolsOf(linkSymbols({ call: over(callback) })).call;
+    const passed =
+      'bun:ffi: a nonblocking function runs on another thread, so a JSCallback that is passed to it needs "threadsafe: true"';
+    const madeOver =
+      'bun:ffi: a nonblocking function runs on another thread, so a JSCallback that it is made over needs "threadsafe: true"';
+    // Each makes native code call the JSCallback with 7, on a thread of the pool.
+    const forms = [
+      ["the JSCallback", passed, callback => asCallback(callback, 7)],
+      ["its ptr", passed, callback => asCallback(callback.ptr, 7)],
+      ["its ptr as a BigInt", passed, callback => asCallback(BigInt(callback.ptr), 7)],
+      ["an object with its ptr", passed, callback => asCallback({ ptr: callback.ptr }, 7)],
+      ["the JSCallback as a number", passed, callback => asCallback(+callback, 7)],
+      ["the JSCallback for a `ptr`", passed, callback => asPointer(callback, 7)],
+      ["its ptr for a `ptr`", passed, callback => asPointer(callback.ptr, 7)],
+      ["its ptr for a `u64`", passed, callback => asInteger(callback.ptr, 7)],
+      ["a CFunction over its ptr", madeOver, callback => new CFunction(over(callback))(7)],
+      ["a function of linkSymbols() over its ptr", madeOver, callback => linked(callback)(7)],
+    ];
+    const received = [];
+    const plain = new JSCallback(() => void received.push("plain"), signature);
+    const threadsafe = new JSCallback(value => void received.push(value), { ...signature, threadsafe: true });
+    try {
+      for (const [form, message, call] of forms) {
+        expect({
+          form,
+          plain: await rejection(call(plain)),
+          threadsafe: await rejection(call(threadsafe)),
+          received: received.splice(0),
+        }).toEqual({ form, plain: "TypeError: " + message, threadsafe: undefined, received: [7] });
+      }
+      // The plain callback was never called. The turns are for a call of it that came late.
+      for (let i = 0; i < 3; i++) await turn();
+      expect(received).toEqual([]);
+    } finally {
+      plain.close();
+      threadsafe.close();
+      for (const library of libraries) library.close();
+    }
+  });
+
+  it("the calls that the native function made of a JSCallback have run when the promise settles", async () => {
+    const library = dlopen(lib, { nb_call_n: { args: ["callback", "i32"], returns: "void", nonblocking: true } });
+    const received = [];
+    const callback = new JSCallback(value => void received.push(value), {
+      args: ["i32"],
+      returns: "void",
+      threadsafe: true,
+    });
+    const inOrder = Array.from({ length: 100 }, (_, index) => index);
+    try {
+      for (const passed of [callback, callback.ptr]) {
+        await library.symbols.nb_call_n(passed, 100);
+        // Nothing else is awaited: the 100 calls ran before the promise settled, in the order of the native calls.
+        expect(received.splice(0)).toEqual(inOrder);
+      }
+    } finally {
+      callback.close();
+      library.close();
+    }
+  });
+
+  it("a JSCallback that is closed under its calls is closed at once, and those calls call nothing", async () => {
+    const library = dlopen(lib, {
+      nb_call_at_gate: { args: ["ptr", "callback", "i32"], returns: "void", nonblocking: true },
+    });
+    const signature = { args: ["i32"], returns: "void", threadsafe: true };
+    const received = [];
+    const receivedByNext = [];
+    const callback = new JSCallback(value => received.push(value), signature);
+    const address = callback.ptr;
+    const gates = [gate(), gate()];
+    let next;
+    try {
+      const calls = gates.map((g, index) => library.symbols.nb_call_at_gate(g, callback, index + 1));
+      callback.close();
+      // To close it once more is allowed.
+      callback.close();
+      // Both native functions have still to call the address. A callback that is made now does not get it.
+      next = new JSCallback(value => receivedByNext.push(value), signature);
+      expect({ ptr: callback.ptr, nextTookTheAddress: next.ptr === address }).toEqual({
+        ptr: null,
+        nextTookTheAddress: false,
+      });
+
+      open(gates[0]);
+      expect(await calls[0]).toBeUndefined();
+      open(gates[1]);
+      expect(await calls[1]).toBeUndefined();
+      // A call of a callback is delivered before the promise settles. These turns are for one that came late.
+      for (let i = 0; i < 3; i++) await turn();
+      expect({ received, receivedByNext }).toEqual({ received: [], receivedByNext: [] });
+    } finally {
+      gates.forEach(open);
+      callback.close();
+      next?.close();
+      library.close();
+    }
+  });
+
+  it("a JSCallback that `using` disposes under its call is closed at once, and that call calls nothing", async () => {
+    const library = dlopen(lib, {
+      nb_call_at_gate: { args: ["ptr", "callback", "i32"], returns: "void", nonblocking: true },
+    });
+    const signature = { args: ["i32"], returns: "void", threadsafe: true };
+    const received = [];
+    const receivedByNext = [];
+    const g = gate();
+    const start = () => {
+      using callback = new JSCallback(value => received.push(value), signature);
+      return { callback, call: library.symbols.nb_call_at_gate(g, callback, 7) };
+    };
+    let next;
+    try {
+      const { callback, call } = start();
+      next = new JSCallback(value => receivedByNext.push(value), signature);
+      expect(callback.ptr).toBe(null);
+
+      open(g);
+      expect(await call).toBeUndefined();
+      for (let i = 0; i < 3; i++) await turn();
+      expect({ received, receivedByNext }).toEqual({ received: [], receivedByNext: [] });
+    } finally {
+      open(g);
+      next?.close();
+      library.close();
+    }
+  });
+
+  it("close() leaves the library loaded until the calls in flight have returned", async () => {
+    // A copy of the fixture that nothing else has open, so that to close it is to unload it.
+    const copy = compileFixture(import.meta.dir + "/ffi-nonblocking-fixture.c", { flags: ["-DFFI_FIXTURE_TO_CLOSE"] });
+    const isLoaded = () => readFileSync("/proc/self/maps", "utf8").includes(realpathSync(copy));
+    const library = dlopen(copy, { nb_add_at_gate: addAtGate });
+    const { nb_add_at_gate } = library.symbols;
+    const g = gate();
+    try {
+      const inFlight = nb_add_at_gate(g, 40, 2);
+      library.close();
+      if (isLinux) expect(isLoaded()).toBe(true);
+      // For a new call the library is closed.
+      await expect(nb_add_at_gate(g, 1, 1)).rejects.toThrow(
+        new TypeError("bun:ffi: cannot call 'nb_add_at_gate' because its library was closed"),
+      );
+
+      open(g);
+      expect(await inFlight).toBe(42);
+      // The dlclose() of musl never unmaps a library.
+      if (isGlibc) expect(isLoaded()).toBe(false);
+      // To close it once more is allowed.
+      library.close();
+    } finally {
+      open(g);
+    }
+  });
+
+  it("a call that is rejected gives back its buffers and its library", async () => {
+    const copy = compileFixture(import.meta.dir + "/ffi-nonblocking-fixture.c", {
+      flags: ["-DFFI_FIXTURE_TO_CLOSE_AFTER_REJECTIONS"],
+    });
+    const isLoaded = () => readFileSync("/proc/self/maps", "utf8").includes(realpathSync(copy));
+    const library = dlopen(copy, { nb_fill_at_gate: fillAtGate });
+    const plain = new JSCallback(() => {}, { args: ["i32"], returns: "void" });
+    // The last three arguments of a call, and what it is rejected with. Its first argument is a buffer, which is
+    // pinned by then.
+    const rejections = [
+      [[new Uint8Array(8), Symbol("not a number"), 1], "TypeError: bun:ffi cannot convert argument to 'u64'"],
+      [
+        [new Uint8Array(new ArrayBuffer(8, { maxByteLength: 16 })), 0, 1],
+        "TypeError: bun:ffi: a nonblocking function takes no resizable ArrayBuffer and no memory of a WebAssembly.Memory, which resize() and grow() free while the call runs",
+      ],
+      [
+        [plain, 0, 1],
+        'TypeError: bun:ffi: a nonblocking function runs on another thread, so a JSCallback that is passed to it needs "threadsafe: true"',
+      ],
+      [
+        [
+          {
+            get ptr() {
+              throw new RangeError("from the getter");
+            },
+          },
+          0,
+          1,
+        ],
+        "RangeError: from the getter",
+      ],
+    ];
+    try {
+      for (const [lastThree, error] of rejections) {
+        // Passed as the gate, and open: a native function that ran after all would return, and write nothing.
+        const first = new Uint8Array(64).fill(1);
+        const rejected = await rejection(library.symbols.nb_fill_at_gate(first, gate(), ...lastThree));
+        // A buffer that were still pinned would be copied, and would stay attached.
+        first.buffer.transfer();
+        expect({ rejected, isGivenBack: first.buffer.detached }).toEqual({ rejected: error, isGivenBack: true });
+      }
+      if (isLinux) expect(isLoaded()).toBe(true);
+      library.close();
+      // A call that were still counted as in flight would keep the library loaded.
+      if (isGlibc) expect(isLoaded()).toBe(false);
+    } finally {
+      plain.close();
+      library.close();
+    }
+  });
+
+  it.each([
+    [
+      "a getter of `ptr`",
+      close => [
+        {
+          get ptr() {
+            close();
+            return 0;
+          },
+        },
+        0,
+        1,
+      ],
+    ],
+    [
+      "valueOf() of a number",
+      close => [
+        new Uint8Array(8),
+        0,
+        {
+          valueOf() {
+            close();
+            return 1;
+          },
+        },
+      ],
+    ],
+  ])("close() from %s under a call leaves the library loaded until the call is rejected", async (_, lastThree) => {
+    const copy = compileFixture(import.meta.dir + "/ffi-nonblocking-fixture.c", {
+      flags: ["-DFFI_FIXTURE_TO_CLOSE_IN_A_CONVERSION"],
+    });
+    const isLoaded = () => readFileSync("/proc/self/maps", "utf8").includes(realpathSync(copy));
+    const library = dlopen(copy, { nb_fill_at_gate: fillAtGate });
+    const entered = gate();
+    // Passed as the gate, and open: a native function that ran after all would return, and the call would resolve.
+    const first = new Uint8Array(64).fill(1);
+    let isLoadedInTheConversion;
+    const close = () => {
+      library.close();
+      if (isLinux) isLoadedInTheConversion = isLoaded();
+    };
+    try {
+      const rejected = await rejection(library.symbols.nb_fill_at_gate(first, entered, ...lastThree(close)));
+      first.buffer.transfer();
+      expect({ rejected, ran: isSet(entered), isGivenBack: first.buffer.detached }).toEqual({
+        rejected: "TypeError: bun:ffi: cannot call 'nb_fill_at_gate' because its library was closed",
+        ran: false,
+        isGivenBack: true,
+      });
+      if (isLinux) expect(isLoadedInTheConversion).toBe(true);
+      // No other call was in flight, so nothing keeps the library now.
+      if (isGlibc) expect(isLoaded()).toBe(false);
+    } finally {
+      library.close();
+    }
+  });
+
+  it("`nonblocking` is a boolean, and nothing else makes a function of one kind or the other", () => {
+    const signature = { ptr: 1, args: [], returns: "void" };
+    const message = 'Expected "nonblocking" to be a boolean';
+    for (const nonblocking of [1, 0, "true", "", {}, [], 1n, Symbol("true")]) {
+      expect(() => dlopen(lib, { nb_nothing: { returns: "void", nonblocking } })).toThrow(new TypeError(message));
+      expect(() => linkSymbols({ f: { ...signature, nonblocking } })).toThrow(new TypeError(message));
+      expect(() => new CFunction({ ...signature, nonblocking })).toThrow(new TypeError(message));
+      expect(() => new JSCallback(() => {}, { args: [], returns: "void", nonblocking })).toThrow(
+        new TypeError(message),
+      );
+      expect(() => viewSource({ f: { returns: "void", nonblocking } })).toThrow(new TypeError(message));
+      expect(() => viewSource({ returns: "void", nonblocking }, true)).toThrow(new TypeError(message));
+    }
+
+    // Without the option, and with `false`, the function blocks.
+    for (const nonblocking of [undefined, null, false]) {
+      const library = dlopen(lib, { nb_add: { args: ["i32", "i32"], returns: "i32", nonblocking } });
+      try {
+        expect(library.symbols.nb_add(40, 2)).toBe(42);
+      } finally {
+        library.close();
+      }
+      const callback = new JSCallback(() => {}, { args: [], returns: "void", nonblocking });
+      callback.close();
+      expect(viewSource({ returns: "void", nonblocking }, true)).toBeString();
+    }
+  });
+
+  it("JSCallback, viewSource() and cc() refuse a signature that is nonblocking", () => {
+    const signature = { args: [], returns: "void", nonblocking: true };
+    expect(() => new JSCallback(() => {}, signature)).toThrow(new TypeError(refused("JSCallback")));
+    expect(() => viewSource({ f: signature })).toThrow(new TypeError(refused("viewSource")));
+    expect(() => viewSource(signature, true)).toThrow(new TypeError(refused("viewSource")));
+
+    // cc() reads the signatures before it compiles anything. A Bun without TinyCC has no cc() to refuse anything.
+    const thrownByCC = nonblocking => {
+      try {
+        cc({ source: join(import.meta.dir, "cc-fixture.c"), symbols: { main: { ...signature, nonblocking } } });
+      } catch (error) {
+        return /TinyCC is disabled/.test(error.message) ? undefined : [error.constructor, error.message];
+      }
+    };
+    expect(thrownByCC(true) ?? [TypeError, refused("cc()")]).toEqual([TypeError, refused("cc()")]);
+    const notBoolean = [TypeError, 'Expected "nonblocking" to be a boolean'];
+    expect(thrownByCC(1) ?? notBoolean).toEqual(notBoolean);
+  });
+
+  // TinyCC's setjmp/longjmp error handling conflicts with ASan, as cc.test.ts says.
+  it.skipIf(isASAN)("a function of cc() runs on another thread through linkSymbols(), with its errno", async () => {
+    // TinyCC has no headers of the C library. The variable is that of the thread that runs the function.
+    using dir = tempDir("ffi-nonblocking-cc", {
+      "out_of_range.c": `
+        #if defined(_WIN32)
+        extern int *_errno(void);
+        #define errno (*_errno())
+        #elif defined(__APPLE__)
+        extern int *__error(void);
+        #define errno (*__error())
+        #else
+        extern int *__errno_location(void);
+        #define errno (*__errno_location())
+        #endif
+        extern long strtol(const char *, char **, int);
+
+        // What a blocking call would have to read from errno afterwards comes back through \`error\`.
+        int out_of_range(const char *text, int *error) {
+          errno = 0;
+          strtol(text, 0, 10);
+          *error = errno;
+          return errno != 0;
+        }
+      `,
+    });
+    const signature = { args: ["cstring", "ptr"], returns: "i32" };
+    let compiled;
+    try {
+      compiled = cc({ source: join(String(dir), "out_of_range.c"), symbols: { out_of_range: signature } });
+    } catch (error) {
+      // A Bun without TinyCC has no cc().
+      if (/TinyCC is disabled/.test(error.message)) return;
+      throw error;
+    }
+    const linked = linkSymbols({
+      out_of_range: { ...signature, ptr: compiled.symbols.out_of_range.ptr, nonblocking: true },
+    });
+    try {
+      const ERANGE = 34;
+      const results = [];
+      for (const text of ["12", "123456789012345678901234567890"]) {
+        const error = new Int32Array(1).fill(-1);
+        results.push([await linked.symbols.out_of_range(text, error), error[0]]);
+      }
+      expect(results).toEqual([
+        [0, 0],
+        [1, ERANGE],
+      ]);
+    } finally {
+      linked.close();
+      // The calls have settled, so nothing runs in the compiled code.
+      compiled.close();
+    }
+  });
+
+  it("the function has the properties of a blocking function", () => {
+    const signature = { args: ["ptr", "i32", "i32"], returns: "i32" };
+    const blocking = dlopen(lib, { nb_add_at_gate: signature });
+    const nonblocking = dlopen(lib, { nb_add_at_gate: { ...signature, nonblocking: true } });
+    const describeFunction = fn => ({
+      type: typeof fn,
+      tag: Object.prototype.toString.call(fn),
+      isBelowFunction: Object.getPrototypeOf(fn) === Function.prototype,
+      name: fn.name,
+      length: fn.length,
+      isItsOwnNative: fn.native === fn,
+      properties: Object.entries(Object.getOwnPropertyDescriptors(fn)).map(([key, descriptor]) => [
+        key,
+        { ...descriptor, value: descriptor.value === fn ? "the function" : descriptor.value },
+      ]),
+    });
+    try {
+      expect(describeFunction(nonblocking.symbols.nb_add_at_gate)).toEqual(
+        describeFunction(blocking.symbols.nb_add_at_gate),
+      );
+      expect(nonblocking.symbols.nb_add_at_gate.ptr).toBeNumber();
+    } finally {
+      blocking.close();
+      nonblocking.close();
+    }
+  });
+
+  it("what a call holds survives collections, while it waits for a thread and while it runs", async () => {
+    const symbols = {
+      nb_strlen_at_gate: { args: ["ptr", "cstring"], returns: "u64", nonblocking: true },
+      nb_fill_at_gate: fillAtGate,
+    };
+    // In a function of its own: when it has returned, nothing but the calls holds the library, the functions and the
+    // arguments. There are more calls than threads, so most of them wait for a thread at first.
+    const start = (g, round, written) => {
+      const library = dlopen(lib, symbols);
+      const { nb_strlen_at_gate, nb_fill_at_gate } = library.symbols;
+      const terminated = (bytes, length) => bytes.fill(0x78, 0, length);
+      const lengths = [];
+      const expected = [];
+      for (let index = 0; index < 100; index++) {
+        const length = 1 + ((round * 7 + index) % 200);
+        let text;
+        switch (index % 5) {
+          case 0:
+            text = terminated(new Uint8Array(length + 1), length);
+            break;
+          case 1:
+            text = terminated(Buffer.alloc(length + 1), length);
+            break;
+          case 2:
+            text = terminated(new Uint8Array(new ArrayBuffer(length + 1)), length).buffer;
+            break;
+          case 3:
+            text = Buffer.alloc(length, "x").toString();
+            break;
+          case 4:
+            // ptr() is called here, by the function that makes the call: that is what keeps the buffer.
+            text = { ptr: ptr(terminated(new Uint8Array(length + 1), length)) };
+            break;
+        }
+        lengths.push(nb_strlen_at_gate(g, text));
+        expected.push(BigInt(length));
+      }
+      // Nothing holds the promise of this call. It writes the byte of its round.
+      nb_fill_at_gate(g, gate(), written.subarray(round, round + 1), 1, 1);
+      return { lengths, expected };
+    };
+    const written = new Uint8Array(new SharedArrayBuffer(10));
+    // Bytes without an end. They take the place of a text that was collected, and strlen() does not stop in them.
+    const noise = [];
+    for (let round = 0; round < written.length; round++) {
+      const g = gate();
+      try {
+        const { lengths, expected } = start(g, round, written);
+        Bun.gc(true);
+        await turn();
+        Bun.gc(true);
+        for (let index = 0; index < 400; index++) noise.push(new Uint8Array(1 + (index % 201)).fill(0x79));
+        open(g);
+        Bun.gc(true);
+        expect(await Promise.all(lengths)).toEqual(expected);
+      } finally {
+        open(g);
+      }
+    }
+    await until(() => written.every(byte => byte === 1));
+  });
+
+  // A child process for each: the number of threads and the end of a process are those of a whole program.
+  const run = async (source, env = {}, files = {}) => {
+    using dir = tempDir("ffi-nonblocking", { "main.js": source, ...files });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js", lib],
+      env: { ...bunEnv, ...env },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode, signalCode: proc.signalCode };
+  };
+  const gates = `
+    const gate = () => new Int32Array(new SharedArrayBuffer(4));
+    const isSet = flag => Atomics.load(flag, 0) === 1;
+    const turn = () => new Promise(resolve => setImmediate(resolve));
+    // With a deadline: a program that waited for ever would end only when the test that waits for it times out.
+    const until = async (condition, what) => {
+      const deadline = performance.now() + 4000;
+      while (!condition()) {
+        if (performance.now() > deadline) throw new Error("waited 4 seconds for " + what);
+        await turn();
+      }
+    };
+    // For a call that is not to be rejected, and for a worker that is not to throw.
+    const fail = error => {
+      console.error(error);
+      process.exit(1);
+    };
+  `;
+
+  it.concurrent("32 calls run at a time, on threads that are not those of the work pool", async () => {
+    const source = `
+      import { dlopen } from "bun:ffi";
+      import { readFile } from "node:fs/promises";
+      ${gates}
+      const library = dlopen(process.argv[2], {
+        nb_fill_at_gate: { args: ["ptr", "ptr", "ptr", "u64", "u8"], returns: "void", nonblocking: true },
+      });
+      const g = gate();
+      const entered = Array.from({ length: 40 }, gate);
+      const outputs = entered.map(() => new Uint8Array(8));
+      const calls = entered.map((flag, index) =>
+        library.symbols.nb_fill_at_gate(g, flag, outputs[index], 8, index + 1).catch(fail),
+      );
+      const running = () => entered.filter(isSet).length;
+      await until(() => running() === 32, "32 calls to run");
+
+      // Both are jobs of the work pool, which has two threads here.
+      const digest = await crypto.subtle.digest("SHA-256", new Uint8Array(8));
+      const file = await readFile(import.meta.path);
+      const runningWhileParked = running();
+
+      Atomics.store(g, 0, 1);
+      await Promise.all(calls);
+      library.close();
+      console.log(JSON.stringify({
+        runningWhileParked,
+        workPool: [digest.byteLength, file.length > 0],
+        ran: running(),
+        filled: outputs.every((output, index) => output.every(byte => byte === index + 1)),
+      }));
+    `;
+    const { stdout, stderr, exitCode, signalCode } = await run(source, { UV_THREADPOOL_SIZE: "2" });
+    expect({ result: JSON.parse(stdout.trim() || "null"), stderr, exitCode, signalCode }).toEqual({
+      result: { runningWhileParked: 32, workPool: [32, true], ran: 40, filled: true },
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
+  it.concurrent("a call in flight keeps the process alive until it has settled", async () => {
+    const source = `
+      import { dlopen } from "bun:ffi";
+      ${gates}
+      const library = dlopen(process.argv[2], {
+        nb_add_at_gate: { args: ["ptr", "i32", "i32"], returns: "i32", nonblocking: true },
+      });
+      const g = gate();
+      library.symbols.nb_add_at_gate(g, 40, 2).then(result => {
+        library.close();
+        console.log("settled with", result);
+      }, fail);
+      // After this the event loop has nothing left but the call.
+      setImmediate(() => Atomics.store(g, 0, 1));
+    `;
+    expect(await run(source)).toEqual({ stdout: "settled with 42\n", stderr: "", exitCode: 0, signalCode: null });
+  });
+
+  it.concurrent("process.exit() does not wait for a call that never returns", async () => {
+    const source = `
+      import { dlopen } from "bun:ffi";
+      ${gates}
+      const library = dlopen(process.argv[2], { nb_forever: { args: ["ptr"], returns: "void", nonblocking: true } });
+      const entered = gate();
+      library.symbols.nb_forever(entered).catch(fail);
+      await until(() => isSet(entered), "the call to run");
+      console.log("the call runs");
+      process.exit(0);
+    `;
+    // With BUN_DESTRUCT_VM_ON_EXIT, which finds leaks in a test run, the process frees its VM, and a VM waits for
+    // its calls. A program does not set it.
+    const env = { BUN_DESTRUCT_VM_ON_EXIT: "0", ASAN_OPTIONS: "detect_leaks=0" };
+    expect(await run(source, env)).toEqual({ stdout: "the call runs\n", stderr: "", exitCode: 0, signalCode: null });
+  });
+
+  it.concurrent.skipIf(!isLinux || isMusl)(
+    "a call is rejected while the system starts no thread for the pool, and the next call runs",
+    async () => {
+      // As in node-dns.test.js: while the file "refuse" is there, pthread_create() fails for a thread that asks for
+      // the stack of the pool.
+      using shim = tempDir("ffi-nonblocking-shim", {
+        "shim.c": `
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <errno.h>
+          #include <pthread.h>
+          #include <unistd.h>
+          typedef int create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+          int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
+            size_t stack = 0;
+            if (attr) pthread_attr_getstacksize(attr, &stack);
+            if (stack == ${isASAN ? 32 : 18} << 20 && !access("refuse", F_OK)) {
+              return write(2, "refused\\n", 8) == 8 ? EAGAIN : EIO;
+            }
+            return ((create *)dlsym(RTLD_NEXT, "pthread_create"))(thread, attr, start, arg);
+          }
+        `,
+      });
+      const preloaded = compileFixture(join(String(shim), "shim.c"), { flags: ["-ldl"] });
+      const source = `
+        import { dlopen } from "bun:ffi";
+        import fs from "node:fs";
+        ${gates}
+        const library = dlopen(process.argv[2], {
+          nb_add_at_gate: { args: ["ptr", "i32", "i32"], returns: "i32", nonblocking: true },
+        });
+        const threadsOfThePool = () =>
+          fs.readdirSync("/proc/self/task").filter(id => {
+            try {
+              return fs.readFileSync("/proc/self/task/" + id + "/comm", "latin1").startsWith("Bun FFI");
+            } catch {
+              // The thread has ended.
+              return false;
+            }
+          }).length;
+
+        // The gates are open, so that a call that runs returns. The call that is refused has pinned its gate by then.
+        const pinned = new Int32Array(1).fill(1);
+        fs.writeFileSync("refuse", "");
+        const refused = library.symbols.nb_add_at_gate(pinned, 40, 2);
+        const isPromise = refused instanceof Promise;
+        let rejection;
+        refused.then(
+          sum => (rejection = "fulfilled with " + sum),
+          error => (rejection = error.constructor.name + ": " + error.message),
+        );
+        await until(() => rejection !== undefined, "the call that has no thread to settle");
+        const threadsWhileRefused = threadsOfThePool();
+        fs.unlinkSync("refuse");
+
+        pinned.buffer.transfer();
+        const next = await library.symbols.nb_add_at_gate(new Int32Array(1).fill(1), 40, 2).catch(fail);
+        library.close();
+        console.log(JSON.stringify({
+          isPromise,
+          rejection,
+          threadsWhileRefused,
+          isGivenBack: pinned.buffer.detached,
+          next,
+          hasThreadsAfterwards: threadsOfThePool() > 0,
+        }));
+      `;
+      const env = { LD_PRELOAD: [preloaded, bunEnv.LD_PRELOAD].filter(Boolean).join(":") };
+      const { stdout, stderr, exitCode, signalCode } = await run(source, env);
+      expect({ result: JSON.parse(stdout.trim() || "null"), stderr, exitCode, signalCode }).toEqual({
+        result: {
+          isPromise: true,
+          rejection: "Error: bun:ffi: failed to start a thread for the nonblocking call",
+          threadsWhileRefused: 0,
+          isGivenBack: true,
+          next: 42,
+          hasThreadsAfterwards: true,
+        },
+        // Of the shim: the pool asked for one thread.
+        stderr: "refused\n",
+        exitCode: 0,
+        signalCode: null,
+      });
+    },
+  );
+
+  it.concurrent("a Worker that is terminated ends when its call has returned", async () => {
+    const source = `
+      import { Worker } from "node:worker_threads";
+      ${gates}
+      const worker = file => new Worker(new URL(file, import.meta.url), { workerData: { path: process.argv[2], gate: g, entered } });
+      const g = gate();
+      const entered = gate();
+
+      const first = worker("./worker.js");
+      const result = Promise.withResolvers();
+      first.on("message", result.resolve);
+      first.on("error", fail);
+      await until(() => isSet(entered), "the call of the first worker to run");
+      Atomics.store(g, 0, 1);
+      console.log("the worker got", await result.promise);
+      await first.terminate();
+
+      Atomics.store(g, 0, 0);
+      Atomics.store(entered, 0, 0);
+      const second = worker("./worker.js");
+      second.on("error", fail);
+      await until(() => isSet(entered), "the call of the second worker to run");
+      const terminated = second.terminate();
+      // The thread of the worker is not ended under the native function.
+      Atomics.store(g, 0, 1);
+      await terminated;
+      console.log("terminated");
+    `;
+    // What the worker throws, also when its call is rejected, is an error event of the Worker.
+    const worker = `
+      import { dlopen } from "bun:ffi";
+      import { parentPort, workerData } from "node:worker_threads";
+      const library = dlopen(workerData.path, {
+        nb_fill_at_gate: { args: ["ptr", "ptr", "ptr", "u64", "u8"], returns: "void", nonblocking: true },
+      });
+      const output = new Uint8Array(4);
+      const call = library.symbols.nb_fill_at_gate(workerData.gate, workerData.entered, output, 4, 9);
+      // The library is unloaded when the call has returned, also in a worker that is terminated before that.
+      library.close();
+      await call;
+      parentPort.postMessage([...output]);
+    `;
+    expect(await run(source, {}, { "worker.js": worker })).toEqual({
+      stdout: "the worker got [ 9, 9, 9, 9 ]\nterminated\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
+  it.concurrent("a Worker that calls process.exit() ends when its call has returned", async () => {
+    const source = `
+      import { Worker } from "node:worker_threads";
+      ${gates}
+      const g = gate();
+      const entered = gate();
+      const exiting = gate();
+      const ranOn = gate();
+      const output = new Uint8Array(new SharedArrayBuffer(4));
+      const worker = new Worker(new URL("./worker.js", import.meta.url), {
+        workerData: { path: process.argv[2], gate: g, entered, exiting, ranOn, output },
+      });
+      worker.on("error", fail);
+      let exit;
+      worker.on("exit", code => (exit = { code, isFilled: output.every(byte => byte === 9) }));
+
+      // The exit handlers of the worker have run, and its native function is still in the library.
+      await until(() => isSet(exiting), "the worker to call process.exit()");
+      // A worker that is started only now, and has no call, comes to its end. The worker that waits for its call
+      // has not ended by then.
+      let hasOtherEnded = false;
+      new Worker("process.exit(0)", { eval: true }).on("error", fail).on("exit", () => (hasOtherEnded = true));
+      await until(() => hasOtherEnded, "a worker without a call to end");
+      const hasEndedUnderTheCall = exit !== undefined;
+
+      Atomics.store(g, 0, 1);
+      await until(() => exit !== undefined, "the exit event of the worker");
+      console.log(JSON.stringify({ hasEndedUnderTheCall, ...exit, ranOn: isSet(ranOn) }));
+    `;
+    const worker = `
+      import { dlopen } from "bun:ffi";
+      import { workerData } from "node:worker_threads";
+      ${gates}
+      const library = dlopen(workerData.path, {
+        nb_fill_at_gate: { args: ["ptr", "ptr", "ptr", "u64", "u8"], returns: "void", nonblocking: true },
+      });
+      // process.exit() ends the script of the worker where it is called: nothing sets this flag.
+      const ranOn = () => Atomics.store(workerData.ranOn, 0, 1);
+      library.symbols.nb_fill_at_gate(workerData.gate, workerData.entered, workerData.output, 4, 9).then(ranOn);
+      // The call keeps the library loaded. Without this the library would stay open when the worker has ended, and a
+      // build that looks for leaks at the end of the process would report what dlopen() allocated.
+      library.close();
+      process.on("exit", () => Atomics.store(workerData.exiting, 0, 1));
+      await until(() => isSet(workerData.entered), "the call to run");
+      process.exit(7);
+      ranOn();
+    `;
+    const { stdout, stderr, exitCode, signalCode } = await run(source, {}, { "worker.js": worker });
+    expect({ result: JSON.parse(stdout.trim() || "null"), stderr, exitCode, signalCode }).toEqual({
+      result: { hasEndedUnderTheCall: false, code: 7, isFilled: true, ranOn: false },
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
+  it.concurrent("the calls of a Worker and those of the main thread wait for the same 32 threads", async () => {
+    const source = `
+      import { dlopen } from "bun:ffi";
+      import { readFile } from "node:fs/promises";
+      import { Worker } from "node:worker_threads";
+      ${gates}
+      const library = dlopen(process.argv[2], { nb_add: { args: ["i32", "i32"], returns: "i32", nonblocking: true } });
+      const g = gate();
+      const entered = Array.from({ length: 32 }, gate);
+      const worker = new Worker(new URL("./worker.js", import.meta.url), {
+        workerData: { path: process.argv[2], gate: g, entered },
+      });
+      worker.on("error", fail);
+      let exitCode;
+      worker.on("exit", code => (exitCode = code));
+      await until(() => entered.every(isSet), "the 32 calls of the worker to run");
+
+      // Every thread of the pool is in a call of the worker. The file is read by a thread of the work pool: a thread
+      // for this call, if there were one, would have returned from nb_add() in that time too.
+      let sum = "pending";
+      library.symbols.nb_add(40, 2).then(value => (sum = value), fail);
+      await readFile(import.meta.path);
+      for (let i = 0; i < 3; i++) await turn();
+      const whileTheWorkerHasTheThreads = sum;
+
+      Atomics.store(g, 0, 1);
+      await until(() => sum !== "pending", "the call of the main thread to settle");
+      library.close();
+      await until(() => exitCode !== undefined, "the worker to end");
+      console.log(JSON.stringify({ whileTheWorkerHasTheThreads, afterwards: sum, exitCode }));
+    `;
+    const worker = `
+      import { dlopen } from "bun:ffi";
+      import { workerData } from "node:worker_threads";
+      const { path, gate, entered } = workerData;
+      const library = dlopen(path, {
+        nb_fill_at_gate: { args: ["ptr", "ptr", "ptr", "u64", "u8"], returns: "void", nonblocking: true },
+      });
+      const outputs = entered.map(() => new Uint8Array(1));
+      const fill = library.symbols.nb_fill_at_gate;
+      await Promise.all(entered.map((flag, index) => fill(gate, flag, outputs[index], 1, 1)));
+      library.close();
+      if (!outputs.every(output => output[0] === 1)) throw new Error("a call of the worker did not fill its output");
+    `;
+    const { stdout, stderr, exitCode, signalCode } = await run(source, {}, { "worker.js": worker });
+    expect({ result: JSON.parse(stdout.trim() || "null"), stderr, exitCode, signalCode }).toEqual({
+      result: { whileTheWorkerHasTheThreads: "pending", afterwards: 42, exitCode: 0 },
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
+  it.concurrent("without the JIT the function is refused as a blocking function is", async () => {
+    const source = `
+      import { dlopen } from "bun:ffi";
+      const messages = [false, true].map(nonblocking => {
+        try {
+          dlopen(process.argv[2], { nb_nothing: { returns: "void", nonblocking } }).close();
+          return "made";
+        } catch (error) {
+          return error.constructor.name + ": " + error.message;
+        }
+      });
+      console.log(JSON.stringify(messages));
+    `;
+    const { stdout, stderr, exitCode, signalCode } = await run(source, { BUN_JSC_useJIT: "0" });
+    const [blocking, nonblocking] = JSON.parse(stdout.trim() || "[]");
+    expect({ nonblocking, stderr, exitCode, signalCode }).toEqual({
+      nonblocking: blocking,
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+    expect(blocking).toBe("TypeError: bun:ffi requires the JIT");
   });
 });

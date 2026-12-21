@@ -11,6 +11,8 @@
 #[path = "ffi_body.rs"]
 mod ffi_body;
 
+pub(crate) mod nonblocking;
+
 #[path = "FFIObject.rs"]
 pub(crate) mod ffi_object_draft;
 

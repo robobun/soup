@@ -5,6 +5,8 @@
 #include <JavaScriptCore/AbstractSlotVisitorInlines.h>
 #include <JavaScriptCore/CallFrameInlines.h>
 #include <JavaScriptCore/Heap.h>
+#include <JavaScriptCore/JSArrayBuffer.h>
+#include <JavaScriptCore/JSArrayBufferView.h>
 #include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/VM.h>
 #include <wtf/Threading.h>
@@ -154,6 +156,25 @@ void FFIPointerRoots::add(JSC::JSCell* buffer, JSC::CallFrame* frameOfPtr)
         }
     }
     m_roots.insert(end, Root { buffer, *caller });
+}
+
+// A collection takes out a root before it frees the buffer of it, so each buffer here is a live cell.
+JSC::JSCell* FFIPointerRoots::bufferAt(const void* address) const
+{
+    auto holds = [address](const void* bytes, size_t length) {
+        return address >= bytes && address < static_cast<const uint8_t*>(bytes) + length;
+    };
+    for (size_t i = m_roots.size(); i--;) {
+        JSC::JSCell* buffer = m_roots[i].buffer;
+        if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(buffer)) {
+            if (holds(view->vector(), view->byteLength()))
+                return buffer;
+        } else if (auto* arrayBuffer = dynamicDowncast<JSC::JSArrayBuffer>(buffer)) {
+            if (holds(arrayBuffer->impl()->data(), arrayBuffer->impl()->byteLength()))
+                return buffer;
+        }
+    }
+    return nullptr;
 }
 
 // The mutator is stopped, so its stack can be read from the collector's thread too.

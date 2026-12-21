@@ -25,6 +25,10 @@ public:
 
     void add(JSC::JSCell* buffer, JSC::CallFrame* frameOfPtr);
 
+    // The buffer whose bytes hold `address`, or null. For a native call that goes on after the function that called
+    // `ptr()` has returned, and so has to keep the buffer itself.
+    JSC::JSCell* bufferAt(const void* address) const;
+
 private:
     void willGarbageCollect() final {}
     void didGarbageCollect(JSC::CollectionScope) final {}

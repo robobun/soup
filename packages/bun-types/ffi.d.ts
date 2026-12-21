@@ -521,12 +521,90 @@ declare module "bun:ffi" {
      * that cost is smaller than what you gain from running the function on a
      * separate thread.
      *
+     * A {@link JSCallback} that is passed to a {@link FFICallableFunction.nonblocking | nonblocking}
+     * function has to be threadsafe.
+     *
      * @default false
      */
     readonly threadsafe?: boolean;
   }
 
-  type Symbols = Readonly<Record<string, FFIFunction>>;
+  /**
+   * The definition of a function that {@link dlopen}, {@link linkSymbols} or
+   * {@link CFunction} makes callable from JavaScript.
+   *
+   * {@link cc}, {@link JSCallback} and {@link viewSource} take an
+   * {@link FFIFunction}, which has no `nonblocking`.
+   */
+  interface FFICallableFunction extends FFIFunction {
+    /**
+     * Run the native function on another thread, and return a `Promise` for
+     * its result.
+     *
+     * A call returns at once. The native function runs on a thread of a pool
+     * that only these calls use, so timers, I/O and the rest of the event
+     * loop go on while it runs. The promise resolves to what a blocking call
+     * returns, and rejects with what a blocking call throws.
+     *
+     * Supported by {@link dlopen}, {@link linkSymbols} and {@link CFunction}.
+     * {@link cc}, {@link JSCallback} and {@link viewSource} throw a
+     * `TypeError` for `true`.
+     *
+     * The threads:
+     *
+     * - At most 32 calls run at a time in the process, the calls of its
+     *   `Worker`s included. The calls after that wait for one of them to
+     *   return.
+     * - Calls that are not awaited one at a time run at the same time, also
+     *   beside a blocking function of the same library. The library has to
+     *   be thread-safe for that.
+     * - The native function must not call Node-API or touch JavaScript
+     *   values. `errno` and other per-thread state are those of the thread
+     *   that ran the call: return an error through a pointer argument.
+     * - The stack of the thread is 18 MB.
+     *
+     * While the native function runs:
+     *
+     * - A `TypedArray`, `DataView` or `ArrayBuffer` argument stays alive and
+     *   in place until the native function has returned. It is not copied:
+     *   don't read or write it until the promise has settled, or pass a view
+     *   of a `SharedArrayBuffer` and use `Atomics`.
+     * - Pass the buffer itself and not a number from {@link ptr}. A number
+     *   keeps the buffer alive only where the function that called `ptr()`
+     *   passes it on at once, and the bytes of a small `TypedArray` move when
+     *   its `.buffer` is first read or when it is first passed to a
+     *   nonblocking function.
+     * - A resizable `ArrayBuffer` and the buffer of a `WebAssembly.Memory`
+     *   are refused.
+     * - A {@link JSCallback} has to be {@link FFIFunction.threadsafe | threadsafe},
+     *   also one that is passed as its `ptr`. The calls that the native
+     *   function made of it before it returned run before the promise
+     *   settles. One that is closed while the call runs is not called any
+     *   more.
+     * - The process stays alive while a call runs, and a `Worker` ends only
+     *   when its calls have returned. `process.exit()` on the main thread
+     *   does not wait for them: the process ends while the native function
+     *   runs.
+     *
+     * @default false
+     *
+     * @example
+     * ```ts
+     * import { dlopen } from "bun:ffi";
+     *
+     * const { symbols: { sleep } } = dlopen("libc.so.6", {
+     *   sleep: { args: ["u32"], returns: "u32", nonblocking: true },
+     * });
+     *
+     * const slept = sleep(1); // a Promise: the second passes on another thread
+     * console.log("not blocked");
+     * await slept;
+     * ```
+     */
+    readonly nonblocking?: boolean;
+  }
+
+  type Symbols = Readonly<Record<string, FFICallableFunction>>;
 
   interface Library<Fns extends Symbols> {
     symbols: ConvertFns<Fns>;
@@ -537,12 +615,27 @@ declare module "bun:ffi" {
      * Once called, the library is no longer usable.
      *
      * Calling a symbol from a closed {@link cc} library throws a `TypeError`.
-     * Calling a symbol from a closed {@link dlopen} or {@link linkSymbols} library is undefined behavior.
+     * Calling a symbol from a closed {@link dlopen} or {@link linkSymbols} library is undefined behavior,
+     * unless the symbol is {@link FFICallableFunction.nonblocking | nonblocking}: then the call rejects with a `TypeError`.
+     *
+     * A library with nonblocking calls that have not returned stays loaded until the last of them has.
      */
     close(): void;
   }
 
   type ToFFIType<T extends FFITypeOrString> = T extends FFIType ? T : T extends string ? FFITypeStringToType[T] : never;
+
+  /** What a call of the function returns, or what its `Promise` resolves to if the function is {@link FFICallableFunction.nonblocking | nonblocking} */
+  // eslint-disable-next-line @definitelytyped/no-single-element-tuple-type
+  type ConvertReturns<Fn extends FFIFunction> = [unknown] extends [Fn["returns"]]
+    ? undefined
+    : FFITypeToReturnsType[ToFFIType<NonNullable<Fn["returns"]>>];
+
+  /**
+   * A `Promise` for a function that is declared with `nonblocking: true`. A flag that is a `boolean` and no literal gives
+   * both: the function returns one or the other.
+   */
+  type NonblockingResult<Flag, Result> = Flag extends true ? Promise<Result> : Result;
 
   const FFIFunctionCallableSymbol: unique symbol;
   type ConvertFns<Fns extends Symbols> = {
@@ -554,9 +647,7 @@ declare module "bun:ffi" {
             [unknown] extends [Fns[K]["args"]]
             ? []
             : never
-      ): [unknown] extends [Fns[K]["returns"]] // eslint-disable-next-line @definitelytyped/no-single-element-tuple-type
-        ? undefined
-        : FFITypeToReturnsType[ToFFIType<NonNullable<Fns[K]["returns"]>>];
+      ): NonblockingResult<Fns[K]["nonblocking"], ConvertReturns<Fns[K]>>;
       __ffi_function_callable: typeof FFIFunctionCallableSymbol;
     };
   };
@@ -584,7 +675,7 @@ declare module "bun:ffi" {
    *
    * @category FFI
    */
-  function dlopen<Fns extends Record<string, FFIFunction>>(
+  function dlopen<Fns extends Record<string, FFICallableFunction>>(
     name: string | import("bun").BunFile | URL,
     symbols: Fns,
   ): Library<Fns>;
@@ -623,7 +714,7 @@ declare module "bun:ffi" {
    * }
    * ```
    */
-  function cc<Fns extends Record<string, FFIFunction>>(options: {
+  function cc<Fns extends Record<string, FFIFunction & { readonly nonblocking?: false }>>(options: {
     /**
      * File path to an ISO C11 source file to compile and link
      */
@@ -721,7 +812,7 @@ declare module "bun:ffi" {
    * ```
    *
    */
-  function CFunction(fn: FFIFunction & { ptr: Pointer | number | bigint }): CallableFunction & {
+  function CFunction(fn: FFICallableFunction & { ptr: Pointer | number | bigint }): CallableFunction & {
     /**
      * Free the memory allocated by the wrapping function
      */
@@ -775,7 +866,7 @@ declare module "bun:ffi" {
    * ```
    *
    */
-  function linkSymbols<Fns extends Record<string, FFIFunction>>(symbols: Fns): Library<Fns>;
+  function linkSymbols<Fns extends Record<string, FFICallableFunction>>(symbols: Fns): Library<Fns>;
 
   /**
    * Read a pointer as a {@link Buffer}
@@ -1073,7 +1164,7 @@ declare module "bun:ffi" {
      * @param callback The JavaScript function to be called
      * @param definition The C function definition
      */
-    constructor(callback: (...args: any[]) => any, definition: FFIFunction);
+    constructor(callback: (...args: any[]) => any, definition: FFIFunction & { readonly nonblocking?: false });
 
     /**
      * The pointer to the C function
@@ -1091,6 +1182,9 @@ declare module "bun:ffi" {
      * Free the memory allocated for the callback
      *
      * If called multiple times, does nothing after the first call.
+     *
+     * A callback that is closed while a {@link FFICallableFunction.nonblocking | nonblocking}
+     * call that was given it still runs is not called any more.
      */
     close(): void;
   }
@@ -1101,8 +1195,11 @@ declare module "bun:ffi" {
    * You probably won't need this unless there's a bug in the FFI bindings
    * generator or you're just curious.
    */
-  function viewSource(symbols: Symbols, is_callback?: false): string[];
-  function viewSource(callback: FFIFunction, is_callback: true): string;
+  function viewSource(
+    symbols: Readonly<Record<string, FFIFunction & { readonly nonblocking?: false }>>,
+    is_callback?: false,
+  ): string[];
+  function viewSource(callback: FFIFunction & { readonly nonblocking?: false }, is_callback: true): string;
 
   /**
    * Platform-specific file extension for dynamic libraries, without the

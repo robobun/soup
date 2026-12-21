@@ -42,10 +42,10 @@ export const cfunction = b.fn({
 });
 
 // `bun:ffi` calls these. Each wraps the `Bun.FFI` function with the same `name` and throws the error that function returns.
-// Of a signature `args` is read as an own property and must be a list of type numbers or texts; `threadsafe`, `returns` and `ptr` are read
-// through the prototype chain, and so is a hole of `args`. A String object in `args` and whatever lies under `returns` are converted to a
-// text; `ptr` never is. Nothing is retained, and no error message formats a value.
-const signatureFields = table.named("args", "threadsafe", "returns", "ptr");
+// Of a signature `args` is read as an own property and must be a list of type numbers or texts; `threadsafe`, `nonblocking`, `returns` and
+// `ptr` are read through the prototype chain, and so is a hole of `args`. A String object in `args` and whatever lies under `returns` are
+// converted to a text; `ptr` and `nonblocking` never are. Nothing is retained, and no error message formats a value.
+const signatureFields = table.named("args", "threadsafe", "nonblocking", "returns", "ptr");
 const signature = [table.runsTransitively("OwnValues", "PrototypeChain", "ToPrimitive", signatureFields)];
 const signaturesByName = [
   table.runsTransitively("OwnKeys", "OwnValues", "PrototypeChain", "ToPrimitive", signatureFields),
@@ -111,6 +111,23 @@ export const printSource = b.fn({
   args: { symbols: b.any, isCallback: b.bool.loose },
   returns: b.any.returning("string", table.instance("Array").holding({ element: table.string }).fresh.spec),
   uses: { symbols: signaturesByName },
+});
+
+/**
+ * What dlopen(), linkSymbols() and CFunction() make for a signature with `nonblocking: true`, and native code alone makes it callable.
+ * The native function runs on a thread of the FFI pool with the arguments that a blocking call would pass it, and the promise is for
+ * what a blocking call would return. What a blocking call would throw rejects the promise.
+ */
+export const callNonblocking = b.fn({
+  export: "Bun__FFI__callNonblocking",
+  rustPath: "crate::ffi::nonblocking::call",
+  feature: "Ffi",
+  capability: "js",
+  throws: true,
+  rejects: true,
+  passCallee: true,
+  args: { args: b.any.variadic },
+  returns: b.any.returning("Promise"),
 });
 
 /** It alone takes napi_env and napi_value in a signature: the C code that it compiles makes whatever native code can make, and a function of `symbols` hands it out. */

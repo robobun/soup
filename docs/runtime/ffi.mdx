@@ -229,15 +229,13 @@ When used in `returns`, `FFIType.cstring` coerces the pointer to a JavaScript `s
 symbols.puts("Hello, world!"); // args: ["cstring"] — pass the string directly
 ```
 
-**Lifetime of a `cstring` return.** Bun copies the C string into a new JavaScript string before the call returns, so the memory stays the native side's to manage.
+**Lifetime of a `cstring` return.** Bun copies the C string into a new JavaScript string as soon as the native function returns, so the memory stays the native side's to manage.
 
-A `cstring` argument that you pass as a JavaScript string is a temporary copy, which Bun frees or reuses once the call returns. So declare a function that returns a pointer into its argument, like `strchr`, with `returns: "cstring"`. A `ptr` that it returns points to memory that `new CString` can't safely read after the call.
+A `cstring` argument that you pass as a JavaScript string is a temporary copy, which Bun frees or reuses once the native function returns. So declare a function that returns a pointer into its argument, like `strchr`, with `returns: "cstring"`. A `ptr` that it returns points to memory that `new CString` can't safely read after the call.
 
 ---
 
 ## Function pointers
-
-<Note>Async functions are not supported</Note>
 
 To call a function pointer from JavaScript, use `CFunction`, for example with a pointer you got from a Node-API (napi) module you've already loaded.
 
@@ -334,6 +332,8 @@ A thread-safe callback can be called from any thread, including threads that you
 
 The call is asynchronous for the C side, so the value it gets back is unspecified. Even if you declare `returns` (the example below uses `"bool"`), the C side must treat the callback as returning `void`.
 
+A callback that you pass to a [non-blocking call](#non-blocking-calls) is called from another thread, so it has to be thread-safe.
+
 ```ts
 const searchIterator = new JSCallback((ptr, length) => /hello/.test(new CString(ptr, 0, Number(length))), {
   returns: "bool",
@@ -364,6 +364,92 @@ setOnResolve(onResolve);
 ```
 
 </Note>
+
+---
+
+## Non-blocking calls
+
+A native function runs on the JavaScript thread. Until it returns, no timer fires and no request is answered. For a function that takes long, set `nonblocking: true` in its definition: a call then returns a `Promise` at once, and the native function runs on another thread.
+
+```ts
+import { dlopen } from "bun:ffi";
+
+const {
+  symbols: { sleep },
+} = dlopen("libc.so.6", {
+  sleep: {
+    args: ["u32"],
+    returns: "u32",
+    nonblocking: true,
+  },
+});
+
+const slept = sleep(1); // a Promise
+console.log("this is printed first");
+await slept; // one second later
+```
+
+`dlopen`, `linkSymbols` and `CFunction` support `nonblocking`. Bun converts the arguments as for a blocking call, before the function returns its promise. The promise resolves to what the blocking function returns. What a blocking call throws, for example for an argument of the wrong type, rejects the promise.
+
+### Threads
+
+The calls run on a pool of up to 32 threads that only `bun:ffi` uses. The process has one such pool: the main thread and every `Worker` share it. A call that never returns therefore takes no thread away from file I/O, `crypto` or compression, but it holds one of the 32 until the process exits. When 32 calls are running, the next ones wait for one of them to return.
+
+Calls that you don't `await` one at a time run at the same time, each on its own thread. A blocking function of the same library that you call while a promise is pending runs beside them. So the library has to be thread-safe for what you use that way. If it is not, `await` each call before you start the next.
+
+The native function runs off the JavaScript thread:
+
+- It must not call Node-API (`napi_*`) or touch JavaScript values. It reaches JavaScript only through a [thread-safe callback](#experimental-thread-safe-callbacks).
+- `errno`, `GetLastError()` and other per-thread state of a library are set on the thread that ran the call. A blocking call that you make afterwards reads the value of the JavaScript thread, and the next non-blocking call can run on another thread. To get the error of a call, wrap the function in C and return the error through a pointer, as in the [example below](#functions-from-cc).
+- Its stack is 18 MB. `ulimit -s` doesn't change that.
+
+### While the native function runs
+
+- **Buffers stay alive and in place, and are not copied.** Bun keeps a `TypedArray`, `DataView` or `ArrayBuffer` argument alive and where it is until the function has returned. Until the promise has settled, the bytes belong to the native function: don't read or write them from JavaScript. To watch or to signal during the call, pass a view of a `SharedArrayBuffer` and use `Atomics`. A `transfer()` in the meantime gives the new buffer a copy. A resizable `ArrayBuffer` and the buffer of a `WebAssembly.Memory` are refused, because `resize()` and `grow()` free the bytes.
+- **Pass the buffer, not its address.** A number from `ptr()` keeps its buffer alive only where the function that called `ptr()` passes it on before it returns or awaits, as in `fn(ptr(buffer))`. It never keeps the bytes in place. The bytes of a `TypedArray` or `Buffer` of up to 1000 elements that was not made over an `ArrayBuffer` move once: when its `.buffer` is first read, or when it is first passed to a non-blocking call. An address from before that moment no longer belongs to the array. For memory whose address native code keeps, use `new Uint8Array(new ArrayBuffer(n))`.
+- **Strings are copies.** A JavaScript string that you pass as a `cstring` is valid until the function returns. A `cstring` result is copied on the thread of the call, as soon as the function has returned.
+- **Callbacks have to be thread-safe.** The native function calls them from its own thread, so a `JSCallback` needs [`threadsafe: true`](#experimental-thread-safe-callbacks). Bun rejects the promise for one that is not, whether you pass the `JSCallback`, pass its `ptr`, or make the non-blocking function over its `ptr`. Bun can't see an address that native code kept from an earlier call or that is inside a buffer: such a callback never runs, and the native function that calls it never returns.
+- **Callbacks run before the promise settles.** The calls that the native function made before it returned run in order, and then the promise settles. So after the `await` you can read what the callback collected, and close it. A callback runs after the native function has gone on: C gets no return value, and memory that an argument points to may no longer be valid. A callback that you close while the call runs, also with `using`, is not called any more.
+- **The library stays loaded.** `close()` does not unload the library before the last call has returned. A call after `close()` is rejected.
+- **The process stays alive**, as for any pending operation. A promise whose `Bun.ModuleGraph` was disposed, or whose test file has ended under `bun test --isolate`, never settles, and the native function still runs to its end.
+
+### Exit and Workers
+
+`process.exit()` on the main thread does not wait for the call: the process ends while the native function runs. On macOS the exit handlers and static destructors of the loaded libraries run at that moment, and on Windows the thread of the call is ended first. A library that cleans up at exit can crash or block the exit there, so let its calls return before the program exits.
+
+In a `Worker`, `process.exit()` and `worker.terminate()` stop the script at once. The `Worker` ends, and its `exit` event arrives, only when its calls have returned. That includes a call that still waits for one of the 32 threads, which the calls of another `Worker` can hold. For a call that never returns, call `process.exit()` on the main thread or `unref()` the `Worker`.
+
+### Functions from `cc()`
+
+`cc()`, `JSCallback` and `viewSource` throw a `TypeError` for `nonblocking: true`. To run a function from [`cc()`](/runtime/c-compiler) on another thread, pass its `ptr` to `linkSymbols`, and close the compiled library only after the calls have settled. The function below returns the `errno` of its call through a pointer:
+
+```c open_e.c icon="file-code"
+#include <errno.h>
+#include <fcntl.h>
+
+int open_e(const char *path, int flags, int *error) {
+  int fd = open(path, flags);
+  *error = fd < 0 ? errno : 0;
+  return fd;
+}
+```
+
+```ts
+import { cc, linkSymbols } from "bun:ffi";
+
+const signature = { args: ["cstring", "i32", "ptr"], returns: "i32" } as const;
+const compiled = cc({ source: "./open_e.c", symbols: { open_e: signature } });
+const {
+  symbols: { open_e },
+} = linkSymbols({
+  open_e: { ...signature, ptr: compiled.symbols.open_e.ptr, nonblocking: true },
+});
+
+const error = new Int32Array(1);
+const fd = await open_e("/no/such/file", 0, error);
+console.log(fd, error[0]); // -1 2 (ENOENT)
+compiled.close();
+```
 
 ---
 
@@ -466,7 +552,7 @@ class Texture {
 }
 ```
 
-When a pointer is only needed for one call, pass the `TypedArray` itself as the `ptr` argument.
+When a pointer is only needed for one call, pass the `TypedArray` itself as the `ptr` argument. For a [non-blocking call](#non-blocking-calls) always do so: the call returns before the native function does, and only a buffer that is passed itself is kept in place.
 
 To track when a `TypedArray` is no longer in use from JavaScript, use a [FinalizationRegistry](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/FinalizationRegistry).
 

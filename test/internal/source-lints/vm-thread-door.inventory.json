@@ -137,6 +137,11 @@
       "ResultEntry"
     ]
   },
+  "src/runtime/ffi/nonblocking.rs": {
+    "unsafe impl Send": [
+      "OwnedCall"
+    ]
+  },
   "src/runtime/image/Image.rs": {
     "unsafe impl Send": [
       "PipelineTask"

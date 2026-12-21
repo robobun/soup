@@ -1401,10 +1401,11 @@ const viewAtPointer = (returns: b.TableType) =>
     implementation: b.generic,
   }) satisfies b.FunctionField;
 
-// ffi_body.rs generate_symbol_for_function(): of a signature `args` is read as an own property and must be a list of type numbers or texts; `threadsafe`, `returns` and
-// `ptr` are read through the prototype chain, and so is a hole of `args`. A String object in `args` and whatever lies under `returns` are converted to a text; `ptr` never is.
+// ffi_body.rs generate_symbol_for_function(): of a signature `args` is read as an own property and must be a list of type numbers or texts; `threadsafe`, `nonblocking`,
+// `returns` and `ptr` are read through the prototype chain, and so is a hole of `args`. A String object in `args` and whatever lies under `returns` are converted to a text;
+// `ptr` and `nonblocking` never are.
 // generate_symbols(): an object with a signature under each of its own names. Nothing is retained, and no error message formats a value.
-const signatureFields = b.named("args", "threadsafe", "returns", "ptr");
+const signatureFields = b.named("args", "threadsafe", "nonblocking", "returns", "ptr");
 const signature = [b.runsTransitively("OwnValues", "PrototypeChain", "ToPrimitive", signatureFields)];
 const signaturesByName = [b.runsTransitively("OwnKeys", "OwnValues", "PrototypeChain", "ToPrimitive", signatureFields)];
 // One that refuses its operands answers the error in place of throwing it: a new Error or TypeError. What code of an operand throws, it throws.
