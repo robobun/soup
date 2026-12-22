@@ -44,7 +44,17 @@ int us_socket_local_port(struct us_socket_t *s) {
     }
 }
 
+/* The client that the PROXY protocol header of the connection names. Only for a socket with a proxy_record. */
+static struct us_proxy_record_t us_internal_proxy_record(struct us_socket_t *s) {
+    struct us_proxy_record_t record;
+    memcpy(&record, (char *) s + s->proxy_record, sizeof(record));
+    return record;
+}
+
 int us_socket_remote_port(struct us_socket_t *s) {
+    if (UNLIKELY(s->proxy_record)) {
+        return us_internal_proxy_record(s).port;
+    }
     struct bsd_addr_t addr;
     if (bsd_remote_addr(us_poll_fd(&s->p), &addr)) {
         return -1;
@@ -63,6 +73,16 @@ void us_connecting_socket_shutdown_read(struct us_connecting_socket_t *c) {
 }
 
 void us_socket_remote_address(struct us_socket_t *s, char *buf, int *length) {
+    if (UNLIKELY(s->proxy_record)) {
+        const struct us_proxy_record_t record = us_internal_proxy_record(s);
+        if (*length < record.ip_length) {
+            *length = 0;
+        } else {
+            *length = record.ip_length;
+            memcpy(buf, record.ip, record.ip_length);
+        }
+        return;
+    }
     struct bsd_addr_t addr;
     if (bsd_remote_addr(us_poll_fd(&s->p), &addr) || *length < bsd_addr_get_ip_length(&addr)) {
         *length = 0;
@@ -892,6 +912,21 @@ int us_connecting_socket_get_dns_error(struct us_connecting_socket_t *c) {
 }
 
 unsigned int us_get_remote_address_info(char *buf, struct us_socket_t *s, int *port)
+{
+    if (UNLIKELY(s->proxy_record)) {
+        const struct us_proxy_record_t record = us_internal_proxy_record(s);
+        memcpy(buf, record.ip, record.ip_length);
+        *port = record.port;
+        return record.ip_length;
+    }
+    return us_get_kernel_remote_address_info(buf, s, port);
+}
+
+int us_socket_is_proxied(struct us_socket_t *s) {
+    return s->proxy_record != 0;
+}
+
+unsigned int us_get_kernel_remote_address_info(char *buf, struct us_socket_t *s, int *port)
 {
     // This function is manual inlining + modification of
     //      us_socket_remote_address

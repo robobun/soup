@@ -183,6 +183,14 @@ enum {
      * for connects, and ignored for TLS sockets: the handshake needs the reads, the owner pauses
      * those sockets itself. */
     LIBUS_SOCKET_OPEN_PAUSED = 256,
+    /* Every connection of the listener starts with a PROXY protocol header, version 1 or 2, in which a load
+     * balancer names the client. The header is read below TLS. The owner hears on_open when a header is
+     * whole, and never of a connection that starts with anything else: that one is reset. The remote address
+     * and port of the socket are those of the header from then on (proxy_protocol.c). Not with
+     * LIBUS_SOCKET_OPEN_PAUSED: the header is read from the socket.
+     * This option makes a listener trust what its peers say, so its bit is the highest below the sign and
+     * not the next one, which another option that is added at the same time would take too. */
+    LIBUS_LISTEN_PROXY_PROTOCOL = 1 << 30,
 };
 
 /* Library types publicly available */
@@ -748,6 +756,10 @@ int us_socket_ipc_write_fd(us_socket_r s, const char *data, int length, int fd) 
 void us_socket_request_writable(us_socket_r s) nonnull_fn_decl;
 /* Call before another process gets a duplicate of the listening socket. */
 void us_listen_socket_set_shared(struct us_listen_socket_t *ls) nonnull_fn_decl;
+/* For an owner that closes the listener and lets its open connections finish. Of the connections that
+ * wait for their PROXY protocol header (LIBUS_LISTEN_PROXY_PROTOCOL), those whose header the kernel has
+ * are opened now. us_listen_socket_close closes the others. */
+void us_listen_socket_open_proxied(struct us_listen_socket_t *ls) nonnull_fn_decl;
 /* Walk a group's live listeners. The list is the source of truth — anything
  * that caches us_listen_socket_t* across event-loop ticks (e.g. a std::vector
  * in C++) is a UAF once a listener is closed and freed in loop_post. */
@@ -764,6 +776,10 @@ struct us_socket_t *us_socket_from_fd(us_socket_group_r group, unsigned char kin
 size_t us_bundled_root_certs_der(const uint8_t *const **out_certs, const size_t **out_lens);
 unsigned int us_get_remote_address_info(char *buf, us_socket_r s, int *port);
 unsigned int us_get_local_address_info(char *buf, us_socket_r s, int *port);
+/* Whether the remote address of the socket is that of a PROXY protocol header (LIBUS_LISTEN_PROXY_PROTOCOL). */
+int us_socket_is_proxied(us_socket_r s) nonnull_fn_decl;
+/* us_get_remote_address_info for the peer that the kernel has, which for a proxied socket is the proxy. */
+unsigned int us_get_kernel_remote_address_info(char *buf, us_socket_r s, int *port);
 int us_socket_get_error(us_socket_r s);
 /* A writable event's write made zero progress: does that prove the peer is
  * gone? On epoll/kqueue a writable event implies real send-buffer space, so

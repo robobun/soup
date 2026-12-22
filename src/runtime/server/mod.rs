@@ -263,7 +263,7 @@ pub(crate) struct NewServer<const SSL: bool> {
     pub(crate) base_url_string_for_joining: JsCell<Box<[u8]>>,
     pub(crate) config: JsCell<ServerConfig>,
     pending_requests: core::cell::Cell<u32>,
-    /// Live HTTP connections (accepted, not yet closed or upgraded), fed by
+    /// Live HTTP connections (opened, not yet closed or upgraded), fed by
     /// the uWS filter in [`NewServer::listen`]. Any of them can still dispatch
     /// a handler, so the wrapper stays `Strong` until this drains
     /// ([`NewServer::is_drained`]); for Bun.serve it also holds the
@@ -552,7 +552,8 @@ impl<const SSL: bool> NewServer<SSL> {
     /// Returns the wrapper while it is alive and its VM may still run script,
     /// else `None`. It stays `Strong` — the WriteBarrier root of the handler shadows — until the
     /// server is drained (no listener, request, connection or websocket left; TCP connections count
-    /// from accept), so nothing dispatches through a wrapper the GC may have collected. A VM whose
+    /// from on_open, and those of a `proxyProtocol` listener whose header has not come end with the
+    /// listener), so nothing dispatches through a wrapper the GC may have collected. A VM whose
     /// script gate has closed (a worker that called `process.exit()` or was asked to terminate, still
     /// draining the current loop tick before its stop phase closes the listener) must not have a
     /// request built for it either; uWS requires every dispatched request to be answered or
@@ -959,7 +960,7 @@ impl<const SSL: bool> NewServer<SSL> {
         });
     }
 
-    /// uWS filter. `+2`: accepted, before any TLS handshake. `-2`: closed, handed to another owner (a WebSocket, the socket of 'connect' / 'upgrade'), or only lingering. `-3`: a node:http connection becomes idle (it doesn't read and has nothing to send). `+3`: it has bytes to send or reads again. `-4`: it closes idle.
+    /// uWS filter. `+2`: opened, before any TLS handshake. `-2`: closed, handed to another owner (a WebSocket, the socket of 'connect' / 'upgrade'), or only lingering. `-3`: a node:http connection becomes idle (it doesn't read and has nothing to send). `+3`: it has bytes to send or reads again. `-4`: it closes idle.
     fn on_connection_filter(&self, _socket: *mut uws_sys::us_socket_t, opened: i32) {
         let connections = &self.active_connection_count;
         match opened {
@@ -1097,6 +1098,11 @@ impl<const SSL: bool> NewServer<SSL> {
                     }
                 }
                 server_config::Address::Unix(_) | server_config::Address::Tcp { .. } => {}
+            }
+            // A connection of a `proxyProtocol` listener is open once its header has arrived, and a graceful stop
+            // lets it finish. The close of the listener ends those that still wait for their header.
+            if !abrupt {
+                self.while_closing(|| listener.open_proxied());
             }
         }
 

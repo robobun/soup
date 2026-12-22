@@ -34,6 +34,12 @@ impl ListenSocket {
         us_listen_socket_set_shared(self)
     }
 
+    /// Before a close that lets the open connections finish: opens the connections of a `proxyProtocol` listener
+    /// whose header has arrived. The close ends the others.
+    pub fn open_proxied(&self) {
+        us_listen_socket_open_proxied(self)
+    }
+
     /// `ssl_ctx` is `SSL_CTX_up_ref`'d for the SNI node; the listener drops
     /// that ref on close, or when `hostname` is registered again.
     /// A connection that names `hostname` keeps the listener's verify mode.
@@ -50,6 +56,7 @@ impl ListenSocket {
 unsafe extern "C" {
     fn us_listen_socket_close(ls: *mut ListenSocket);
     safe fn us_listen_socket_set_shared(ls: &ListenSocket);
+    safe fn us_listen_socket_open_proxied(ls: &ListenSocket);
     safe fn us_listen_socket_add_server_name(
         ls: &ListenSocket,
         hostname: CStrRef<'_>,

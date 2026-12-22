@@ -309,6 +309,9 @@ struct us_socket_t *us_socket_adopt(struct us_socket_t *s, struct us_socket_grou
             sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + old_ext_size,
             sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + ext_size);
         if (new_s != s) {
+            /* The client of a PROXY protocol header is behind the ext of the block that the listener
+             * made, and no owner of such a socket moves it. */
+            US_ASSERT(!s->proxy_record);
             /* Mark the old socket as closed */
             s->flags.is_closed = 1;
             /* Link this socket to the close-list and let it be deleted after this iteration */
@@ -350,6 +353,12 @@ struct us_socket_t *us_socket_adopt(struct us_socket_t *s, struct us_socket_grou
 
 /* ── Listen ─────────────────────────────────────────────────────────────── */
 
+/* A listener with LIBUS_LISTEN_PROXY_PROTOCOL has its us_proxy_listener_t behind it. */
+static unsigned int us_internal_listen_socket_size(int options) {
+    return sizeof(struct us_listen_socket_t) +
+           ((options & LIBUS_LISTEN_PROXY_PROTOCOL) ? us_internal_proxy_protocol_listener_size() : 0);
+}
+
 static void us_internal_init_listen_socket(struct us_listen_socket_t *ls,
                                            struct us_socket_group_t *group,
                                            unsigned char kind, struct ssl_ctx_st *ssl_ctx,
@@ -366,6 +375,10 @@ static void us_internal_init_listen_socket(struct us_listen_socket_t *ls,
     ls->deferred_accept = 0;
     ls->accept_paused = (options & LIBUS_SOCKET_OPEN_PAUSED) && !ssl_ctx;
     ls->shared = 0;
+    ls->proxy = NULL;
+    if (options & LIBUS_LISTEN_PROXY_PROTOCOL) {
+        us_internal_proxy_protocol_listen(ls);
+    }
 
     /* Link into the group so close_all() / test-isolation can find it. */
     ls->next = group->head_listen_sockets;
@@ -382,7 +395,7 @@ struct us_listen_socket_t *us_socket_group_listen(struct us_socket_group_t *grou
     }
 
     struct us_poll_t *p = us_internal_start_poll(group->loop, std::move(listen_socket_fd), POLL_TYPE_SEMI_SOCKET,
-                                                 sizeof(struct us_listen_socket_t), LIBUS_SOCKET_READABLE);
+                                                 us_internal_listen_socket_size(options), LIBUS_SOCKET_READABLE);
     if (!p) {
         *error = errno;
         return 0;
@@ -420,7 +433,7 @@ struct us_listen_socket_t *us_socket_group_listen_fd(struct us_socket_group_t *g
     bsd_set_nonblocking(fd);
 
     struct us_poll_t *p = us_internal_start_poll(group->loop, fd, POLL_TYPE_SEMI_SOCKET,
-                                                 sizeof(struct us_listen_socket_t), LIBUS_SOCKET_READABLE);
+                                                 us_internal_listen_socket_size(options), LIBUS_SOCKET_READABLE);
     if (!p) {
         *error = LIBUS_ERR;
         return 0;
@@ -450,7 +463,7 @@ struct us_listen_socket_t *us_socket_group_listen_unix(struct us_socket_group_t 
     }
 
     struct us_poll_t *p = us_internal_start_poll(group->loop, std::move(listen_socket_fd), POLL_TYPE_SEMI_SOCKET,
-                                                 sizeof(struct us_listen_socket_t), LIBUS_SOCKET_READABLE);
+                                                 us_internal_listen_socket_size(options), LIBUS_SOCKET_READABLE);
     if (!p) {
         *error = errno;
         return 0;
@@ -471,6 +484,9 @@ void us_listen_socket_close(struct us_listen_socket_t *ls) {
         bsd_close_socket(us_poll_fd((struct us_poll_t *) s));
 
         us_internal_listen_socket_ssl_free(ls);
+        if (ls->proxy) {
+            us_internal_proxy_protocol_listener_closed(ls);
+        }
 
         /* Unlink from group->head_listen_sockets (singly-linked). */
         for (struct us_listen_socket_t **pp = &group->head_listen_sockets; *pp; pp = &(*pp)->next) {

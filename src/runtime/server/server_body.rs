@@ -1033,7 +1033,8 @@ impl<const SSL: bool> NewServer<SSL> {
 }
 
 fn request_ip(config: &ServerConfig, cx: &mut JsScope<'_>, request: &Request) -> JsResult<JSValue> {
-    if config.address.is_unix() {
+    // The peer of a Unix socket has no IP address. The client of a PROXY protocol header has one.
+    if config.address.is_unix() && !config.proxy_protocol {
         return Ok(JSValue::NULL);
     }
     let Some(info) = request.request_context.get().get_remote_socket_info() else {
@@ -2018,14 +2019,17 @@ impl<const SSL: bool> NewServer<SSL> {
     ) {
         bun_removable_features::removable_definition!(BunInfo, Self::on_bun_info_request);
         jsc::mark_binding!();
-        if !self.config.get().address.is_unix()
-            && (!bake::is_allowed_host_header(
+        let config = self.config.get();
+        let (proxied, unix) = (config.proxy_protocol, config.address.is_unix());
+        // Nothing but this machine connects to a Unix socket, unless a proxy does it for its clients.
+        let needs_host_check = proxied || !unix;
+        if (needs_host_check
+            && !bake::is_allowed_host_header(
                 req,
-                Some(self.config.get()),
+                Some(config),
                 &server_config::AllowedHosts::BuiltIn,
-            ) || !resp
-                .get_remote_socket_info()
-                .is_some_and(|address| address.is_loopback()))
+            ))
+            || !resp.is_from_this_machine(proxied, unix)
         {
             req.set_yield(true);
             return;
@@ -2283,7 +2287,12 @@ impl<const SSL: bool> NewServer<SSL> {
                 req,
                 Some(self.config.get()),
                 &server_config::AllowedHosts::BuiltIn,
-            ) && (resp.get_remote_socket_info()).is_some_and(|address| address.is_loopback())
+            ) && {
+                let config = self.config.get();
+                let (proxied, unix) = (config.proxy_protocol, config.address.is_unix());
+                // A Unix socket without a PROXY protocol header has no client address, and never passed.
+                (proxied || !unix) && resp.is_from_this_machine(proxied, unix)
+            }
         }) else {
             req.set_yield(true);
             return;

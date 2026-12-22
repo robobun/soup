@@ -137,7 +137,7 @@ public:
     }
 
 private:
-    /* From accept until the TLS handshake has to be done. */
+    /* From on_open until the TLS handshake has to be done. */
     static constexpr unsigned int HANDSHAKE_TIMEOUT_SECONDS = 10;
 
     /* ── vtable handlers ─────────────────────────────────────────────────── */

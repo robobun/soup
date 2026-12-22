@@ -700,6 +700,7 @@ const serverOptionNames = [
   "id",
   "reusePort",
   "ipv6Only",
+  "proxyProtocol",
   "http1",
   "http2",
   "http3",

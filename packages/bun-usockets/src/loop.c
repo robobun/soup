@@ -869,7 +869,11 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         us_internal_socket_group_link_socket(accept_group, s);
 
                         int handshake_budget_spent = 0;
-                        if (listen_socket->ssl_ctx) {
+                        if (UNLIKELY(listen_socket->proxy != NULL)) {
+                            /* It opens when its PROXY protocol header is whole. */
+                            us_internal_proxy_protocol_accept(listen_socket, s);
+                            handshake_budget_spent = s->ssl && loop->data.low_prio_budget <= 0;
+                        } else if (listen_socket->ssl_ctx) {
                             us_internal_ssl_attach(s, listen_socket->ssl_ctx, /*is_client*/ 0, NULL, listen_socket);
                             us_internal_ssl_on_open(s, 0, bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
                             handshake_budget_spent = loop->data.low_prio_budget <= 0;
@@ -1114,7 +1118,8 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         if (UNLIKELY(s->lingering) && (s->lingered_bytes += length) >= LIBUS_LINGER_MAX_BYTES) {
                             us_socket_pause(s);
                         }
-                        s = s->ssl ? us_internal_ssl_on_data(s, recv_buf + LIBUS_RECV_BUFFER_PADDING, length)
+                        s = UNLIKELY(s->proxy_header_pending) ? us_internal_proxy_protocol_on_data(s, recv_buf + LIBUS_RECV_BUFFER_PADDING, length)
+                          : s->ssl ? us_internal_ssl_on_data(s, recv_buf + LIBUS_RECV_BUFFER_PADDING, length)
                                    : s->lingering ? s : us_dispatch_data(s, recv_buf + LIBUS_RECV_BUFFER_PADDING, length);
                         /* After socket adoption, track the new socket; the old one becomes invalid */
                         s = us_internal_socket_follow_adopted(s);

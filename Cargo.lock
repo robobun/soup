@@ -1552,6 +1552,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bun_proxy_protocol"
+version = "0.0.0"
+dependencies = [
+ "bun_alloc",
+ "bun_core",
+ "thiserror",
+]
+
+[[package]]
 name = "bun_ptr"
 version = "0.0.0"
 dependencies = [
@@ -2243,6 +2252,7 @@ dependencies = [
  "bun_iocp",
  "bun_opaque",
  "bun_paths",
+ "bun_proxy_protocol",
  "bun_ptr",
  "bun_websocket",
  "bun_windows_sys",

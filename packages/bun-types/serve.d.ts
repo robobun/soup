@@ -265,6 +265,8 @@ declare module "bun" {
     /**
      * The IP address of the client.
      *
+     * With `proxyProtocol: true` it is the client that the connection's PROXY protocol header names.
+     *
      * @example
      * ```ts
      * console.log(socket.remoteAddress); // "127.0.0.1"
@@ -921,6 +923,40 @@ declare module "bun" {
       tls?: TLSOptions | TLSOptions[];
 
       /**
+       * Whether every connection starts with a PROXY protocol header, version 1 or 2.
+       *
+       * A load balancer sends this header to name the client that it accepted: an
+       * AWS Network Load Balancer with proxy protocol v2, HAProxy with `send-proxy`
+       * or `send-proxy-v2`, Fly.io, Traefik, Envoy. With this option
+       * {@link Server.requestIP} and {@link ServerWebSocket.remoteAddress} give
+       * the client of the header, and not the load balancer.
+       *
+       * The header comes before everything else on the connection, also before
+       * the TLS handshake when {@link tls} is set. A connection that starts with
+       * anything else is closed, and the server never sees a request of it.
+       *
+       * Whoever connects to the server chooses the address in the header. Only
+       * set this option when nothing but the load balancer can reach the port.
+       *
+       * It cannot be used with `http3`.
+       *
+       * @default false
+       * @see https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt
+       *
+       * @example
+       * ```ts
+       * Bun.serve({
+       *   proxyProtocol: true,
+       *   fetch(request, server) {
+       *     // The client, as the load balancer saw it.
+       *     return Response.json(server.requestIP(request));
+       *   },
+       * });
+       * ```
+       */
+      proxyProtocol?: boolean;
+
+      /**
        * The maximum size of a request body, in bytes
        *
        * A request with a larger `Content-Length` gets a `413` before its
@@ -1328,6 +1364,9 @@ declare module "bun" {
 
     /**
      * Returns the client IP address and port of the given Request. If the request was closed or is a unix socket, returns null.
+     *
+     * With `proxyProtocol: true` it is the client that the connection's PROXY protocol header names, also on a unix socket.
+     * A header that names no client leaves the address of the peer.
      *
      * @example
      * ```js

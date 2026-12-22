@@ -102,6 +102,8 @@ pub(crate) struct ServerConfig {
     pub(crate) id: Box<[u8]>,
     pub(crate) allow_hot: bool,
     pub(crate) ipv6_only: bool,
+    /// Every connection starts with a PROXY protocol header, and its remote address is the client of that header.
+    pub(crate) proxy_protocol: bool,
     pub(crate) http3: bool,
     pub(crate) http2: bool,
     pub(crate) http1: bool,
@@ -140,6 +142,7 @@ impl Default for ServerConfig {
             id: Box::default(),
             allow_hot: true,
             ipv6_only: false,
+            proxy_protocol: false,
             http3: false,
             http2: false,
             http1: true,
@@ -516,6 +519,10 @@ impl ServerConfig {
 
         if self.ipv6_only {
             out |= bun_uws_sys::LIBUS_SOCKET_IPV6_ONLY;
+        }
+
+        if self.proxy_protocol {
+            out |= bun_uws_sys::listen_proxy_protocol_option();
         }
 
         out
@@ -1289,6 +1296,19 @@ impl ServerConfig {
         args.http2 = switches.http2;
         args.http1 = switches.http1;
 
+        // Not one of the switches: a value that is only truthy must not make the server trust an address that
+        // the peer names.
+        if let Some(proxy_protocol) = arg.get(global, "proxyProtocol")? {
+            if !proxy_protocol.is_undefined() {
+                if !proxy_protocol.is_boolean() {
+                    return Err(global.throw_invalid_arguments(format_args!(
+                        "Expected proxyProtocol to be a boolean"
+                    )));
+                }
+                args.proxy_protocol = proxy_protocol.as_boolean();
+            }
+        }
+
         if let Some(max_request_body_size) = arg.get_truthy(global, "maxRequestBodySize")? {
             if max_request_body_size.is_number() {
                 args.max_request_body_size =
@@ -1415,6 +1435,11 @@ impl ServerConfig {
             return Err(global.throw_invalid_arguments(format_args!(
                 "Cannot disable http1 without enabling http2 or http3"
             )));
+        }
+        // The header is the start of a TCP stream. A QUIC connection has none, so its peer would be the proxy.
+        if args.http3 && args.proxy_protocol {
+            return Err(global
+                .throw_invalid_arguments(format_args!("proxyProtocol cannot be used with http3")));
         }
         args.address = match unix {
             Some(path) => Address::Unix(path),

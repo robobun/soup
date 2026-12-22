@@ -248,9 +248,22 @@ impl us_socket_t {
         self.endpoint(c::us_get_local_address_info)
     }
 
-    /// One `getpeername()`. `None` when it fails or the address is no IP address.
+    /// The client of the connection's PROXY protocol header if it has one. Else one `getpeername()`: `None` when it
+    /// fails or the address is no IP address.
     pub(crate) fn remote_endpoint(&self) -> Option<SocketAddr> {
         self.endpoint(c::us_get_remote_address_info)
+    }
+
+    /// Whether the peer of the connection is on this machine, by the address that the kernel has for it. Behind a PROXY
+    /// protocol header that is the proxy.
+    pub(crate) fn is_peer_loopback(&self) -> bool {
+        is_loopback(self.endpoint(c::us_get_kernel_remote_address_info))
+    }
+
+    /// Whether the connection has a PROXY protocol header that names a client on this machine. Whoever reaches the
+    /// listener can send such a header.
+    pub(crate) fn is_proxied_client_loopback(&self) -> bool {
+        c::us_socket_is_proxied(self) != 0 && is_loopback(self.remote_endpoint())
     }
 
     fn endpoint(&self, get_address_info: c::GetAddressInfo) -> Option<SocketAddr> {
@@ -509,6 +522,10 @@ impl us_socket_t {
     }
 }
 
+fn is_loopback(endpoint: Option<SocketAddr>) -> bool {
+    endpoint.is_some_and(|address| crate::response::SocketAddress::from(address).is_loopback())
+}
+
 pub(crate) mod c {
     use super::*;
 
@@ -544,6 +561,12 @@ pub(crate) mod c {
             port: &mut c_int,
         ) -> c_uint;
         pub(super) safe fn us_get_local_address_info(
+            buf: &mut [u8; 16],
+            s: &us_socket_t,
+            port: &mut c_int,
+        ) -> c_uint;
+        pub(super) safe fn us_socket_is_proxied(s: &us_socket_t) -> c_int;
+        pub(super) safe fn us_get_kernel_remote_address_info(
             buf: &mut [u8; 16],
             s: &us_socket_t,
             port: &mut c_int,

@@ -19920,6 +19920,284 @@ Files: `src/runtime/ffi/nonblocking.rs` (new), `src/runtime/ffi/ffi_body.rs`,
 `test/integration/bun-types/fixture/ffi.ts`,
 `test/internal/source-lints/vm-thread-door.inventory.json`.
 
+### 2026-12-22: `proxyProtocol: true` for `Bun.serve`, the client that a load balancer names in a PROXY protocol header
+
+A load balancer that ends the client's TCP connection and opens its own hides the client: the
+server sees the address of the load balancer. The PROXY protocol
+([spec](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt)) is how such a load balancer
+says who the client is. It writes a short header in front of each connection, in text (version 1)
+or in binary (version 2). HAProxy sends it with `send-proxy`, nginx's `stream` module, Fly.io,
+and an AWS Network Load Balancer whose target group asks for it. nginx reads it with
+`listen 443 ssl proxy_protocol`. `Bun.serve` could not: the header went to the HTTP parser, which
+answered 400, or to TLS, which sent an alert. `Bun.serve` gives no way to the bytes in front of
+its parser, so what is left to a program is a second server in front of it that relays every
+byte. No issue of oven-sh/bun asks for the option. The nearest is oven-sh/bun#11383, the
+`trust proxy` of Express for `X-Forwarded-*`, open since May 2024. bun-uws carried the parser of
+uWebSockets for the header, `ProxyParser.h`, from 2023 until oven-sh/bun#40066 removed it in
+August as dead code. It read version 2 only and sat above TLS. Now:
+
+```ts
+Bun.serve({
+  proxyProtocol: true,
+  fetch(req, server) {
+    // { address: "203.0.113.7", family: "IPv4", port: 51234 }: the client, not the load balancer
+    return Response.json(server.requestIP(req));
+  },
+});
+```
+
+The rules:
+
+- Every connection of the server has to start with a header, version 1 or 2. Both are read on
+  one port.
+- `server.requestIP(req)` and `ws.remoteAddress` are the client of the header, for every request
+  of the connection, over HTTP/1.1 and over HTTP/2.
+- A header can name no client: a `LOCAL` header of version 2, which a load balancer sends for its
+  health checks, a `PROXY UNKNOWN` of version 1, and a version 2 header for a client that is not
+  on TCP over IPv4 or IPv6. The address is then the peer of the connection.
+- A connection that starts with anything else is reset. One whose header has not come whole
+  after about 10 seconds is closed, however many bytes of it came meanwhile. The handlers of the
+  server run for neither, and no byte is sent to them.
+- A header is exact, as the spec asks: one space between the fields of version 1, no zero in
+  front of a number, a client address of the family that the header names, a CRLF within 107
+  bytes; for version 2 the version, the command, the family, the protocol, and for a client on
+  TCP a length that holds its addresses. The address of the server in a version 1 header can be
+  of either family: it is not used, and nginx writes an IPv4 server for an IPv6 client as it is.
+- With `tls` the header comes first, in clear text, and the TLS handshake follows it. That is
+  what a load balancer sends that passes TLS through.
+- A header can come in parts. What a version 2 header has behind its addresses (TLVs, up to
+  64 KB) is skipped and not kept.
+- On a Unix socket `server.requestIP()` is the client of the header, where it is `null` without
+  the option.
+- A graceful `server.stop()` lets a connection finish whose header has arrived, as it lets every
+  open connection finish, and closes one whose header has not. `server.stop(true)` closes all.
+- `server.reload()` and `bun --hot` keep the listener and with it the setting.
+- `proxyProtocol` is a boolean. `"true"` or `1` is a `TypeError`: a value that is only truthy
+  must not make a server trust an address that the peer names. With `http3` it is a
+  `TypeError` too, because a QUIC connection has no stream that the header could start.
+- The two routes of a development server that are for this machine alone (`/bun:info` and the
+  DevTools workspace file) are served behind a header only if it names a client on this machine
+  and the proxy is on this machine too. A header that names no client gets neither.
+
+How it is built. A design review ran before any code, over six candidates from the HTTP parser
+down to the socket layer, and this is its pick:
+
+- The header is taken off the stream in bun-usockets, at the one place where the bytes of a
+  socket are read (`loop.c`), because that place is below TLS. A parser in the HTTP layer, where
+  `ProxyParser.h` was, sees only decrypted bytes and would have to refuse `tls`.
+- A socket that such a listener accepts has no owner at first. It is in a group of the listener
+  whose only handlers close it (a timeout, the end of the peer), and nothing of the server runs
+  for it: no `on_open`, no idle timer, no connection count, no TLS handshake. When the header is
+  whole, the socket moves to the group of the server with `us_socket_adopt()`, the server hears
+  `on_open`, and the bytes behind the header are its first data. So the server never owns a
+  connection that has not shown a header.
+- The TLS object is attached when the socket is accepted, as before, so every read of a socket
+  before its handshake is done is one of the five that an iteration of the loop allows itself.
+  A test holds that: 30 connections that each send header and ClientHello in one write get their
+  answers over six iterations or more.
+- The client is kept in the block of the socket, behind the ext of its owner, and
+  `us_socket_remote_address()`, `us_socket_remote_port()` and `us_get_remote_address_info()`
+  answer from there. Every reader of a remote address goes through these three, so HTTP/1.1,
+  HTTP/2 and WebSockets need no change of their own.
+- A header that is not whole waits in the ext of the block, which is free until `on_open`. No
+  memory is allocated for a connection, and none for a listener: the group is in the block of
+  the listen socket and ends with it.
+- A graceful stop asks the listener first (`us_listen_socket_open_proxied()`): of the sockets
+  that wait, those whose header the kernel has are opened. Only the header is read, with a peek
+  and a read of exactly its length, so no handler runs inside `stop()`.
+- The parser is a crate without I/O and without `unsafe`, `bun_proxy_protocol` (181 lines), with
+  15 tests of its own. The C side calls it through one function.
+- The bit of the listen option is the highest of the `int` below its sign, and Rust reads it
+  from C. The next free bit is 512, and two pull requests that are open upstream take it. A
+  rebase that kept both would make every listener of the other option trust PROXY headers.
+
+What a review of the pushed commit changed. The first version went out on the evening of the
+22nd. A review of it ended ten hours later, kept the feature and its design, and asked for
+another cut. 37 points held, and this is the amend:
+
+- `http.createServer({ proxyProtocol: true })` and `https.createServer()` took the option in
+  the first version. That is out. The reason that the entry gave for it was false: `node:http`
+  takes a socket from a `net.Server` through `server.emit("connection", socket)`, in Bun as in
+  Node.js, so a program can take the header off itself, and the docs show how. The key also
+  threw for a value that Node.js ignores, and the HTTP/1 fallback of `node:http2` checked it and
+  then did nothing with it.
+- A graceful `stop()` reset connections whose header was already there: 29 of 30 on a Unix
+  socket, 20 of 30 behind TLS handshakes that waited for their turn. Without the option all 30
+  are answered. They are answered now, and three tests hold it.
+- A header that names no client opened the two routes for this machine to a proxy on this
+  machine, and on a Unix socket `/bun:info` asked nothing at all. Both ask now what the rules
+  above say, and three tests hold it.
+- A version 1 header whose two addresses are of different families was refused. nginx sends
+  such a line for an IPv6 client of an IPv4 server.
+- The read path tested one byte for a lingering close and for a header that is due, and
+  `us_socket_close_lingering()` had to set that byte too. The lines of upstream are back as they
+  were, and the header has a test of its own in front of them. That costs two instructions for
+  each read of each socket.
+- The code that took the client along when a socket moves to a larger block is gone. No owner
+  of such a socket moves it, and an assertion in debug builds says so.
+- The docs said that a Network Load Balancer hides the client. One with `instance` targets
+  keeps the client's address, and the docs say now who needs the option. Four comments that
+  speak of "accept" where they mean `on_open` for a `Bun.serve` connection are corrected.
+- 22 tests are new, and four are changed: the stop, the routes, the turns at a handshake, 12
+  connections in the queue of the loop under `stop(true)` and under the time limit, a time limit
+  that bytes do not put off, the longest headers cut at their last bytes, every header read one, two
+  and three bytes at a time (with the fault injection of debug builds, also in front of a
+  handshake), a version 2 header of 64 KB read byte by byte, the descriptors of 96 connections that
+  never open, `ws.remoteAddress` with TLS and on a Unix socket, and 64 TLS connections at once. The
+  two entries of the types fixture passed without the feature, and fail without it now.
+
+What a second look changed. The amend added code that the first review had not read, so seven
+readers took one part of it each: the graceful stop, the accept and read path, the stored
+client and who reads it, the two routes for this machine, the parser, the tests and the words.
+A second reader checked each point that they raised. They report no defect in the mechanism:
+their probes cut headers at every byte, ended and reset connections at random, and stopped
+servers at random moments, with and without TLS. None gave a wrong address or a sanitizer
+report, and none left a connection open that the rules close. Eight points held, and all of
+them are in this commit:
+
+- The gate of `/bun:info` asked for the peer before it read the `Host` header. For a request
+  with a foreign `Host` that is one `getpeername()` more than before, also on a server
+  without the option. The `Host` is first again. A preloaded `getpeername()` counts the same
+  calls for each request as on 1.5.0.
+- One assertion was inside a socket listener. When it failed, the test never returned, and
+  the listeners of its 30 sockets failed the tests behind it: on 1.5.0, seven of the 33
+  failures were that error and not their own. The assertion is behind the wait now, and each
+  test fails at its own line.
+- Three tests count turns of the loop, which holds only where a `write()` returns with its
+  bytes in the buffer of the peer. TCP loopback on macOS and on Windows Server 2019 can
+  deliver later, as `tls-fixture-transport.ts` and `fetch-keepalive.test.ts` say. The three
+  run over a Unix socket too, and over TCP only where it holds. The file has 44 tests with
+  them.
+- The test for a proxy on another machine returned early, and passed, on a machine whose only
+  interface is loopback. It is skipped there.
+- At four places a server stayed open when the test failed in front of its `stop()`. They are
+  `using` now.
+- The docs gave "up to two minutes" for a connection that waits for its turn at a handshake.
+  The two minutes come on top of the time for the header.
+- The sketch for `node:http` in the docs was named for `node:https` too. With an
+  `https.Server`, `req.socket` is a `TLSSocket` with its own address, and the docs say now
+  that the sketch is not enough there.
+- `1 << 30` is the highest bit below the sign, and a comment and this entry called it the
+  highest. A version 2 header needs a length that holds the addresses only for a client on
+  TCP, and the rule above named every family.
+
+What the review asked for and did not get, each with the reason:
+
+- A commit of its own that defines the bits of the listen options once. It would rewrite an
+  enum of upstream that two open pull requests add to. The bit of this option is out of their
+  way, and it is in one place.
+- A build on macOS and on Windows. There is no such machine here. The sizes of the two structs
+  were compiled for both from the text of the header.
+- A test of the DevTools route. It needs a development server with a page, and it asks the
+  same function as `/bun:info`, which three tests cover.
+
+What it is not:
+
+- The header is not authenticated, and there is no list of proxies that may send it. Whoever
+  reaches the port chooses the address. The docs say to set the option only where nothing but the
+  load balancer reaches the port.
+- `proxyProtocol` stays a boolean. A list of trusted proxies, another time limit, or a look at
+  the header by the program belong to a way of handing a connection to the server. An open pull
+  request of upstream, oven-sh/bun#44768, is such a way (`server.adopt(fd)`).
+- Nothing gives a program the address of the load balancer once the header is read, so it
+  cannot check where a header came from.
+- The values behind the addresses of a version 2 header (the id of an AWS VPC endpoint, ALPN,
+  TLS details) are not exposed, and its checksum (CRC32C) is not checked.
+- The local address stays the one of the socket. The destination that the header names is
+  dropped.
+- `node:http`, `Bun.listen`, `node:net`, `node:tls` and `node:http2` servers do not take the
+  option. Packages that wrap a listening `http.Server` for the header (findhit-proxywrap) get a
+  400 on Bun with and without this commit, because Bun's HTTP server owns the connection before
+  `'connection'` is emitted. That fault is older and is not fixed here.
+- A framework that creates the server itself has to pass the option on. There is no setting for
+  the whole process.
+- The time for the header is fixed at about 10 seconds and is not `idleTimeout`. A TLS
+  connection that waits for its turn at a handshake while the server has many of them can wait
+  up to two minutes longer, as without the option.
+
+Numbers, for a server that does not set the option:
+
+- `us_socket_t` stays 80 bytes (96 on Windows) and `us_listen_socket_t` 128 (144). The three new
+  bytes of a socket are in a hole of 4 in front of `group`, and the pointer of a listener is in
+  its 8 bytes of padding. Two `_Static_assert`s hold the sizes. The layouts for Windows were
+  compiled with `clang --target=x86_64-pc-windows-msvc` from the struct text, not built.
+- From `recv()` to the handler, `loop.c` runs 17 instructions where it ran 15 for a plain
+  socket, and 15 where it ran 13 for a TLS socket: one load with a compare, and one branch that
+  is not taken (release flags without LTO, counted in the disassembly).
+- An accepted socket costs 2 instructions more, and each of the three address functions 3,
+  before a `getpeername()`.
+- No syscall and no allocation is added. The objects of `loop.c`, `socket.c` and the new
+  `proxy_protocol.c` are 2,011 bytes larger together.
+- Not measured: the size of a release binary and the instructions of a whole request. Both need a
+  release build of the parent.
+
+The rebase of the day, onto 7 commits of upstream (oven-sh/bun@a4f705de7cd). Nothing was
+dropped, and the stack has 107 patches with this one. Four patches had a conflict:
+
+- `Bun.password.needsRehash()`: oven-sh/bun#51478 hands `verifySync()` its hash as a handle and
+  copies a buffer before it is parsed twice. The patch had changed the same function for the
+  `secret`. It has both now.
+- `path:` for git dependencies: oven-sh/bun#51592 gave `ArchiveAppender` an
+  `on_skipped_symlink`, next to the three functions of the patch. All four stay.
+- `Bun.markdown.frontmatter()`: oven-sh/bun#51478 makes the Markdown, YAML and TOML functions
+  parse a copy of a buffer, because a buffer can be shared or still be written. `frontmatter()`
+  takes one such copy now, makes `content` from it, and parses a copy of the block, which is
+  small. `Bun.YAML` and `Bun.TOML` have a `parse_bytes` for it, where the patch had a
+  `parse_within` that read the input a second time.
+- `scheduler.postTask()`: the SHA-256 at the head of three second texts (`_http_client.ts`,
+  `_http_server.ts`, `http2.ts`), which upstream changed too. Each names the first text as it is
+  after both changes.
+
+What ran, on a debug build of the rebased stack with this commit and on Linux x64 alone:
+
+- `bun-serve-proxy-protocol.test.ts` has 44 tests. They send the header from a raw socket, and
+  no test waits for a time: the time limit is driven with `sweepSocketTimers()`, and a test that
+  needs the server to have read something makes a whole exchange on another connection first.
+  On the released 1.5.0 (`USE_SYSTEM_BUN=1`) 36 of them fail, 7 are skipped because that build
+  has no fault injection, and the one that passes is the server without the option.
+- The 15 tests of `bun_proxy_protocol` (`cargo test`), which cut every header at every byte.
+- On the last build, the suites around the change: `serve.test.ts` (582 of 583: the test of a port
+  below 1024 fails for `root`, as before), `bun-server.test.ts` (100), `bun-serve-ssl.test.ts`
+  (58), `serve-http2.test.ts` (133), `websocket-server.test.ts` (231), `socket.test.ts` (391),
+  `node-http.test.ts` (724), `node-http-connection-lifecycle.test.ts` (14) and
+  `node-http-pipeline-callbacks.test.ts` (124).
+- Before the first amend, the 173 test files that the stack touches, one process each: 23,044
+  tests pass and 66 fail, in nine files. 47 of the 66 are tests that take more than five seconds
+  on a debug build under load: `test-environment.test.ts` (174) and `bundler_compile_aot.test.ts`
+  (13) pass alone with a timeout of two minutes. 17 are those of the days before, with one more of
+  `sql.test.ts` that took over five seconds: ten of `sql.test.ts`, three of `sql-debug.test.ts`,
+  and one each of `test-aot.test.ts`, `serve.test.ts`, `serve-types.test.ts` and
+  `snapshot.test.ts`. Two are new, in `bun-write.test.js`:
+  `Bun.write("/dev/stdout", Bun.file(path))` into a pipe reports the bytes as written and the
+  reader gets none. The released 1.5.0 does the same in this container, so it is not of the
+  stack. It was handed off.
+- The suites of the four patches that had a conflict: the Markdown tests (341), `password`
+  (104), YAML and TOML (1,575), the git dependencies (284), the second texts (2).
+- The table of built-ins of the ahead-of-time compiler has the name of the option in the row of
+  `Bun.serve`, whose native code reads it: `rows-of-the-host` (115), `own-properties` (16),
+  `proven-returns` (3) and the differential test (34) pass. The differential test does not call
+  `Bun.serve`, because it opens a socket.
+- The source lints (270) pass with the released Bun, as the workflow runs them, and on the
+  debug build. The types test (32) passes.
+- Not run: macOS and Windows. A header that TLS follows is tested with the client of
+  `node:tls`, and no real load balancer was in front of the server.
+
+GitHub Actions has run nothing for the fork since 2026-12-10. The API says that Actions is
+enabled for the repository, and the three workflows are active. Nothing was changed from here.
+
+Files: `packages/bun-usockets/src/proxy_protocol.c` (new), `packages/bun-usockets/src/loop.c`,
+`packages/bun-usockets/src/socket.c`, `packages/bun-usockets/src/context.cpp`,
+`packages/bun-usockets/src/internal/internal.h`, `packages/bun-usockets/src/libusockets.h`,
+`packages/bun-uws/src/HttpContext.h` (a comment), `src/proxy_protocol/lib.rs` (new),
+`src/proxy_protocol/Cargo.toml` (new), `src/proxy_protocol/tests/parse.rs` (new),
+`src/uws_sys/proxy_protocol.rs` (new), `src/uws_sys/us_socket_t.rs`, `src/uws_sys/Response.rs`,
+`src/uws_sys/ListenSocket.rs`, `src/uws_sys/lib.rs`, `src/uws_sys/Cargo.toml`,
+`src/runtime/server/ServerConfig.rs`, `src/runtime/server/server_body.rs`,
+`src/runtime/server/mod.rs`, `src/codegen/builtins/host/globals.builtins.ts`, `Cargo.toml`,
+`Cargo.lock`, `scripts/rust-test.ts`, `packages/bun-types/serve.d.ts`,
+`docs/runtime/http/server.mdx`, `test/js/bun/http/bun-serve-proxy-protocol.test.ts` (new),
+`test/integration/bun-types/fixture/serve-types.test.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

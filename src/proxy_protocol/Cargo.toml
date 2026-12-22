@@ -1,0 +1,21 @@
+[package]
+name = "bun_proxy_protocol"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+bun_core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bun_alloc.workspace = true
+
+[[test]]
+name = "parse"
+path = "tests/parse.rs"

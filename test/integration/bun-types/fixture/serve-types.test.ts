@@ -701,6 +701,41 @@ test("reusePort: true", {
   },
 });
 
+test(
+  "proxyProtocol: true",
+  {
+    proxyProtocol: true,
+    port: 0,
+    fetch(req, server) {
+      expectType(server.requestIP(req)).is<Bun.SocketAddress | null>();
+      return new Response("proxyProtocol true");
+    },
+  },
+  {
+    // fetch() sends no PROXY protocol header, so the server resets its connection.
+    overrideExpectBehavior: async server => {
+      await expect(fetch(server.url)).rejects.toMatchObject({ code: "ECONNRESET" });
+    },
+  },
+);
+
+test(
+  "proxyProtocol: true on a unix socket",
+  {
+    proxyProtocol: true,
+    unix: `${tmpdirSync()}/bun.sock`,
+    fetch() {
+      return new Response("proxyProtocol on a unix socket");
+    },
+  },
+  {
+    overrideExpectBehavior: async server => {
+      const unix = server.url.pathname;
+      await expect(fetch("http://localhost/", { unix })).rejects.toMatchObject({ code: "ECONNRESET" });
+    },
+  },
+);
+
 test("ipv6Only: false (default)", {
   ipv6Only: false,
   port: 0,

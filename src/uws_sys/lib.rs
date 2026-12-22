@@ -34,6 +34,15 @@ pub const LIBUS_LISTEN_DISALLOW_REUSE_PORT_FAILURE: core::ffi::c_int = 32;
 pub const LIBUS_UDP_LINUX_RECVERR: core::ffi::c_int = 128;
 pub const LIBUS_SOCKET_OPEN_PAUSED: core::ffi::c_int = 256;
 
+/// `LIBUS_LISTEN_PROXY_PROTOCOL`, read from proxy_protocol.c: a second copy of the bit could come to differ, and the
+/// option makes a listener trust what its peers say.
+pub fn listen_proxy_protocol_option() -> core::ffi::c_int {
+    unsafe extern "C" {
+        safe static us_listen_proxy_protocol_option: core::ffi::c_int;
+    }
+    us_listen_proxy_protocol_option
+}
+
 /// BoringSSL `SSL_CTX` (alias so callers don't need a direct boringssl dep).
 pub type SslCtx = bun_boringssl_sys::SSL_CTX;
 
@@ -236,6 +245,7 @@ mod iocp;
 pub mod listen_socket;
 #[path = "Loop.rs"]
 pub mod loop_;
+mod proxy_protocol;
 #[path = "quic.rs"]
 pub mod quic;
 #[path = "Request.rs"]

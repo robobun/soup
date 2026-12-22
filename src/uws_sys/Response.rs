@@ -69,7 +69,9 @@ impl SocketAddress {
         &self.ip
     }
 
-    pub fn is_loopback(&self) -> bool {
+    /// Not a check that a request comes from this machine: behind a PROXY protocol header the address is what the
+    /// peer says it is. That check is `Response::is_from_this_machine`.
+    pub(crate) fn is_loopback(&self) -> bool {
         let ip = self.ip();
         // IPv4 loopback addresses
         if ip.starts_with(b"127.") {
@@ -314,6 +316,21 @@ impl<const SSL: bool> Response<SSL> {
 
     pub fn get_remote_socket_info(&self) -> Option<SocketAddress> {
         self.socket().remote_endpoint().map(Into::into)
+    }
+
+    /// Whether the request comes from this machine. A listener that reads PROXY protocol headers says so
+    /// (`proxied`), and whether it is a Unix socket, which only this machine can connect to.
+    ///
+    /// Behind such a header the client is the one that the header names, and the proxy that sent it has to be on this
+    /// machine too: whoever reaches the listener can send a header. A header that names no client says nothing
+    /// about where the request comes from.
+    pub fn is_from_this_machine(&self, proxied: bool, unix: bool) -> bool {
+        let socket = self.socket();
+        if proxied {
+            socket.is_proxied_client_loopback() && (unix || socket.is_peer_loopback())
+        } else {
+            unix || socket.is_peer_loopback()
+        }
     }
 
     /// Register an on-writable callback.

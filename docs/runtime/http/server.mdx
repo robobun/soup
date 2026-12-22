@@ -290,6 +290,93 @@ Set `http1: false` to refuse HTTP/1.x clients. Over TLS, clients that offer ALPN
 
 ---
 
+## PROXY protocol
+
+A load balancer that ends the client's TCP connection and opens its own to your server hides the client: your server sees the address of the load balancer. HAProxy in `mode tcp` does that, nginx's `stream` module, Fly.io, and an AWS Network Load Balancer with IP-type targets or behind PrivateLink. With the [PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt), the load balancer writes a short header in front of each connection that names the client it accepted.
+
+Set `proxyProtocol: true` to read that header.
+
+```ts
+Bun.serve({
+  proxyProtocol: true, // [!code ++]
+  fetch(req, server) {
+    // The client, as the load balancer saw it
+    const client = server.requestIP(req);
+    return new Response(`Hello, ${client?.address}!`);
+  },
+});
+```
+
+<Note>
+  You do not need the option where the load balancer keeps the client's address, as an AWS Network Load Balancer does
+  for `instance` targets by default: `server.requestIP()` is the client there already. Behind a load balancer that
+  speaks HTTP, read its `X-Forwarded-For` header.
+</Note>
+
+With the option:
+
+- Every connection has to start with a PROXY protocol header. Bun reads version 1 (text) and version 2 (binary) on the same port.
+- [`server.requestIP()`](#server-requestip-request) and `ws.remoteAddress` give the client that the header names, for every request of the connection.
+- A header can name no client: a version 2 `LOCAL` header, which a load balancer sends for its health checks, and a version 1 `UNKNOWN` header. The address is then the peer of the connection, which is the load balancer.
+- A connection that starts with anything else is closed at once, and so is one whose header has not arrived after about 10 seconds. Your handlers do not run for those connections. With [`tls`](./tls), a connection that waits for its turn at a handshake while the server is busy with others can wait up to two minutes longer.
+- With `tls`, the header comes in clear text before the TLS handshake. That is what a load balancer sends when it passes TLS through to your server.
+- `http2` works, and so does a [Unix domain socket](#unix-domain-sockets), where `server.requestIP()` then returns the client of the header and not `null`.
+- [`server.stop()`](#server-stop) lets a connection finish whose header has arrived, like every open connection, and closes one whose header has not. [`server.reload()`](#server-reload) keeps the setting of the running server.
+
+<Warning>
+  The header is not authenticated: whoever connects to the port chooses the address in it. Set `proxyProtocol` only when
+  nothing but your load balancer can reach the port, for example behind a security group or on a Unix domain socket.
+  Other machines of a private network can reach a port on it.
+</Warning>
+
+`proxyProtocol` is `true` or `false`, and it is set where `Bun.serve` is called: a framework that creates the server for you has to pass it on. Bun has no list of proxies that it trusts, and it does not expose the address of the load balancer or the other values that a version 2 header can carry. The option cannot be combined with `http3`: a QUIC connection has no place for the header.
+
+How to turn the header on in some load balancers:
+
+| Load balancer             | Setting                                            |
+| ------------------------- | -------------------------------------------------- |
+| AWS Network Load Balancer | target group attribute `proxy_protocol_v2.enabled` |
+| HAProxy                   | `send-proxy` or `send-proxy-v2` on the `server`    |
+| nginx (`stream` module)   | `proxy_protocol on;`                               |
+| Fly.io                    | `handlers = ["proxy_proto"]` on the service port   |
+
+### With `node:http`
+
+`node:http` and `node:https` servers do not take the option. As in Node.js, read the header from a `net.Server` and give the socket to the HTTP server with `emit("connection")`. This sketch is for a `node:http` server. It reads a version 1 header and does not check it:
+
+```ts
+import { createServer } from "node:http";
+import net from "node:net";
+
+const server = createServer((req, res) => {
+  res.end(`Hello, ${req.socket.remoteAddress}!`);
+});
+
+net
+  .createServer(socket => {
+    let head = Buffer.alloc(0);
+    socket.on("data", function read(chunk) {
+      head = Buffer.concat([head, chunk]);
+      const end = head.indexOf("\r\n");
+      if (end === -1) return;
+      socket.off("data", read);
+      socket.pause();
+      // PROXY TCP4 <client> <server> <client port> <server port>
+      const [, , address, , port] = head.subarray(0, end).toString().split(" ");
+      Object.defineProperty(socket, "remoteAddress", { value: address });
+      Object.defineProperty(socket, "remotePort", { value: Number(port) });
+      socket.unshift(head.subarray(end + 2));
+      server.emit("connection", socket);
+      socket.resume();
+    });
+  })
+  .listen(3000);
+```
+
+With an `https.Server` this sketch is not enough: `req.socket` is a `TLSSocket` there, which has its own `remoteAddress`.
+
+---
+
 ## idleTimeout
 
 By default, `Bun.serve` closes connections after **10 seconds** of inactivity. A connection is idle when no data is being sent or received. That includes in-flight requests where your handler is still running but hasn't written any bytes to the response yet. Browsers and `fetch()` clients see this as a connection reset.
@@ -540,7 +627,7 @@ const server = Bun.serve({
 });
 ```
 
-Returns `null` for closed requests or Unix domain sockets.
+Returns `null` for closed requests or Unix domain sockets. Behind a load balancer that sends a PROXY protocol header, [`proxyProtocol`](#proxy-protocol) makes it the client that the load balancer accepted.
 
 ### `server.writeEarlyHints(Request, headers)`
 

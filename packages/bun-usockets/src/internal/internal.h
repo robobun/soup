@@ -504,6 +504,12 @@ struct us_socket_t {
   /* Staggered dial: 1 + the position in connect_state->addrinfo_head of the address this attempt dials,
    * 0 for none or a position that does not fit. Fits in the same gap. */
   unsigned char address_number;
+  /* The PROXY protocol header of the connection is not whole, and the socket has no owner yet: what it
+   * reads goes to us_internal_proxy_protocol_on_data. Fits in the same gap. */
+  unsigned char proxy_header_pending;
+  /* Where in this block the client of a PROXY protocol header is kept, from the start of the socket,
+   * or 0 for a socket without one (proxy_protocol.c). Fits in the same gap. */
+  uint16_t proxy_record;
 
   struct us_socket_group_t *group;
   /* NULL for plain TCP. Direct BoringSSL `SSL*`; set by us_internal_ssl_attach
@@ -524,6 +530,7 @@ struct us_socket_t {
 #if defined(LIBUS_USE_EPOLL) || defined(LIBUS_USE_KQUEUE)
 _Static_assert(sizeof(struct us_socket_flags) == 1, "us_socket_flags grew");
 #endif
+_Static_assert(sizeof(struct us_socket_t) == sizeof(struct us_poll_t) + 64, "us_socket_t grew");
 
 /* The state every socket starts in. `s->p` belongs to us_poll_init. */
 void us_internal_socket_init(struct us_socket_t *s, struct us_socket_group_t *group, unsigned char kind, int allow_half_open);
@@ -625,6 +632,8 @@ struct us_udp_socket_t {
  * stamped on every accept(). The accepted sockets are linked into whatever
  * group was passed to us_socket_group_listen() — typically the embedding
  * server's group, NOT this struct. */
+struct us_proxy_listener_t;
+
 struct us_listen_socket_t {
   alignas(LIBUS_EXT_ALIGNMENT) struct us_socket_t s;
   /* Group accepted sockets are linked into. Distinct from s.group (which is
@@ -649,7 +658,26 @@ struct us_listen_socket_t {
   unsigned char accept_paused;
   /* Another process can accept on this socket too: it was sent over IPC or adopted from a descriptor (bsd_accept_socket). */
   unsigned char shared;
+  /* LIBUS_LISTEN_PROXY_PROTOCOL: what holds the accepted sockets until their header is whole. It is
+   * behind this struct in its block. NULL for every other listener, and once this one is closed. */
+  struct us_proxy_listener_t *proxy;
 };
+_Static_assert(sizeof(struct us_listen_socket_t) == sizeof(struct us_socket_t) + 48, "us_listen_socket_t grew");
+
+/* The client that a PROXY protocol header names. */
+struct us_proxy_record_t {
+    unsigned char ip[16];
+    uint16_t port;
+    /* 4 or 16, or 0 if the header names no client. */
+    unsigned char ip_length;
+};
+
+/* proxy_protocol.c */
+unsigned int us_internal_proxy_protocol_listener_size(void);
+void us_internal_proxy_protocol_listen(struct us_listen_socket_t *ls);
+void us_internal_proxy_protocol_listener_closed(struct us_listen_socket_t *ls);
+void us_internal_proxy_protocol_accept(struct us_listen_socket_t *ls, struct us_socket_t *s);
+struct us_socket_t *us_internal_proxy_protocol_on_data(struct us_socket_t *s, char *data, int length);
 
 void us_internal_socket_group_link_connecting_socket(us_socket_group_r group, struct us_connecting_socket_t *c);
 void us_internal_socket_group_unlink_connecting_socket(us_socket_group_r group, struct us_connecting_socket_t *c);
