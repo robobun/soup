@@ -2440,18 +2440,461 @@ if (isDockerServiceEnabled("postgres_plain")) {
     //   return ['NOTICE', notice.severity]
     // })
 
-    // t('notice hook', async() => {
-    //   let notice
-    //   const sql = postgres({
-    //     ...options,
-    //     onnotice: x => notice = x
-    //   })
+    // `onnotice`: what the server says without failing a statement. Frames that a server does not send on demand are in
+    // postgres-frame-boundary.test.ts, the option itself in sql-options.test.ts, and what the callback throws in
+    // sql-onconnect-onclose-throw.test.ts.
+    describe("onnotice", () => {
+      const outcome = (promise: PromiseLike<unknown>) =>
+        promise.then(
+          () => "fulfilled",
+          e => e,
+        );
+      const failure = (e: any) => ({ name: e?.name, code: e?.code, errno: e?.errno, message: e?.message });
+      const digits = expect.stringMatching(/^\d+$/);
+      // Where in the source of the server: the names are those of its version.
+      const source = { file: expect.any(String), line: digits, routine: expect.any(String) };
 
-    //   await sql`create table if not exists users()`
-    //   await sql`create table if not exists users()`
+      /** A client that keeps what it is told. */
+      function listening(more: Partial<SQL.PostgresOrMySQLOptions> = {}) {
+        const notices: SQL.PostgresNotice[] = [];
+        const sql = postgres({ ...options, ...more, onnotice: notice => void notices.push(notice) });
+        return { sql, notices, messages: () => notices.splice(0).map(notice => notice.message) };
+      }
 
-    //   return ['NOTICE', notice.severity]
-    // })
+      /** `select pg_temp.say('x')` raises the notice `x` and returns it. A function of the session, so `max` is 1. */
+      const say = (sql: SQL) =>
+        sql.unsafe(
+          `create function pg_temp.say(what text) returns text language plpgsql as $$ begin raise notice '%', what; return what; end $$`,
+        );
+
+      // postgres.js: t('notice hook')
+      test("notice hook", async () => {
+        const { sql, notices } = listening();
+        await using _ = sql;
+        const table = sql("notice_hook_" + randomUUIDv7("hex").replaceAll("-", ""));
+        await sql`create temporary table if not exists ${table}()`;
+        expect(notices).toEqual([]);
+        await sql`create temporary table if not exists ${table}()`;
+        // The server has a SQLSTATE of its own for what it skips: a program tells its notices apart by it.
+        expect(notices.map(notice => [notice.severity, notice.errno])).toEqual([["NOTICE", "42P07"]]);
+      });
+
+      test("a notice has the fields that the server sent, and comes before its statement resolves", async () => {
+        const events: string[] = [];
+        const notices: SQL.PostgresNotice[] = [];
+        await using sql = postgres({
+          ...options,
+          onnotice(notice) {
+            notices.push(notice);
+            events.push("notice: " + notice.message);
+          },
+        });
+
+        await sql`DO $$ BEGIN RAISE NOTICE 'hello %', 1; RAISE WARNING 'careful' USING DETAIL = 'd', HINT = 'h'; END $$`;
+        events.push("the block resolved");
+        await sql`DROP TABLE IF EXISTS notice_no_such_table`;
+        events.push("the drop resolved");
+
+        expect(events).toEqual([
+          "notice: hello 1",
+          "notice: careful",
+          "the block resolved",
+          'notice: table "notice_no_such_table" does not exist, skipping',
+          "the drop resolved",
+        ]);
+        expect(notices).toEqual([
+          {
+            severity: "NOTICE",
+            message: "hello 1",
+            errno: "00000",
+            where: "PL/pgSQL function inline_code_block line 1 at RAISE",
+            ...source,
+          },
+          {
+            severity: "WARNING",
+            message: "careful",
+            errno: "01000",
+            detail: "d",
+            hint: "h",
+            where: "PL/pgSQL function inline_code_block line 1 at RAISE",
+            ...source,
+          },
+          {
+            severity: "NOTICE",
+            message: 'table "notice_no_such_table" does not exist, skipping',
+            errno: "00000",
+            ...source,
+          },
+        ]);
+      });
+
+      test("a notice is a plain object with the names of a SQL.PostgresError, and is nobody's error", async () => {
+        const { sql, notices } = listening();
+        await using _ = sql;
+        const raise = (level: string) =>
+          sql.unsafe(`DO $$ BEGIN
+            RAISE ${level} 'out of range' USING ERRCODE = '22003', DETAIL = 'the detail', HINT = 'the hint',
+              SCHEMA = 'the_schema', TABLE = 'the_table', COLUMN = 'the_column', DATATYPE = 'the_type', CONSTRAINT = 'the_constraint';
+          END $$`);
+
+        await raise("WARNING");
+        expect(notices).toHaveLength(1);
+        const [notice] = notices;
+        expect(Object.getPrototypeOf(notice)).toBe(Object.prototype);
+        expect(notice).not.toBeInstanceOf(Error);
+        // `code` is Bun's own code on an error. A notice has none, and the SQLSTATE is `errno` on both.
+        expect(Object.keys(notice)).toEqual([
+          "severity",
+          "message",
+          "errno",
+          "detail",
+          "hint",
+          "where",
+          "schema",
+          "table",
+          "column",
+          "dataType",
+          "constraint",
+          "file",
+          "line",
+          "routine",
+        ]);
+        expect(notice).toEqual({
+          severity: "WARNING",
+          message: "out of range",
+          errno: "22003",
+          detail: "the detail",
+          hint: "the hint",
+          where: "PL/pgSQL function inline_code_block line 2 at RAISE",
+          schema: "the_schema",
+          table: "the_table",
+          column: "the_column",
+          dataType: "the_type",
+          constraint: "the_constraint",
+          ...source,
+        });
+
+        // The error of the same statement has the same fields, and it is not a notice.
+        const err: any = await outcome(raise("EXCEPTION"));
+        expect(err).toBeInstanceOf(SQL.PostgresError);
+        expect(err).toMatchObject({ ...notice, severity: "ERROR", line: digits, code: "ERR_POSTGRES_SERVER_ERROR" });
+        expect(notices).toHaveLength(1);
+      });
+
+      test("a position in the statement is a field too", async () => {
+        const { sql, notices } = listening();
+        await using _ = sql;
+        await sql.unsafe("set standard_conforming_strings = off");
+        await sql.unsafe("set escape_string_warning = on");
+        expect((await sql.unsafe(String.raw`select 'a\\b' as x`))[0].x).toBe("a\\b");
+        expect(notices).toEqual([
+          {
+            severity: "WARNING",
+            message: String.raw`nonstandard use of \\ in a string literal`,
+            errno: "22P06",
+            hint: String.raw`Use the escape string syntax for backslashes, e.g., E'\\'.`,
+            position: "8",
+            ...source,
+          },
+        ]);
+      });
+
+      test("the session decides which severities it is sent, but for INFO", async () => {
+        const { sql, notices } = listening({ connection: { client_min_messages: "debug1" } });
+        await using _ = sql;
+        await sql.unsafe(`DO $$ BEGIN
+          RAISE DEBUG 'a debug'; RAISE LOG 'a log'; RAISE INFO 'an info'; RAISE NOTICE 'a notice'; RAISE WARNING 'a warning';
+        END $$`);
+        // The server can have debug output of its own at this level.
+        const raised = notices.filter(notice => /^an? (debug|log|info|notice|warning)$/.test(notice.message));
+        expect(raised.map(notice => [notice.severity, notice.message, notice.errno])).toEqual([
+          ["DEBUG", "a debug", "00000"],
+          ["LOG", "a log", "00000"],
+          ["INFO", "an info", "00000"],
+          ["NOTICE", "a notice", "00000"],
+          ["WARNING", "a warning", "01000"],
+        ]);
+
+        // What the session does not ask for is not sent. The server sends an INFO whatever the session asks for.
+        for (const [least, sent] of [
+          ["warning", ["an info", "a warning"]],
+          ["error", ["an info"]],
+        ] as const) {
+          await sql.unsafe(`set client_min_messages = ${least}`);
+          notices.length = 0;
+          await sql.unsafe(
+            `DO $$ BEGIN RAISE INFO 'an info'; RAISE NOTICE 'a notice'; RAISE WARNING 'a warning'; END $$`,
+          );
+          expect(notices.map(notice => notice.message)).toEqual([...sent]);
+        }
+      });
+
+      test("the report of a VERBOSE statement is its notices", async () => {
+        const { sql, notices } = listening({ connection: { client_min_messages: "error" } });
+        await using _ = sql;
+        await sql.unsafe("create temporary table notice_report(x int)");
+        // The statement answers with no row: what it reports is INFO, and nothing but onnotice gets it.
+        expect([...(await sql.unsafe("analyze verbose notice_report"))]).toEqual([]);
+        expect(notices.length).toBeGreaterThan(0);
+        expect(new Set(notices.map(notice => notice.severity))).toEqual(new Set(["INFO"]));
+        expect(notices.map(notice => notice.message).join("\n")).toContain("notice_report");
+      });
+
+      test("the notice of a statement that fails comes before the rejection", async () => {
+        const events: string[] = [];
+        await using sql = postgres({ ...options, onnotice: notice => void events.push("notice: " + notice.message) });
+        const err = await sql`DO $$ BEGIN RAISE NOTICE 'before the error'; RAISE EXCEPTION 'the error'; END $$`.catch(
+          e => {
+            events.push("rejected");
+            return e;
+          },
+        );
+        expect(events).toEqual(["notice: before the error", "rejected"]);
+        expect(failure(err)).toEqual({
+          name: "PostgresError",
+          code: "ERR_POSTGRES_SERVER_ERROR",
+          errno: "P0001",
+          message: "the error",
+        });
+        // The connection goes on.
+        await sql`DO $$ BEGIN RAISE NOTICE 'after the error'; END $$`;
+        expect(events).toEqual(["notice: before the error", "rejected", "notice: after the error"]);
+      });
+
+      test("every way to run a statement delivers its notices", async () => {
+        const { sql, messages } = listening();
+        await using _ = sql;
+        await say(sql);
+
+        expect((await sql`select pg_temp.say(${"a parameter"}) as said`)[0].said).toBe("a parameter");
+        expect(messages()).toEqual(["a parameter"]);
+
+        await sql`select pg_temp.say('simple')`.simple();
+        await sql`select pg_temp.say('one'); select pg_temp.say('two')`.simple();
+        expect(messages()).toEqual(["simple", "one", "two"]);
+
+        await sql.unsafe("select pg_temp.say('unsafe')");
+        await sql.unsafe("select pg_temp.say($1)", ["unsafe with a parameter"]);
+        expect(await sql`select pg_temp.say('values')`.values()).toEqual([["values"]]);
+        expect(messages()).toEqual(["unsafe", "unsafe with a parameter", "values"]);
+
+        await sql.begin(async tx => {
+          await tx`select pg_temp.say('begin')`;
+          await tx.savepoint(async savepoint => {
+            await savepoint`select pg_temp.say('savepoint')`;
+          });
+        });
+        expect(messages()).toEqual(["begin", "savepoint"]);
+
+        {
+          await using reserved = await sql.reserve();
+          await reserved`select pg_temp.say('reserve')`;
+        }
+        expect(messages()).toEqual(["reserve"]);
+
+        expect(await sql`copy (select pg_temp.say('copy')) to stdout`.readable().text()).toBe("copy\n");
+        expect(messages()).toEqual(["copy"]);
+      });
+
+      test("the batches of a cursor deliver the notices of their rows", async () => {
+        const { sql, messages } = listening();
+        await using _ = sql;
+        await say(sql);
+
+        const batches: string[][] = [];
+        const rows = sql`select pg_temp.say('row ' || x) as said from generate_series(1, 3) as x`;
+        for await (const batch of rows.cursor(2)) {
+          batches.push(batch.map((row: any) => row.said));
+        }
+        expect(batches).toEqual([["row 1", "row 2"], ["row 3"]]);
+        expect(messages()).toEqual(["row 1", "row 2", "row 3"]);
+      });
+
+      test("the statements that Bun sends for a transaction deliver theirs", async () => {
+        const { sql, notices } = listening();
+        await using _ = sql;
+        // The callback ends the transaction itself, so the COMMIT of begin() finds none.
+        await sql.begin(async tx => {
+          await tx.unsafe("rollback");
+        });
+        expect(notices.map(notice => [notice.severity, notice.errno, notice.message])).toEqual([
+          ["WARNING", "25P01", "there is no transaction in progress"],
+        ]);
+      });
+
+      test("every connection of a pool delivers its notices", async () => {
+        const { sql, notices } = listening({ max: 3 });
+        await using _ = sql;
+        const reserved = await Promise.all([sql.reserve(), sql.reserve(), sql.reserve()]);
+        const pids = await Promise.all(
+          reserved.map(async one => {
+            const [{ pid }] = await one`select pg_backend_pid() as pid`;
+            await one.unsafe(`DO $$ BEGIN RAISE NOTICE 'from %', pg_backend_pid(); END $$`);
+            return pid as number;
+          }),
+        );
+        for (const one of reserved) one.release();
+
+        expect(new Set(pids).size).toBe(3);
+        expect(notices.map(notice => notice.message).sort()).toEqual(pids.map(pid => "from " + pid).sort());
+      });
+
+      test("the notices of a connection that starts come before onconnect", async () => {
+        const events: string[] = [];
+        await using sql = postgres({
+          ...options,
+          // The server reports the transaction that its startup ends.
+          connection: { client_min_messages: "debug5" },
+          onconnect: () => void events.push("onconnect"),
+          onnotice: notice => void events.push(notice.severity),
+        });
+        await sql.connect();
+        expect(events.length).toBeGreaterThan(1);
+        expect(events.at(-1)).toBe("onconnect");
+        expect(new Set(events.slice(0, -1))).toEqual(new Set(["DEBUG"]));
+      });
+
+      test("the connection of sql.listen() delivers its notices", async () => {
+        // No statement of the pool runs: every notice is of the connection that listens.
+        const { sql, notices } = listening({ connection: { client_min_messages: "debug5" } });
+        await using _ = sql;
+        const subscription = await sql.listen("notice_" + randomUUIDv7("hex").replaceAll("-", ""), () => {});
+        expect(notices.length).toBeGreaterThan(0);
+        expect(new Set(notices.map(notice => notice.severity))).toEqual(new Set(["DEBUG"]));
+        await subscription.unlisten();
+      });
+
+      test("a query that the callback starts runs behind the statement that raised the notice", async () => {
+        const events: string[] = [];
+        let inner: Promise<unknown> | undefined;
+        await using sql = postgres({
+          ...options,
+          onnotice(notice) {
+            events.push("notice: " + notice.message);
+            inner ??= sql`select 'inner' as x`.then(([row]) => void events.push("resolved: " + row.x));
+          },
+        });
+        await sql`DO $$ BEGIN RAISE NOTICE 'one'; RAISE NOTICE 'two'; END $$`;
+        events.push("resolved: outer");
+        await inner;
+        expect(events).toEqual(["notice: one", "notice: two", "resolved: outer", "resolved: inner"]);
+      });
+
+      test("the callback can close the client", async () => {
+        {
+          // close() lets the statement end.
+          let closing: Promise<void> | undefined;
+          const sql = postgres({ ...options, onnotice: () => void (closing ??= sql.close()) });
+          expect(await outcome(sql`DO $$ BEGIN RAISE NOTICE 'closing'; END $$`)).toBe("fulfilled");
+          await closing;
+          expect(failure(await outcome(sql`select 1`)).code).toBe("ERR_POSTGRES_CONNECTION_CLOSED");
+        }
+        {
+          // close({ timeout: 0 }) does not, and nothing of a connection is delivered once it is closed.
+          let closing: Promise<void> | undefined;
+          const heard: string[] = [];
+          const sql = postgres({
+            ...options,
+            onnotice(notice) {
+              heard.push(notice.message);
+              closing ??= sql.close({ timeout: 0 });
+            },
+          });
+          const err = await outcome(sql`DO $$ BEGIN RAISE NOTICE 'first'; RAISE NOTICE 'second'; END $$`);
+          await closing;
+          expect(failure(err).code).toBe("ERR_POSTGRES_CONNECTION_CLOSED");
+          expect(heard).toEqual(["first"]);
+        }
+      });
+
+      // The callback is the first code of the user that runs for a connection, before the connection is ready.
+      describe("the callback closes the client at the first notice of a connection that starts", () => {
+        /** The server reports the transaction that its startup ends, and those of every statement. */
+        function starting(close: (sql: SQL) => Promise<void>) {
+          const events: string[] = [];
+          let closing: Promise<void> | undefined;
+          const sql: SQL = postgres({
+            ...options,
+            connection: { client_min_messages: "debug5" },
+            onconnect: () => void events.push("onconnect"),
+            onclose: err => void events.push("onclose: " + (err as any)?.code),
+            onnotice() {
+              events.push("notice");
+              closing ??= close(sql);
+            },
+          });
+          return { sql, events, closed: () => closing };
+        }
+
+        test("close({ timeout: 0 }) rejects the statement that waits, and nobody hears of the connection", async () => {
+          const { sql, events, closed } = starting(sql => sql.close({ timeout: 0 }));
+          expect(failure(await outcome(sql`select 1 as x`)).code).toBe("ERR_POSTGRES_CONNECTION_CLOSED");
+          await closed();
+          expect(events).toEqual(["notice"]);
+        });
+
+        test("close() lets the connection open and the statement end", async () => {
+          const { sql, events, closed } = starting(sql => sql.close());
+          expect([...((await sql`select 1 as x`) as any[])]).toEqual([{ x: 1 }]);
+          await closed();
+          expect(events.filter(event => event !== "notice")).toEqual([
+            "onconnect",
+            "onclose: ERR_POSTGRES_CONNECTION_CLOSED",
+          ]);
+          expect(events[0]).toBe("notice");
+          expect(events.at(-1)).toBe("onclose: ERR_POSTGRES_CONNECTION_CLOSED");
+        });
+
+        test.each<[string, (sql: SQL) => Promise<void>]>([
+          ["close()", sql => sql.close()],
+          ["close({ timeout: 0 })", sql => sql.close({ timeout: 0 })],
+        ])("%s rejects a listen() whose connection starts", async (_, close) => {
+          const { sql, events, closed } = starting(close);
+          expect(failure(await outcome(sql.listen("notice_closed_at_startup", () => {}))).code).toBe(
+            "ERR_POSTGRES_CONNECTION_CLOSED",
+          );
+          await closed();
+          expect(events).toEqual(["notice"]);
+        });
+      });
+
+      test("sql.options has the function, and only when there is one", async () => {
+        const onnotice = () => {};
+        await using heard = postgres({ ...options, onnotice });
+        await using silent = postgres(options);
+        await using off = postgres({ ...options, onnotice: false });
+        await using nothing = postgres({ ...options, onnotice: null });
+        expect(heard.options.onnotice).toBe(onnotice);
+        expect(Object.hasOwn(silent.options, "onnotice")).toBe(false);
+        expect(Object.hasOwn(off.options, "onnotice")).toBe(false);
+        expect(Object.hasOwn(nothing.options, "onnotice")).toBe(false);
+      });
+
+      // Each row is its own process: what it prints is all that a program without the option sees of a notice.
+      test.concurrent.each<[string, string]>([
+        ["without the option", ""],
+        ["with onnotice: false", "onnotice: false,"],
+        ["with onnotice: null", "onnotice: null,"],
+      ])("%s a notice is dropped, and nothing is printed", async (_, option) => {
+        using dir = tempDir("sql-notice-silent", {
+          "fixture.ts": /* ts */ `
+            const sql = new Bun.SQL({ ...JSON.parse(process.env.FIXTURE_OPTIONS), ${option} });
+            await sql\`DO $$ BEGIN RAISE INFO 'an info'; RAISE NOTICE 'a notice'; RAISE WARNING 'a warning'; END $$\`;
+            await sql\`DROP TABLE IF EXISTS notice_no_such_table\`;
+            await sql.close();
+          `,
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "fixture.ts"],
+          env: { ...bunEnv, FIXTURE_OPTIONS: JSON.stringify(options) },
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+      });
+    });
 
     // t('bytea serializes and parses', async() => {
     //   const buf = Buffer.from('wat')
@@ -3689,22 +4132,23 @@ if (isDockerServiceEnabled("postgres_plain")) {
     //   ]
     // })
 
-    // t('Does not try rollback when commit errors', async() => {
-    //   let notice = null
-    //   const sql = postgres({ ...options, onnotice: x => notice = x })
-    //   await sql`create table test(x int constraint test_constraint unique deferrable initially deferred)`
+    // postgres.js: t('Does not try rollback when commit errors')
+    test("Does not try rollback when commit errors", async () => {
+      let notice: SQL.PostgresNotice | null = null;
+      await using sql = postgres({ ...options, onnotice: x => void (notice = x) });
+      const table = sql("test_" + randomUUIDv7("hex").replaceAll("-", ""));
+      await sql`create temporary table ${table}(x int unique deferrable initially deferred)`;
 
-    //   await sql.begin('isolation level serializable', async sql => {
-    //     await sql`insert into test values(1)`
-    //     await sql`insert into test values(1)`
-    //   }).catch(e => e)
+      const err = await sql
+        .begin("isolation level serializable", async sql => {
+          await sql`insert into ${table} values(1)`;
+          await sql`insert into ${table} values(1)`;
+        })
+        .catch(e => e);
 
-    //   return [
-    //     notice,
-    //     null,
-    //     await sql`drop table test`
-    //   ]
-    // })
+      // The COMMIT is what fails. A ROLLBACK behind it would be answered with "there is no transaction in progress".
+      expect({ errno: err.errno, notice }).toEqual({ errno: "23505", notice: null });
+    });
 
     // t('Last keyword used even with duplicate keywords', async() => {
     //   await sql`create table test (x int)`

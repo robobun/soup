@@ -4,20 +4,13 @@ use crate::jsc::{
     JSGlobalObject, JSValue, JsError, JsResult, SQLErrorClass, bun_string_jsc, create_sql_error,
 };
 use bun_sql::postgres::any_postgres_error::{AnyPostgresError, PostgresErrorOptions};
+use bun_sql::postgres::protocol::notice_response::NoticeResponse;
 
-pub(crate) fn create_postgres_error(
-    global: &JSGlobalObject,
-    message: &[u8],
-    options: &PostgresErrorOptions,
-) -> JsResult<JSValue> {
-    // The fields and their order are those of the `PostgresError` constructor (src/js/internal/sql/errors.ts).
-    let error = create_sql_error(global, SQLErrorClass::Postgres, message)?;
-    error.put(
-        global,
-        b"code",
-        bun_string_jsc::create_utf8_for_js(global, options.code)?,
-    );
-    let optional_fields: [(&'static [u8], Option<&[u8]>); 16] = [
+/// The fields and their order are those of the `PostgresError` constructor (src/js/internal/sql/errors.ts).
+fn optional_fields<'a>(
+    options: &PostgresErrorOptions<'a>,
+) -> [(&'static [u8], Option<&'a [u8]>); 16] {
+    [
         (b"errno", options.errno),
         (b"detail", options.detail),
         (b"hint", options.hint),
@@ -34,12 +27,56 @@ pub(crate) fn create_postgres_error(
         (b"file", options.file),
         (b"line", options.line),
         (b"routine", options.routine),
-    ];
-    for (name, value) in optional_fields {
+    ]
+}
+
+pub(crate) fn create_postgres_error(
+    global: &JSGlobalObject,
+    message: &[u8],
+    options: &PostgresErrorOptions,
+) -> JsResult<JSValue> {
+    let error = create_sql_error(global, SQLErrorClass::Postgres, message)?;
+    error.put(
+        global,
+        b"code",
+        bun_string_jsc::create_utf8_for_js(global, options.code)?,
+    );
+    for (name, value) in optional_fields(options) {
         error.put_optional_utf8(global, name, value)?;
     }
 
     Ok(error)
+}
+
+/// What `onnotice` hears: a plain object with the names that a `PostgresError` has for the fields, and no
+/// `code`. `severity` and `message` lead and are always strings.
+pub(crate) fn create_postgres_notice(
+    global: &JSGlobalObject,
+    notice: NoticeResponse<'_>,
+) -> JsResult<JSValue> {
+    let NoticeResponse {
+        message,
+        mut fields,
+    } = notice;
+    let severity = fields.severity.take().unwrap_or_default();
+    let fields = optional_fields(&fields);
+    // Room in the object for each field: one allocation, and none beside it.
+    let present = fields.iter().filter(|(_, value)| value.is_some()).count();
+    let object = JSValue::create_empty_object(global, 2 + present);
+    object.put(
+        global,
+        b"severity",
+        bun_string_jsc::create_utf8_for_js(global, severity)?,
+    );
+    object.put(
+        global,
+        b"message",
+        bun_string_jsc::create_utf8_for_js(global, message)?,
+    );
+    for (name, value) in fields {
+        object.put_optional_utf8(global, name, value)?;
+    }
+    Ok(object)
 }
 
 pub(crate) fn postgres_error_to_js(

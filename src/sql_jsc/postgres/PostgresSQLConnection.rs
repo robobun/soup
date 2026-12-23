@@ -684,6 +684,7 @@ pub(crate) fn create_connection<'a>(
     channel_binding: u8,
     column_transform: Option<JsLocal<'a, Callable>>,
     scram_password: &[u8],
+    on_notice: Option<JsLocal<'a, Callable>>,
 ) -> JsResult<JSValue> {
     let global_object = cx.global();
     let vm = global_object.bun_vm();
@@ -750,6 +751,7 @@ pub(crate) fn create_connection<'a>(
             on_close: on_disconnected.to_js(),
             on_retire: on_retire.map(JsLocal::to_js),
             column_transform: column_transform.map(JsLocal::to_js),
+            on_notice: on_notice.map(JsLocal::to_js),
             check_server_identity,
             cancel: None,
         },
@@ -780,6 +782,7 @@ struct ConnectParams<'a> {
     on_close: JSValue,
     on_retire: Option<JSValue>,
     column_transform: Option<JSValue>,
+    on_notice: Option<JSValue>,
     check_server_identity: Option<JSValue>,
     cancel: Option<Seat>,
 }
@@ -874,6 +877,9 @@ fn open(
     js::onclose_set_cached(js_value, global_object, params.on_close);
     if let Some(on_retire) = params.on_retire {
         js::onretire_set_cached(js_value, global_object, on_retire);
+    }
+    if let Some(on_notice) = params.on_notice {
+        js::onnotice_set_cached(js_value, global_object, on_notice);
     }
     if let Some(callback) = params.check_server_identity {
         js::check_server_identity_set_cached(js_value, global_object, callback);
@@ -1110,6 +1116,7 @@ impl PostgresSQLConnection {
                 on_close: JSValue::ZERO,
                 on_retire: None,
                 column_transform: None,
+                on_notice: None,
                 check_server_identity: self.check_server_identity_callback(),
                 cancel: Some(Seat {
                     session: self.clone(),
@@ -1471,7 +1478,10 @@ impl PostgresSQLConnection {
                 .backend_key_data
                 .set(Some(protocol::BackendKeyData::decode_internal(reader)?)),
             b'E' => self.on_error_response(protocol::ErrorResponse::decode_internal(reader)?),
-            b'N' => protocol::NoticeResponse::skip(reader)?,
+            b'N' => match self.js_value.try_get().and_then(js::onnotice_get_cached) {
+                Some(heard) => self.on_notice(heard, reader)?,
+                None => protocol::NoticeResponse::skip(reader)?,
+            },
             b'G' | b'H' => {
                 reader.skip_message()?;
                 self.on_copy_response(c == b'G')?;
@@ -1722,6 +1732,23 @@ impl PostgresSQLConnection {
         let payload_js = bun_string_jsc::create_utf8_for_js(global, notification.payload)
             .map_err(crate::jsc::js_error_to_postgres)?;
         run_callback(global, callback, &[channel_js, payload_js]);
+        Ok(())
+    }
+
+    /// `heard` ends in user code, which can close the connection or start a query: nothing here reads `reader`
+    /// or the connection behind the call.
+    #[cold]
+    #[inline(never)]
+    fn on_notice(
+        &self,
+        heard: JSValue,
+        reader: &protocol::NewReader<'_>,
+    ) -> Result<(), AnyPostgresError> {
+        let notice = protocol::NoticeResponse::decode(reader)?;
+        let global = self.global();
+        let notice = crate::postgres::error_jsc::create_postgres_notice(global, notice)
+            .map_err(crate::jsc::js_error_to_postgres)?;
+        run_callback(global, heard, &[notice]);
         Ok(())
     }
 }

@@ -16,6 +16,7 @@ import {
   listeningServer,
   pgAuthenticationOk,
   pgCommandComplete,
+  pgNoticeResponse,
   pgReadFrontendMessages,
   pgReadyForQuery,
 } from "../../sql/wire-frames";
@@ -2891,6 +2892,82 @@ describe("ModuleGraph isolation: what is the host's, or the realm's, survives a 
       for (const socket of sockets) socket.destroy();
       await until(() => listeningAs.length === 2);
       expect(listeningAs).toEqual(["the graph", "the graph"]);
+    } finally {
+      await sql?.close({ timeout: 0 }).catch(() => {});
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    }
+  });
+
+  test("a Bun.SQL of a graph's: its onnotice runs as the graph and throws to the graph, whoever runs the statement, and never after dispose()", async () => {
+    // (A notice comes from a socket, with no script running, like the close event above.)
+    // A backend that says something at startup, and in front of the answer to every query.
+    const notice = (message: string) =>
+      pgNoticeResponse([
+        ["S", "NOTICE"],
+        ["M", message],
+      ]);
+    const sockets = new Set<import("node:net").Socket>();
+    const { port, server } = await listeningServer(socket => {
+      sockets.add(socket);
+      let buffered = Buffer.alloc(0);
+      socket.once("data", () => {
+        socket.write(Buffer.concat([pgAuthenticationOk(), notice("startup"), pgReadyForQuery()]));
+        socket.on("data", (data: Buffer) => {
+          buffered = pgReadFrontendMessages(Buffer.concat([buffered, data]), type => {
+            if (type === 0x51 /* Query */)
+              socket.write(Buffer.concat([notice("query"), pgCommandComplete("SELECT 0"), pgReadyForQuery()]));
+          });
+        });
+      });
+      socket.on("close", () => sockets.delete(socket)).on("error", () => {});
+    });
+    // Whose script the callback runs as, and who is told what it throws: for the host that would be this test.
+    const heardAs: string[] = [];
+    const thrownTo: string[] = [];
+    let sql: Bun.SQL | undefined;
+    try {
+      using made = await newGraph({
+        onError: (error: any, kind: string) => void thrownTo.push(`${kind}: ${error.message}`),
+      });
+      await made.graph.run(() =>
+        made.app.call(() => {
+          sql = new Bun.SQL(`postgres://u@127.0.0.1:${port}/db`, {
+            max: 1,
+            onnotice(heard) {
+              heardAs.push(
+                heard.message + " as " + (ModuleGraph.current === made.graph ? "the graph" : "somebody else"),
+              );
+              throw new Error("thrown at " + heard.message);
+            },
+          });
+          return sql`select 1`.simple();
+        }),
+      );
+      const ofAConnection = ["startup as the graph", "query as the graph"];
+      const thrownOnAConnection = ["uncaughtException: thrown at startup", "uncaughtException: thrown at query"];
+      expect({ heardAs, thrownTo }).toEqual({ heardAs: ofAConnection, thrownTo: thrownOnAConnection });
+
+      // The host's statement on the graph's client.
+      await sql!`select 1`.simple();
+      expect({ heardAs, thrownTo }).toEqual({
+        heardAs: [...ofAConnection, "query as the graph"],
+        thrownTo: [...thrownOnAConnection, "uncaughtException: thrown at query"],
+      });
+
+      // The connection that listens is dialed at another place, and says the same at its startup and at its LISTEN.
+      await sql!.listen("channel", () => {});
+      expect({ heardAs, thrownTo }).toEqual({
+        heardAs: [...ofAConnection, "query as the graph", ...ofAConnection],
+        thrownTo: [...thrownOnAConnection, "uncaughtException: thrown at query", ...thrownOnAConnection],
+      });
+
+      // The notice is on its way when the graph goes.
+      for (const socket of sockets) socket.write(notice("late"));
+      made.graph.dispose();
+      await until(() => sockets.size === 0);
+      await hostTimerTurns();
+      expect({ heardAs: heardAs.length, thrownTo: thrownTo.length }).toEqual({ heardAs: 5, thrownTo: 5 });
     } finally {
       await sql?.close({ timeout: 0 }).catch(() => {});
       for (const socket of sockets) socket.destroy();

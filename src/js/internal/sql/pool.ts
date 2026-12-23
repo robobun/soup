@@ -60,6 +60,7 @@ export type NativeCreateConnection<ConnectionHandle> = (
   channelBinding: 0 | 1 | 2,
   columnTransform: ((name: string) => string) | undefined,
   scramPassword: string,
+  onNotice: OnNotice | undefined,
 ) => ConnectionHandle;
 
 export type NativeCreateQuery<QueryHandle> = (
@@ -71,6 +72,7 @@ export type NativeCreateQuery<QueryHandle> = (
 ) => QueryHandle;
 
 type OnConnected = (err: Error | null, connection: any) => void;
+type OnNotice = (notice: Bun.SQL.PostgresNotice) => void;
 
 /// In the pool's queue: a caller that wants a connection for itself. A query is queued as its bare callback.
 class Reservation {
@@ -110,6 +112,9 @@ class PooledConnection<ConnectionHandle extends NativeConnection = any> {
       adapter.ownerCallback(this.#handleConnected.bind(this)),
       adapter.ownerCallback(this.#handleNativeClose.bind(this)),
       adapter.ownerCallback(this.#handleRetire.bind(this)),
+      $getByIdDirect(adapter.connectionInfo, "onnotice") !== undefined
+        ? adapter.ownerCallback(this.#handleNotice.bind(this))
+        : undefined,
       this,
     );
   }
@@ -168,6 +173,12 @@ class PooledConnection<ConnectionHandle extends NativeConnection = any> {
       return;
     }
     this.#finishClose(err);
+  }
+
+  /// The pool that has the connection now hears it. Under bun --hot that is not always the one that dialed.
+  #handleNotice(notice: Bun.SQL.PostgresNotice) {
+    const adapter = this.adapter;
+    adapter.runUserCallback($getByIdDirect(adapter.connectionInfo, "onnotice"), notice);
   }
 
   /// maxLifetime ran out while it was busy. The native connection closes itself when it is idle.
@@ -336,6 +347,10 @@ function sameSettings(a: BaseSQLAdapter<any, any>, b: BaseSQLAdapter<any, any>):
       return false;
     }
   }
+  // A connection is told at its dial whether somebody hears its notices, and not who.
+  if (($getByIdDirect(x, "onnotice") === undefined) !== ($getByIdDirect(y, "onnotice") === undefined)) {
+    return false;
+  }
   return $getByIdDirect(x, "transform")?.column.from === $getByIdDirect(y, "transform")?.column.from;
 }
 
@@ -394,6 +409,7 @@ async function createPooledConnectionHandle<ConnectionHandle extends NativeConne
   onConnected: (err: Error | null, connection: ConnectionHandle) => void,
   onClose: (err: Error | null) => void,
   onRetire: (() => void) | undefined,
+  onNotice: OnNotice | undefined,
   login: Login & { state?: PooledConnectionState },
 ): Promise<ConnectionHandle | null> {
   const {
@@ -460,6 +476,7 @@ async function createPooledConnectionHandle<ConnectionHandle extends NativeConne
       channelBinding === "disable" ? 0 : channelBinding === "require" ? 2 : 1,
       transform?.column.from,
       login.saslprep ? prepared : password,
+      onNotice,
     );
   } catch (err) {
     throw adapter.withAddress(err);
@@ -519,7 +536,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   #closing: PromiseWithResolvers<void> | null = null;
   #tornDown: boolean = false;
   #closeTimers: ReturnType<typeof setTimeout>[] = [];
-  /// AsyncLocalStorage context the SQL instance was created in. onconnect/onclose run
+  /// AsyncLocalStorage context the SQL instance was created in. onconnect/onclose/onnotice run
   /// inside it rather than in whatever context the native callback happens to fire in
   /// (none for a socket event, the close() caller's when the socket closes synchronously).
   public readonly callbackAsyncContext: AsyncContext;
@@ -556,10 +573,10 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     return err;
   }
 
-  public runUserCallback(callback: ((err: Error | null) => void) | undefined, err: Error | null) {
+  public runUserCallback<Arg>(callback: ((arg: Arg) => void) | undefined, arg: Arg) {
     if (callback) {
       try {
-        AsyncContextFrame.run(this.callbackAsyncContext, callback, this.connectionInfo, err);
+        AsyncContextFrame.run(this.callbackAsyncContext, callback, this.connectionInfo, arg);
       } catch (thrown) {
         reportUncaughtException(thrown);
       }
@@ -571,7 +588,9 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     this.connectionInfo = connectionInfo;
     this.ownerGraphFrame = AsyncContextFrame.currentGraphFrame();
     this.callbackAsyncContext =
-      $getByIdDirect(connectionInfo, "onconnect") || $getByIdDirect(connectionInfo, "onclose")
+      $getByIdDirect(connectionInfo, "onconnect") ||
+      $getByIdDirect(connectionInfo, "onclose") ||
+      $getByIdDirect(connectionInfo, "onnotice")
         ? AsyncContextFrame.capture()
         : undefined;
     if (this.generation !== -1) {

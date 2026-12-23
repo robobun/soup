@@ -128,11 +128,8 @@ pub mod postgres {
         pub mod field_message;
         #[path = "NewReader.rs"]
         pub mod new_reader;
-        pub mod notice_response {
-            /// Same wire format as `ErrorResponse` (length-prefixed list of
-            /// field messages).
-            pub type NoticeResponse = super::error_response::ErrorResponse;
-        }
+        #[path = "NoticeResponse.rs"]
+        pub mod notice_response;
         #[path = "NotificationResponse.rs"]
         pub mod notification_response;
         #[path = "ParameterDescription.rs"]

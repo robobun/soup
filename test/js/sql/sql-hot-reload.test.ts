@@ -531,5 +531,71 @@ for (const server of servers) {
       ).toEqual({ again: ["first listens"], heard: ["first x"] });
       expect(await program.open()).toBe(2);
     });
+
+    // `onnotice` is of the pool and not of its connections, like `onconnect`: a function that every load makes anew
+    // does not make another pool of it. Whether there is one is a setting, because a connection is told when it is dialed.
+    test("an onnotice of every load hears the connections that its pool takes over", async () => {
+      await using program = await start();
+      const body = /* ts */ `
+        const mine = [];
+        (globalThis.heardBy ??= []).push(mine);
+        const sql = new SQL(url, { max: 2, onnotice: notice => void mine.push(notice.message) });
+        const ids = await sessions(sql);
+        await sql.unsafe("DO $$ BEGIN RAISE NOTICE 'load " + load + "'; END $$");
+        report({ ids, heardBy: globalThis.heardBy });
+      `;
+      const first = await program.load(body);
+      expect(first).toEqual({ ids: [expect.any(Number), expect.any(Number)], heardBy: [["load 0"]] });
+      for (let load = 1; load < 4; load++) {
+        expect(await program.load(body)).toEqual({
+          ids: first.ids,
+          heardBy: Array.from({ length: load + 1 }, (_, earlier) => [`load ${earlier}`]),
+        });
+        expect(await program.open()).toBe(2);
+      }
+    });
+
+    test("the connection of sql.listen() tells its notices to the pool that joined it last", async () => {
+      await using program = await start();
+      for (let load = 0; load < 4; load++) {
+        // The session that listens reports the transaction of each LISTEN, and no statement of the pool runs.
+        const { before, after } = await program.load(`
+          const mine = [];
+          (globalThis.heardBy ??= []).push(mine);
+          const sql = new SQL(url, {
+            max: 1,
+            connection: { client_min_messages: "debug5" },
+            onnotice: () => void mine.push(load),
+          });
+          const before = globalThis.heardBy.map(heard => heard.length);
+          await sql.listen(channel + "_" + load, hear(load));
+          report({ before, after: globalThis.heardBy.map(heard => heard.length) });
+        `);
+        expect(before.at(-1)).toBe(0);
+        expect(after.at(-1)).toBeGreaterThan(0);
+        expect(after.slice(0, -1)).toEqual(before.slice(0, -1));
+        expect(await program.open()).toBe(1);
+      }
+    });
+
+    test("an onnotice that a load adds or leaves out is another setting", async () => {
+      await using program = await start();
+      const pool = (onnotice: string) => /* ts */ `
+        const sql = new SQL(url, { max: 2, ${onnotice} });
+        report({ ids: await sessions(sql) });
+      `;
+      const without = await program.load(pool(""));
+      const added = await program.load(pool("onnotice: () => {},"));
+      expect(added.ids.filter((id: number) => without.ids.includes(id))).toEqual([]);
+      expect(await program.open()).toBe(4);
+      // Another function, the same setting. The pool without one was not asked during a whole load.
+      expect(await program.load(pool("onnotice: () => {},"))).toEqual(added);
+      expect(await program.settlesAt(2)).toBe(2);
+
+      const removed = await program.load(pool(""));
+      expect(removed.ids.filter((id: number) => added.ids.includes(id))).toEqual([]);
+      expect(await program.load(pool(""))).toEqual(removed);
+      expect(await program.settlesAt(2)).toBe(2);
+    });
   });
 }

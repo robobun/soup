@@ -20198,6 +20198,293 @@ Files: `packages/bun-usockets/src/proxy_protocol.c` (new), `packages/bun-usocket
 `docs/runtime/http/server.mdx`, `test/js/bun/http/bun-serve-proxy-protocol.test.ts` (new),
 `test/integration/bun-types/fixture/serve-types.test.ts`.
 
+### 2026-12-23: `onnotice` for `Bun.SQL`, what a PostgreSQL server says without failing a statement
+
+A PostgreSQL server can say something about a statement without failing it: the `RAISE NOTICE`
+or `RAISE WARNING` of a function, the "does not exist, skipping" of a `DROP TABLE IF EXISTS`, the
+report of a `VACUUM (VERBOSE)`. `psql` prints these lines. `Bun.SQL` read each of them off the
+wire and dropped it, and a program had no way to see one. oven-sh/bun#18232 asks for the hook
+since March 2025. Among the open requests with the labels `sql` and `enhancement`, three have
+more votes: cursors and query logging, which soup has, and oven-sh/bun#22188, which is about
+numbers that come back as strings. A comment on the request from November says that a migration
+runner stays on the `postgres` package, because it prints each `RAISE NOTICE` of its migrations
+through that package's `onnotice`. No pull request of upstream delivers a notice. Now:
+
+```ts
+import { SQL } from "bun";
+
+const sql = new SQL({
+  onnotice(notice) {
+    console.warn(`${notice.severity}: ${notice.message}`);
+  },
+});
+
+await sql`DROP TABLE IF EXISTS sessions`;
+// NOTICE: table "sessions" does not exist, skipping
+
+await sql`DO $$ BEGIN RAISE WARNING 'the disk is % full', '91%' USING HINT = 'Delete old sessions.'; END $$`;
+// WARNING: the disk is 91% full
+// The notice: { severity: "WARNING", message: "the disk is 91% full", errno: "01000",
+//   hint: "Delete old sessions.", where: "PL/pgSQL function inline_code_block line 1 at RAISE",
+//   file: "pl_exec.c", line: "3913", routine: "exec_stmt_raise" }
+```
+
+The rules:
+
+- The option is `onnotice`, the name that the `postgres` package has for it, and it is an option
+  of `new SQL()`. It is for PostgreSQL only. A function for the MySQL, MariaDB or SQLite adapter
+  throws `ERR_INVALID_ARG_VALUE`. A value that is no function throws `ERR_INVALID_ARG_TYPE`, on
+  every adapter. `undefined`, `null` and `false` ask for nothing, and `sql.options.onnotice` is
+  there only for a function.
+- A notice is a plain object and not an `Error`. Its fields have the names that a
+  `SQL.PostgresError` has for them, so the SQLSTATE is `errno` on both. `severity` and `message`
+  are always strings and come first. `errno`, `detail`, `hint`, `position`, `internalPosition`,
+  `internalQuery`, `where`, `schema`, `table`, `column`, `dataType`, `constraint`, `file`, `line`
+  and `routine` are there when the server sent them, in this order, and are strings. A field
+  that the server sent without a value is left out, as on the error. The severity is the one
+  that the server does not translate.
+- The callback runs once for each notice, on every connection of the client: those of the pool,
+  of `sql.reserve()` and of transactions, and the one that `sql.listen()` opens. It also hears
+  the statements that Bun sends itself, such as the `COMMIT` of `sql.begin()`.
+- The server decides what it sends, with `client_min_messages`. It sends an `INFO` whatever that
+  setting is: a `RAISE INFO`, and the report of `VACUUM (VERBOSE)` or `ANALYZE VERBOSE`, which
+  reaches a program in no other way. It also speaks to a session that runs nothing: PostgreSQL
+  warns every session before it closes them after a crash (`57P02`) or at an immediate shutdown
+  (`57P01`).
+- The call comes when the notice arrives. On one connection the notices come in the order of
+  their statements, each before its own statement resolves or rejects. A notice of a connection
+  that starts comes before `onconnect`, and one in front of the end of a connection before
+  `onclose`. With two statements in flight on one connection, the notice of the second can come
+  before the code that awaits the first goes on: the promise of the first is settled by then. A
+  statement that `cancel()` rejected can still run on the server, and its notices then come
+  after the rejection.
+- The callback gets the notice and nothing else. It is not told which statement raised the
+  notice, or on which connection.
+- The callback only observes. What it throws is reported as an uncaught exception, as for
+  `onconnect` and `onclose`, and the statement, the notices behind it and the connection go on.
+- It runs like `onconnect` and `onclose`: in the async context that `new SQL()` was called in
+  and not in that of the code that ran the statement, with `sql.options` as `this`, and as the
+  `Bun.ModuleGraph` that owns the client. `debug`, the other callback that only observes, runs
+  in the context of the statement: it is called where a statement is sent, and a notice can
+  belong to no statement.
+- The callback can start a query on the client, which runs behind the statement that raised the
+  notice when it is on the same connection. It can close the client, also at the first notice
+  of a connection that still starts. After `close()` the statement ends. After
+  `close({ timeout: 0 })` it is rejected, and nothing of a connection is delivered once it is
+  closed.
+- Without the option nothing changes: a notice is skipped, and nothing is printed.
+- Under `bun --hot`, whether a client has an `onnotice` is a connection setting, and which
+  function it is, is not. The function of a new load hears the connections that its client
+  takes over, and the function of the load before hears no more of them.
+
+How it is built. A design review ran before any code, over six candidates, and this is its pick:
+
+- The connection has one more internal field. `createConnection` takes a 22nd argument, the
+  field is written once when the connection is made, and JavaScript can neither read nor write
+  it. Only the arm for the message `N` reads the field. An empty field runs the skip that was
+  there before, which looks at no field of the notice.
+- The field does not hold the function of the user. It holds a handler of the pooled connection,
+  or of the connection that listens, which asks its pool of the moment for the function and
+  calls it through `runUserCallback`. That is what `onconnect` and `onclose` do, and it is why a
+  function that every reload makes anew does not dial again, and why the callback runs in the
+  async context and as the owner of the client. A function of the user in the field would run
+  bare, as `onnotify` of `sql.listen()` does today.
+- A notice has the frame of an error. A decoder of its own (`NoticeResponse::decode`, in the
+  crate without the engine) borrows the fields from the read buffer. It refuses what the skip
+  refuses, and the bytes behind the end of the list that the skip leaves for the frame check of
+  the connection. So a frame that fails the connection is never somebody's notice first.
+- The notice is made by the code that makes a `PostgresError`: one table of the 16 optional
+  fields serves both. The object has room for exactly the fields that are there.
+- The review weighed five other shapes: the function of the user in the field (the smallest
+  patch), one function for each realm with a flag on the connection, one field for `NOTIFY` and
+  for notices, a setter on the client beside the option, and no change.
+
+What a review of the commit changed. It ran over the first version of the commit, kept the
+feature and its shape, and found no fault in the code that runs. 13 points held:
+
+- Five statements of the docs were wrong or missing, and each has a test now. `INFO` does not
+  obey `client_min_messages`. A notice can come to a session that runs nothing. The order under
+  two statements in flight, and behind a `cancel()`. The async context, which is not the one of
+  `debug`. And `postgres` 3, which has most of the downloads of that package, rejects the
+  running statement when the callback throws, where the docs said "ignores" for the package as
+  a whole: only `postgres` 4 ignores it. The table of the fields names a SQLSTATE of the
+  server's own now, `42P07`, because a ported `notice.code === "42P07"` has to become
+  `notice.errno`.
+- The test for the owner of a `Bun.ModuleGraph` client passed without the wrap that makes the
+  owner. The callback throws there now, and the graph has to be told: the test fails without
+  the wrap at the pool, and without the one at the connection that listens.
+- The test for the async context sent its statement outside of the caller's store. It sends it
+  inside now.
+- New tests: the callback closes the client at the first notice of a connection that starts,
+  and of the connection of `sql.listen()`; a notice to an idle connection, and one in front of
+  `onclose`; the notice of the second of two statements in one read with the answer to the
+  first, and in the read behind it; the notice of a cancelled statement; `ANALYZE VERBOSE`; and
+  an error and a notice with the same 19 fields, which have to give the same 17 properties.
+- The cursor has a test of its own, so that a pick of this commit without cursors loses one
+  named test.
+
+What the review asked for and did not get, each with the reason:
+
+- One table of the field codes. The decoder of a notice is a second copy of the 17 codes, beside
+  the one that makes an error. The review asked to make `ErrorResponse` keep its bytes and read
+  them through the decoder. That was built: 24 mallocs for an error of the server where there
+  are 33, 45,573 instructions for a failed statement where there are 47,276, and a binary that
+  is 4,269 bytes smaller than the parent's. But in that build the link step inlines three
+  helpers of the pipeline into the function that reads the rows, which it leaves as calls
+  otherwise. Single steps show 239 instructions of that function for each row where the parent
+  has 222, and a query of 100 rows ran 372,158 instructions where the parent ran 369,657 (nine
+  runs in turn). A build with the error handler marked cold did the same. No line of the row
+  path differs in the source, so it is a fold for a day of its own, with the row loop in view.
+  The test with the 19 fields holds the two copies together until then.
+- `onconnect` and `onclose` of the connection that listens go to the pool that dialed it, and
+  only `onnotice` follows the pool that joined last. To move the two is a change of behaviour
+  for `bun --hot`, so the docs say which callback goes where, and the two stay.
+- `onnotify` of `sql.listen()` runs outside of the graph that owns its client. That is a fault
+  of upstream (a callback of a tenant throws to the host), and it was handed off with a
+  reproduction.
+
+What it stands on. Picked alone onto upstream, the commit conflicts in four files: `options.ts`,
+`pool.ts`, `sql.d.ts` and the types fixture. The hunks sit beside the lines of soup's query
+logging (`debug`), and `pool.ts` has `AsyncContextFrame.capture()` of soup's scheduler commit
+where upstream has `current()`. One test needs soup's cursors. The native half picks clean.
+oven-sh/bun#51600, which is open, gives the same last argument of `createConnection` to
+`shownAddress`: when it lands, `onNotice` goes behind it.
+
+What it is not:
+
+- `Bun.sql`, the default client, takes no options and so hears no notices. The route is
+  `new SQL({ onnotice })`. There is no `sql.onnotice = fn` for a client that is open.
+- `onparameter` of the `postgres` package is not here. A `ParameterStatus` is still dropped.
+- There is no `onnotice` for one query, and no list of notices on a result. To tell which
+  statement raised a notice, a frame of the statement would have to be kept for each query.
+- It is not the `onnotice` of the `postgres` package in three points, each read in the source of
+  `postgres` 4.3.0 and of 3.3.5. That package prints a notice with `console.log` when there is
+  no callback, and Bun prints nothing: oven-sh/bun#20776 is a report of notices that were
+  printed unasked, and they were that package's. Its fields have other names, such as
+  `schema_name`, and its `code` is the SQLSTATE, where Bun has the names of its own error. And
+  version 3 rejects the running statement with what the callback throws, version 4 ignores it,
+  and Bun reports it.
+- A notice that arrives in one read behind a notice whose callback closed the client with
+  `close({ timeout: 0 })` is not delivered.
+- `position` and `line` are strings, as on the error.
+
+Numbers. Two release builds with LTO on Linux x64, the parent (17090d7a66a) and this commit,
+measured against a server in another process. Instructions are those of `perf_event_open` in
+user mode, as the slope between two counts, the median of runs that take turns:
+
+- A notice that nobody hears: 39 to 41 mallocs for 5000 notices in both builds. 9 instructions
+  more for each: 384 where the parent has 375 for a notice of two fields, 2,170 where it has
+  2,161 for one of 17 (five runs, which lie within 5 of each other).
+- A query of 100 rows: 370,264 instructions, where the parent has 370,429 (nine runs, which lie
+  within 1.5 percent of each other). `new SQL()`: 34,471 and 34,675 (seven runs, 2 percent). A
+  statement that the server fails: 47,605 and 47,326 (five runs, 2 percent), with 33 mallocs in
+  both. None of the three is a difference.
+- `read_messages`, the function that holds the arm, has 3,177 instructions where it had 3,128,
+  and 230 bytes more. Six of them are in front of the skip: two loads, two tests and two
+  branches. The link step compiled the function anew, so registers and stack slots differ in
+  the whole of it, and 15 other places differ by one to six instructions.
+- The wrapper of a connection is declared with 88 bytes where it had 80, which is a cell of 96
+  for one of 80. It has 7 internal fields for 6. It keeps 9 host functions and 8 rows of its
+  prototype. `createConnection` converts 22 arguments for 21. The generated code for MySQL is the
+  same file, byte for byte.
+- The binary: 4,691 bytes more (`llvm-size` of `bun-profile`), 4,096 in the stripped file. 2,868
+  of them are these three: `on_notice` 1,786, `NoticeResponse::decode` 852, and the 230 above.
+  The rest was not looked into. The built-in modules and the types of `bun-types`, which the
+  binary carries, grew too.
+- Cells of the collector: 32 for a `new SQL()` to PostgreSQL or MySQL and 29 to SQLite, in both
+  builds. A connection of a client with `onnotice` keeps one function more, the handler. A query
+  keeps none.
+- A notice that is delivered: 4 mallocs, 3 cells (the object and two strings) and between 3,200
+  and 4,100 instructions for one of two fields. 34 mallocs, 16 cells and between 19,300 and
+  22,900 instructions for one of 17. Two mallocs for each field: the text, and the name of the
+  property, which `put()` makes anew for each call, as for an error. The instructions include
+  the callback, which pushes the notice into an array.
+- Sessions under `bun --hot`, `max: 2`: 2 on each of four loads with an inline `onnotice`, and
+  the same two each time. 3 with a `sql.listen()` at module level. A load that adds the option,
+  or leaves it out, has 4 and the next has 2 again. With `sql.listen()` that is 6 and then 4,
+  as for any setting that changes (`maxLifetime` gives the same counts): the subscription of the
+  load before stays, as the docs say.
+- Not measured: anything on macOS or Windows. `bloaty`, `perf` and `valgrind` are not installed
+  here.
+
+The rebase of the day, onto 10 commits of upstream (oven-sh/bun@f4d77acea0c). Nothing was
+dropped, and the stack has 108 patches with this one. Two patches had a conflict, both beside
+oven-sh/bun#51578, which ports `StringDecoder` to Rust:
+
+- Web Storage: an include of `ZigGlobalObject.cpp` and the members of the two lists of
+  subspaces stood next to those of `StringDecoder`, which are gone. The lines of `Storage` stay.
+- `performance.eventLoopUtilization()`: `src/runtime/node.rs` gained the module `string_decoder`
+  where the patch adds `node_perf_hooks_binding`. Both stay.
+
+A build with the default 14 jobs ran out of memory here in `rustc` for `bun_sema` (16 GB of
+RAM). `bun bd -j6` builds.
+
+What ran, on Linux x64 alone:
+
+- 69 new tests in eight files, and three tests of the decoder in the crate. All pass on a
+  debug build with ASAN and on the release build. On a release build of the parent, 59 of the
+  69 fail. The ten that pass there hold what does not change: nothing is printed without the
+  option, a frame that is refused is refused with the option too, `undefined`, `null` and
+  `false` are accepted by MySQL, no `ROLLBACK` follows a `COMMIT` that failed, and the builder
+  of a test frame. The parent's build stands for the released Bun here: `bun` on the `PATH` of
+  this machine is `build/release/bun`, so a release build replaces what `USE_SYSTEM_BUN=1`
+  runs.
+- `sql.test.ts` has the 23 tests against a real server (PostgreSQL 17), and beside them the two
+  of the `postgres` package that waited there as comments (`notice hook`, and
+  `Does not try rollback when commit errors`). The file has 884 tests that pass and the 10 that
+  failed before, which are of this server.
+- `postgres-frame-boundary.test.ts` sends the frames that a server does not send on demand: every
+  field, no field, a field without a value, an unknown field, the three frames that are refused,
+  a notice to an idle connection. `postgres-prepared-pipeline-reorder.test.ts` has the two
+  statements in flight and the cancelled one, `sql-options.test.ts` the values of the option,
+  `sql-onconnect-onclose-throw.test.ts` the throw and the async context,
+  `sql-hot-reload.test.ts` the three cases above, and `module-graph-isolation.test.ts` (422
+  tests pass) the owner. `bun_sql` has 30 tests (`cargo test`), and `clippy` is clean for the
+  two crates, which also check for Windows on x64 and for macOS on arm64.
+- The 92 test files of `test/js/sql` in one process: 4,148 tests pass. 564 of the 585 that fail
+  are of MySQL and MariaDB, whose `root` the server here refuses. 19 are those that fail on the
+  parent too. Two are of `postgres-tls-ctx-leak.test.ts`, which counts the connections that
+  the tests in front of it left: it passes alone, behind the new tests, and in the same six
+  files on both builds.
+- The types test (32), which fails without the change to `sql.d.ts`. The source lints (270).
+  `tsc` over `src/js` reports what it reports for the parent.
+- The tests of the table of built-ins, on the first version of the commit: `bindgen.test.ts`
+  and `test/internal/builtins-table` (426 pass on the debug build, and the five that time out
+  there after 300 seconds pass with a release build), and with both release builds
+  `differential`, `native-contract`, `omitted-operands`, `rows-of-the-host`, `own-properties`
+  and `proven-returns`: 7,559 pass and the same 20 fail on both. No row was added: `onNotice` is
+  an argument of a function of the binding, like the other callbacks of a connection.
+- Not run: macOS and Windows, a server older than PostgreSQL 17, a server that translates its
+  messages (a mock sends a translated severity), and a server that crashes (a mock sends the
+  warning and ends the connection).
+
+Seen on the way, and not of this commit. The 20 tests above fail for the stack on a release
+build, and the differential test has its tests for single rows only there. Ten are of earlier
+days of soup. The rows of the table of built-ins for `Bun.write()`, `Blob.prototype.write()` and
+`writer()` do not name `append`, those of the scans of `Bun.Glob` do not name `ignore`, and those
+of `Bun.inspect()`, `Bun.inspect.table()` and `console.dir()` do not name `maxArrayLength`. No
+set of operands of the differential test selects `S3Stat.prototype.metadata` or the `kill()` of
+a shell command. The other ten are of `bun:ffi`: `Bun.FFI.callback` is not there in a release
+build that is made here. They are for a day of their own.
+
+GitHub Actions runs nothing for the fork since 2026-12-10, and today says why: a dispatch of
+`source-lints` is answered with `HTTP 422: Actions has been disabled for this repository`. The
+permissions API still says `enabled: true`. Somebody with the login has to look at the settings
+of the fork. The lints and the types test ran here.
+
+Files: `src/sql/postgres/protocol/NoticeResponse.rs` (new), `src/sql/lib.rs`,
+`src/sql/tests/postgres.rs`, `src/sql_jsc/postgres/PostgresSQLConnection.rs`,
+`src/sql_jsc/postgres/PostgresSQLConnection.bind.ts`, `src/sql_jsc/postgres/error_jsc.rs`,
+`src/sql_jsc/postgres.bind.ts`, `src/js/internal/sql/options.ts`, `src/js/internal/sql/pool.ts`,
+`src/js/internal/sql/postgres.ts`, `packages/bun-types/sql.d.ts`, `docs/runtime/sql.mdx`,
+`test/js/sql/sql.test.ts`, `test/js/sql/sql-options.test.ts`,
+`test/js/sql/postgres-frame-boundary.test.ts`,
+`test/js/sql/postgres-prepared-pipeline-reorder.test.ts`,
+`test/js/sql/sql-onconnect-onclose-throw.test.ts`, `test/js/sql/sql-hot-reload.test.ts`,
+`test/js/sql/wire-frames.ts`, `test/js/sql/wire-frames.test.ts`,
+`test/js/bun/module-graph/module-graph-isolation.test.ts`,
+`test/integration/bun-types/fixture/sql.ts`.
+
 ## Dropped
 
 - 2026-08-31, user-defined functions for `bun:sqlite` (`db.function()`): dropped on 2026-10-17.

@@ -25,6 +25,7 @@ import {
   pgDataRow,
   pgErrorResponse,
   pgInt32,
+  pgNoticeResponse,
   pgNotificationResponse,
   pgParameterStatus,
   pgRaw,
@@ -37,8 +38,11 @@ import {
 // shifts the next reply off `atQuery`, so a test can script a different
 // response per query on the same connection.
 let current!: { atStartup: Buffer[]; atQuery?: Buffer[][] };
+/** The server's end of the connection that was made last: a test writes to it what no query asked for. */
+let accepted!: import("node:net").Socket;
 const { port, server } = await listeningServer(socket => {
   const { atStartup, atQuery } = current;
+  accepted = socket;
   let startup = true;
   socket.on("data", data => {
     if (startup) {
@@ -63,9 +67,9 @@ const okRow = (value: string) => [
 ];
 
 /** Complete the handshake, then answer the first simple query with `frames`; returns the query's rejection. */
-async function queryError(frames: Buffer[]): Promise<any> {
+async function queryError(frames: Buffer[], options: Partial<SQL.PostgresOrMySQLOptions> = {}): Promise<any> {
   current = { atStartup: [pgReadyForQuery()], atQuery: [frames] };
-  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1 });
+  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1, ...options });
   try {
     await db`select x`.simple();
     throw new Error("expected the query to reject");
@@ -195,6 +199,237 @@ const malformed: { name: string; frame: Buffer }[] = [
 test.each(malformed)("postgres: $name fails the connection", async ({ frame }) => {
   const err = await queryError([frame, pgCommandComplete("SELECT 1"), pgReadyForQuery()]);
   expect({ code: err.code, name: err.name }).toEqual({ code: disagree, name: "PostgresError" });
+});
+
+// With `onnotice` a NoticeResponse is decoded where it is skipped without. The decoder refuses what the skip
+// refuses, and the callback hears of no frame that is refused.
+const refusedNotices = [
+  ...malformed.filter(({ name }) => name.startsWith("NoticeResponse")).map(row => ({ ...row, code: disagree })),
+  {
+    name: "NoticeResponse whose length is below the four bytes of the length",
+    frame: pgRaw("N", Buffer.alloc(0), 3),
+    code: "ERR_POSTGRES_INVALID_MESSAGE_LENGTH",
+  },
+];
+
+test.each(refusedNotices)("postgres: $name fails the connection with onnotice too", async ({ frame, code }) => {
+  const heard: SQL.PostgresNotice[] = [];
+  const reply = [frame, pgCommandComplete("SELECT 1"), pgReadyForQuery()];
+  const silent = await queryError(reply);
+  const listening = await queryError(reply, { onnotice: notice => void heard.push(notice) });
+  expect({ silent: silent.code, listening: listening.code, name: listening.name, heard }).toEqual({
+    silent: code,
+    listening: code,
+    name: "PostgresError",
+    heard: [],
+  });
+});
+
+/** What `onnotice` hears while one simple query is answered with `frames` and a row. */
+async function noticesOf(frames: Buffer[]) {
+  const notices: SQL.PostgresNotice[] = [];
+  current = { atStartup: [pgReadyForQuery()], atQuery: [[...frames, ...okRow("after")], okRow("second")] };
+  const db = new SQL({
+    url: `postgres://u@127.0.0.1:${port}/db`,
+    max: 1,
+    onnotice: notice => void notices.push(notice),
+  });
+  try {
+    const rows: any = await db`select n`.simple();
+    expect(rows[0]).toEqual({ n: "after" });
+    // The frame was read to its end: the connection is at the next query.
+    const second: any = await db`select n`.simple();
+    expect(second[0]).toEqual({ n: "second" });
+  } finally {
+    await db.close({ timeout: 0 }).catch(() => {});
+  }
+  return notices;
+}
+
+test("postgres: onnotice gets every field of a NoticeResponse, named as on a PostgresError", async () => {
+  const [notice, ...more] = await noticesOf([
+    pgNoticeResponse([
+      // A server that speaks German: 'V' is the severity that is not translated, and follows 'S'.
+      ["S", "HINWEIS"],
+      ["V", "NOTICE"],
+      ["C", "01000"],
+      ["M", "Tabelle »t« existiert nicht, wird übersprungen"],
+      ["D", "the detail"],
+      ["H", "the hint"],
+      ["P", "7"],
+      ["p", "3"],
+      ["q", "the internal query"],
+      ["W", "the where"],
+      ["s", "the_schema"],
+      ["t", "the_table"],
+      ["c", "the_column"],
+      ["d", "the_type"],
+      ["n", "the_constraint"],
+      ["F", "file.c"],
+      ["L", "42"],
+      ["R", "the_routine"],
+    ]),
+  ]);
+  expect(more).toEqual([]);
+  expect(Object.entries(notice)).toEqual([
+    ["severity", "NOTICE"],
+    ["message", "Tabelle »t« existiert nicht, wird übersprungen"],
+    ["errno", "01000"],
+    ["detail", "the detail"],
+    ["hint", "the hint"],
+    ["position", "7"],
+    ["internalPosition", "3"],
+    ["internalQuery", "the internal query"],
+    ["where", "the where"],
+    ["schema", "the_schema"],
+    ["table", "the_table"],
+    ["column", "the_column"],
+    ["dataType", "the_type"],
+    ["constraint", "the_constraint"],
+    ["file", "file.c"],
+    ["line", "42"],
+    ["routine", "the_routine"],
+  ]);
+});
+
+// The decoder of a notice has the table of the field codes a second time, beside the one that makes an error.
+test("postgres: an ErrorResponse and a NoticeResponse with the same fields have the same properties", async () => {
+  const fields = {
+    S: "HINWEIS",
+    V: "NOTICE",
+    C: "01000",
+    M: "the message",
+    D: "the detail",
+    H: "the hint",
+    P: "7",
+    p: "3",
+    q: "the internal query",
+    W: "the where",
+    s: "the_schema",
+    t: "the_table",
+    c: "the_column",
+    d: "the_type",
+    n: "the_constraint",
+    F: "file.c",
+    L: "42",
+    R: "the_routine",
+    Z: "of a server to come",
+  };
+  const notices: SQL.PostgresNotice[] = [];
+  const err = await queryError([pgNoticeResponse(Object.entries(fields)), pgErrorResponse(fields), pgReadyForQuery()], {
+    onnotice: notice => void notices.push(notice),
+  });
+  // An error has its message beside its enumerable properties, and a name and a code that a notice has not.
+  const { name, code, ...ofTheError } = { ...err, message: err.message };
+  expect({ name, code }).toEqual({ name: "PostgresError", code: "ERR_POSTGRES_SERVER_ERROR" });
+  expect(Object.keys(ofTheError)).toHaveLength(17);
+  expect(notices).toEqual([ofTheError]);
+});
+
+test.each<[string, [string, string][], SQL.PostgresNotice]>([
+  ["without a field", [], { severity: "", message: "" }],
+  [
+    "whose only severity is the one before PostgreSQL 9.6",
+    [
+      ["S", "WARNING"],
+      ["M", "m"],
+    ],
+    { severity: "WARNING", message: "m" },
+  ],
+  [
+    // As on a PostgresError, which has no `detail` for it either.
+    "with a field that has no value",
+    [
+      ["S", "NOTICE"],
+      ["C", "00000"],
+      ["D", ""],
+      ["M", "notice text"],
+    ],
+    { severity: "NOTICE", message: "notice text", errno: "00000" },
+  ],
+  [
+    "with a field that Bun has no name for",
+    [
+      ["S", "NOTICE"],
+      ["Z", "of a server to come"],
+      ["M", "m"],
+    ],
+    { severity: "NOTICE", message: "m" },
+  ],
+])("postgres: onnotice gets a NoticeResponse %s", async (_, fields, expected) => {
+  const notices = await noticesOf([pgNoticeResponse(fields)]);
+  expect(notices.map(notice => Object.entries(notice))).toEqual([Object.entries(expected)]);
+});
+
+test("postgres: onnotice gets the notices in front of a frame that is refused", async () => {
+  const heard: string[] = [];
+  const err = await queryError(
+    [
+      pgNoticeResponse([["M", "first"]]),
+      pgNoticeResponse([["M", "second"]]),
+      pgRaw("N", Buffer.concat([Buffer.from("M"), Buffer.from("cut short")])),
+      pgNoticeResponse([["M", "behind it"]]),
+      pgCommandComplete("SELECT 1"),
+      pgReadyForQuery(),
+    ],
+    { onnotice: notice => void heard.push(notice.message) },
+  );
+  expect({ code: err.code, heard }).toEqual({ code: disagree, heard: ["first", "second"] });
+});
+
+// A server also speaks to a session that runs nothing: PostgreSQL sends WARNING 57P02 to every session when
+// another server process crashes, and 57P01 at an immediate shutdown, each in front of the end of the connection.
+test("postgres: onnotice gets a notice that no statement raised, in front of onclose", async () => {
+  const events: string[] = [];
+  const heard = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  current = { atStartup: [pgReadyForQuery()], atQuery: [okRow("first"), okRow("second")] };
+  const db = new SQL({
+    url: `postgres://u@127.0.0.1:${port}/db`,
+    max: 1,
+    onnotice(notice) {
+      events.push(`notice: ${notice.severity} ${notice.errno} ${notice.message}`);
+      heard.resolve();
+    },
+    onclose(err) {
+      events.push("onclose: " + (err as any)?.code);
+      closed.resolve();
+    },
+  });
+  try {
+    const first: any = await db`select n`.simple();
+    expect(first[0]).toEqual({ n: "first" });
+
+    const idle = accepted;
+    idle.write(
+      pgNoticeResponse([
+        ["S", "WARNING"],
+        ["C", "01000"],
+        ["M", "to an idle session"],
+      ]),
+    );
+    await heard.promise;
+    expect(events).toEqual(["notice: WARNING 01000 to an idle session"]);
+    // The connection is where it was.
+    const second: any = await db`select n`.simple();
+    expect(second[0]).toEqual({ n: "second" });
+
+    idle.end(
+      pgNoticeResponse([
+        ["S", "WARNING"],
+        ["C", "57P02"],
+        ["M", "terminating connection because of crash of another server process"],
+      ]),
+    );
+    await closed.promise;
+    expect(events).toEqual([
+      "notice: WARNING 01000 to an idle session",
+      "notice: WARNING 57P02 terminating connection because of crash of another server process",
+      "onclose: ERR_POSTGRES_CONNECTION_CLOSED",
+    ]);
+  } finally {
+    await db.close({ timeout: 0 }).catch(() => {});
+  }
 });
 
 // Boundary: well-formed messages whose decoders read exactly length-4 bytes

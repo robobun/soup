@@ -20,6 +20,7 @@ import {
   pgHold,
   pgHoldingProxy,
   pgMockServer,
+  pgNoticeResponse,
   pgParameterDescription,
   pgParseComplete,
   pgReadyForQuery,
@@ -338,6 +339,108 @@ describe.concurrent("postgres mock", () => {
         ],
         binds: ["warm", "first", "fail", "fresh", "after"],
       });
+    } finally {
+      mock.server.close();
+    }
+  });
+
+  // `onnotice` is called where the frame of a notice is read. The answer to the statement in front can be in the
+  // same read: its promise is fulfilled by then, and the code that awaits it has not gone on yet.
+  test.each<[string, string, string[]]>([
+    ["in one read with", "first", ["notice, and the first is fulfilled", "the first went on", "the second went on"]],
+    ["in the read behind", "second", ["the first went on", "notice, and the first is fulfilled", "the second went on"]],
+  ])("the notice of the second of two statements in flight, %s the answer to the first", async (_, held, order) => {
+    const bothRead = Promise.withResolvers<void>();
+    let syncs = 0;
+    const mock = await echoServer((type, _, bound) => {
+      // The Sync of "warm", of "first" and of "second".
+      if (type === "S" && ++syncs === 3) bothRead.resolve();
+      if (type !== "E") return;
+      const notice = pgNoticeResponse([
+        ["S", "NOTICE"],
+        ["M", "of the second"],
+      ]);
+      return [
+        ...(bound === held ? [pgHold] : []),
+        ...(bound === "second" ? [notice] : []),
+        pgDataRow([Buffer.from(bound!)]),
+        pgCommandComplete("SELECT 1"),
+      ];
+    });
+    try {
+      const events: string[] = [];
+      let first: Promise<unknown> | undefined;
+      await using sql = new SQL({
+        url: `postgres://u@127.0.0.1:${mock.port}/db`,
+        max: 1,
+        onnotice: () => void events.push("notice, and the first is " + Bun.peek.status(first)),
+      });
+      const echo = (text: string) => sql`select ${text} as v`;
+      await echo("warm");
+
+      // execute() sends a query at once, so these two are written before the first reply.
+      first = echo("first").execute();
+      const second = echo("second").execute();
+      const wentOn = Promise.all([
+        first.then(() => void events.push("the first went on")),
+        second.then(() => void events.push("the second went on")),
+      ]);
+      await bothRead.promise;
+      await mock.held();
+      mock.release();
+      await wentOn;
+      expect(events).toEqual(order);
+    } finally {
+      mock.server.close();
+    }
+  });
+
+  // cancel() rejects a statement that is written behind another one at once. The server has it and still runs it.
+  test("the notice of a statement that cancel() rejected comes behind the rejection", async () => {
+    const bothRead = Promise.withResolvers<void>();
+    const heard = Promise.withResolvers<void>();
+    let syncs = 0;
+    const mock = await echoServer((type, _, bound) => {
+      if (type === "S" && ++syncs === 3) bothRead.resolve();
+      if (type !== "E" || bound === "warm") return;
+      const row = [pgDataRow([Buffer.from(bound!)]), pgCommandComplete("SELECT 1")];
+      return bound === "first"
+        ? [pgHold, ...row]
+        : [
+            pgNoticeResponse([
+              ["S", "NOTICE"],
+              ["M", "of the second"],
+            ]),
+            ...row,
+          ];
+    });
+    try {
+      const events: string[] = [];
+      await using sql = new SQL({
+        url: `postgres://u@127.0.0.1:${mock.port}/db`,
+        max: 1,
+        onnotice(notice) {
+          events.push("notice " + notice.message);
+          heard.resolve();
+        },
+      });
+      const echo = (text: string) => sql`select ${text} as v`;
+      await echo("warm");
+
+      const first = echo("first").execute();
+      const second = echo("second").execute();
+      await bothRead.promise;
+      await mock.held();
+      second.cancel();
+      const err: any = await second.catch(e => e);
+      events.push(`rejected: ${err.code}, ${err.hint}`);
+      mock.release();
+      expect([...(await first)]).toEqual([{ v: "first" }]);
+      await heard.promise;
+      expect(events).toEqual([
+        "rejected: ERR_POSTGRES_QUERY_CANCELLED, The server has received the query and may still run it. Its result is discarded.",
+        "notice of the second",
+      ]);
     } finally {
       mock.server.close();
     }

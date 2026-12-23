@@ -486,6 +486,12 @@ class ListenConnection {
     for (let i = 0; i < listeners.length; i++) invoke(listeners[i], payload);
   };
 
+  /// The pool that joined last hears the session, as it is the one that dials it.
+  readonly #onNotice = (notice: Bun.SQL.PostgresNotice) => {
+    const adapter = this.#adapter;
+    adapter.runUserCallback($getByIdDirect(adapter.connectionInfo, "onnotice"), notice);
+  };
+
   async listen(
     adapter: PostgresAdapter,
     channel: string,
@@ -621,6 +627,9 @@ class ListenConnection {
               adapter.runUserCallback($getByIdDirect(adapter.connectionInfo, "onclose"), err);
             }),
             undefined,
+            $getByIdDirect(adapter.connectionInfo, "onnotice") !== undefined
+              ? adapter.ownerCallback(this.#onNotice)
+              : undefined,
             login,
           ),
         undefined,

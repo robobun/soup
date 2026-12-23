@@ -17,7 +17,7 @@
 // context the SQL instance was created in (see that section's comment).
 
 import { SQL } from "bun";
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, describeWithContainer, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
@@ -123,6 +123,42 @@ for (const [name, image, scheme] of servers) {
     });
   });
 }
+
+// `onnotice` (PostgreSQL only) is a callback of the same kind: what it throws is the program's uncaught exception,
+// and the statement that raised the notice, the notices behind it and the connection go on.
+const throwingNoticeFixture = /* ts */ `
+import { SQL } from "bun";
+process.on("uncaughtException", err => console.log("uncaught:", err.message));
+const sql = new SQL({
+  url: process.env.FIXTURE_URL,
+  max: 1,
+  onnotice(notice) {
+    console.log("onnotice:", notice.message);
+    throw new Error("boom from onnotice " + notice.message);
+  },
+});
+await sql.unsafe("DO $$ BEGIN RAISE NOTICE 'one'; RAISE NOTICE 'two'; END $$");
+console.log("the block resolved");
+console.log("query:", JSON.stringify(await sql.unsafe("SELECT 1 as x")));
+await sql.end();
+console.log("ended");
+process.exit(0);
+`;
+
+describeWithContainer("postgres: onnotice", { image: "postgres_plain", concurrent: true }, container => {
+  test("a throwing onnotice callback fails no statement", async () => {
+    await container.ready;
+    const url = `postgres://bun_sql_test@${container.host}:${container.port}/bun_sql_test`;
+    expect(await runFixture(throwingNoticeFixture, { FIXTURE_URL: url })).toEqual({
+      stdout:
+        "onnotice: one\nuncaught: boom from onnotice one\n" +
+        "onnotice: two\nuncaught: boom from onnotice two\n" +
+        'the block resolved\nquery: [{"x":1}]\nended\n',
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
 
 // Fault-injection test: requires a server that refuses / drops / sends malformed
 // frames, which a healthy container will not do on demand. DO NOT COPY THIS
@@ -369,6 +405,70 @@ for (const [name, image, scheme] of servers) {
     });
   });
 }
+
+// A notice arrives while the statement that raised it runs, and the callback still observes the store of its pool
+// and not that of the statement. A connection that starts or that listens says things to no statement at all.
+describeWithContainer("postgres: onnotice and AsyncLocalStorage", { image: "postgres_plain" }, container => {
+  const url = () => `postgres://bun_sql_test@${container.host}:${container.port}/bun_sql_test`;
+
+  describe.each<[string, string | undefined]>([
+    ["created in", "created-in"],
+    ["created outside of any", undefined],
+  ])("the store that its pool was %s", (_, createdIn) => {
+    const createdThere = <T>(create: () => T) =>
+      createdIn === undefined ? als.exit(create) : als.run(createdIn, create);
+
+    test("is what onnotice observes for a statement, and `this` is sql.options", async () => {
+      await container.ready;
+      const seen: unknown[][] = [];
+      const sql = createdThere(
+        () =>
+          new SQL({
+            url: url(),
+            max: 1,
+            onnotice(this: unknown, notice) {
+              seen.push([notice.message, als.getStore(), this]);
+            },
+          }),
+      );
+      try {
+        // The statement is sent from inside the store of the caller, and it is settled there.
+        await als.run("caller", async () => {
+          await sql.unsafe("DO $$ BEGIN RAISE NOTICE 'a notice'; END $$");
+        });
+      } finally {
+        await sql.close();
+      }
+      expect(seen).toEqual([["a notice", createdIn, sql.options]]);
+      expect(seen[0][2]).toBe(sql.options);
+    });
+
+    test("is what onnotice observes for the connection of sql.listen()", async () => {
+      await container.ready;
+      const stores: unknown[] = [];
+      const sql = createdThere(
+        () =>
+          new SQL({
+            url: url(),
+            max: 1,
+            // No statement of the pool runs, and the session that listens reports its transactions.
+            connection: { client_min_messages: "debug5" },
+            onnotice: () => void stores.push(als.getStore()),
+          }),
+      );
+      try {
+        await als.run("caller", async () => {
+          const subscription = await sql.listen("onnotice_store", () => {});
+          await subscription.unlisten();
+        });
+      } finally {
+        await sql.close();
+      }
+      expect(stores.length).toBeGreaterThan(0);
+      expect(new Set(stores)).toEqual(new Set([createdIn]));
+    });
+  });
+});
 
 // Fault-injection test (a refused connection), see the DO NOT COPY THIS PATTERN
 // note above: anything a real server can produce belongs in describeWithContainer.

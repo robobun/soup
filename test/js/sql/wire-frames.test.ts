@@ -31,6 +31,7 @@ import {
   pgExecute,
   pgMinimalReadyServer,
   pgNoData,
+  pgNoticeResponse,
   pgParse,
   pgParseSASLInitialResponse,
   pgParseStartupMessage,
@@ -54,6 +55,17 @@ test("pgErrorResponse encodes per §55.7", () => {
   expect(pgErrorResponse({ S: "FATAL", C: "57P03", M: "x" })).toEqual(
     Buffer.from("E\x00\x00\x00\x16SFATAL\x00C57P03\x00Mx\x00\x00", "binary"),
   );
+});
+
+test("pgNoticeResponse encodes per §55.7", () => {
+  expect(
+    pgNoticeResponse([
+      ["S", "NOTICE"],
+      ["C", "00000"],
+      ["M", "x"],
+    ]),
+  ).toEqual(Buffer.from("N\x00\x00\x00\x17SNOTICE\x00C00000\x00Mx\x00\x00", "binary"));
+  expect(pgNoticeResponse([])).toEqual(Buffer.from("N\x00\x00\x00\x05\x00", "binary"));
 });
 
 test("frontend message builders encode per §55.7", () => {

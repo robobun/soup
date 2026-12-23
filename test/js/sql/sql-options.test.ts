@@ -237,6 +237,76 @@ describe("channelBinding", () => {
   });
 });
 
+describe("onnotice", () => {
+  const url = "postgres://uh/ud";
+  const given = (...args: unknown[]) => Object.hasOwn(optionsOf(...args), "onnotice");
+
+  test("a function is kept, and undefined, null and false ask for nothing", () => {
+    const onnotice = () => {};
+    expect(optionsOf(url, { onnotice }).onnotice).toBe(onnotice);
+    expect(optionsOf({ url, onnotice }).onnotice).toBe(onnotice);
+    expect([given(url), given(url, { onnotice: undefined }), given(url, { onnotice: null })]).toEqual([
+      false,
+      false,
+      false,
+    ]);
+    expect(given(url, { onnotice: false })).toBe(false);
+  });
+
+  test.each([true, 0, 1, "", "x", {}, Symbol("s")])("%p is not a callback", value => {
+    expect(() => optionsOf(url, { onnotice: value })).toThrow(
+      expect.objectContaining({
+        name: "TypeError",
+        code: "ERR_INVALID_ARG_TYPE",
+        message: expect.stringContaining('The "onnotice" argument must be of type function'),
+      }),
+    );
+  });
+
+  test("what the options object inherits counts, as for the other callbacks", () => {
+    const onnotice = () => {};
+    class Config {
+      adapter = "postgres";
+      get onnotice() {
+        return onnotice;
+      }
+    }
+    expect(optionsOf(url, new Config()).onnotice).toBe(onnotice);
+    expect(optionsOf(url, Object.assign(Object.create({ onnotice }), { adapter: "postgres" })).onnotice).toBe(onnotice);
+  });
+
+  describe.each(["mysql", "mariadb", "sqlite"])("%s has none", adapter => {
+    const url = adapter === "sqlite" ? "sqlite://:memory:" : `${adapter}://uh/ud`;
+
+    test.each<[string, (onnotice: unknown) => unknown[]]>([
+      ["the options", onnotice => [{ adapter, onnotice }]],
+      ["the options next to a URL", onnotice => [url, { onnotice }]],
+    ])("a function in %s throws", (_, args) => {
+      expect(() => optionsOf(...args(function heard() {}))).toThrow(
+        expect.objectContaining({
+          name: "TypeError",
+          code: "ERR_INVALID_ARG_VALUE",
+          message: `The argument 'onnotice' is not supported by the ${adapter} adapter: notices are a PostgreSQL feature. Received [Function: heard]`,
+        }),
+      );
+    });
+
+    test("undefined, null and false ask for nothing and are accepted", () => {
+      expect([
+        given(url, { onnotice: undefined }),
+        given(url, { onnotice: null }),
+        given(url, { onnotice: false }),
+      ]).toEqual([false, false, false]);
+    });
+
+    test("anything else is not a callback here either", () => {
+      expect(() => optionsOf(url, { onnotice: 1 })).toThrow(
+        expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" }),
+      );
+    });
+  });
+});
+
 describe("what the options object inherits", () => {
   const inheriting = (inherited: object, own: object = {}) => Object.assign(Object.create(inherited), own);
   const servers = ["postgres", "mysql", "mariadb"] as const;
@@ -682,6 +752,7 @@ test.each(["postgres", "mysql", "sqlite"])("%s: what is on Object.prototype is n
       transform: { undefined: "evil", column: name => name.toUpperCase() },
       connectionTimeout: 30,
       onclose: 5,
+      onnotice: 5,
       DATABASE_URL: "postgres://evil.example:1",
       MYSQL_URL: "mysql://evil.example:1",
       SQLITE_URL: "evil.db",

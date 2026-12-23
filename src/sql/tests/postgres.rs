@@ -707,3 +707,125 @@ mod requests {
         assert_eq!(ready(&mut pipeline), None);
     }
 }
+
+mod notices {
+    use super::Error;
+    use bun_sql::postgres::protocol::error_response::ErrorResponse;
+    use bun_sql::postgres::protocol::new_reader::NewReader;
+    use bun_sql::postgres::protocol::notice_response::NoticeResponse;
+    use std::cell::Cell;
+
+    /// What follows the `N` of a frame: the length, then the body.
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut frame = (body.len() as u32 + 4).to_be_bytes().to_vec();
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    /// What the connection makes of a frame that nobody hears: `skip`, then every byte has to be read.
+    fn skipped(frame: &[u8]) -> Result<(), Error> {
+        let (cursor, start) = (Cell::new(0), Cell::new(0));
+        let reader = NewReader::new(frame, &cursor, &start);
+        ErrorResponse::skip(&reader)?;
+        if reader.peek().is_empty() {
+            Ok(())
+        } else {
+            Err(Error::InvalidMessage)
+        }
+    }
+
+    fn decoded(frame: &[u8]) -> Result<(), Error> {
+        let (cursor, start) = (Cell::new(0), Cell::new(0));
+        NoticeResponse::decode(&NewReader::new(frame, &cursor, &start)).map(drop)
+    }
+
+    #[test]
+    fn a_frame_is_refused_for_the_one_who_hears_as_for_nobody() {
+        let length_of_three = [0, 0, 0, 3];
+        let longer_than_what_came = [0, 0, 0, 9, b'M'];
+        let frames: [(Vec<u8>, Result<(), Error>); 11] = [
+            (frame(b""), Ok(())),
+            (frame(b"\0"), Ok(())),
+            (frame(b"SNOTICE\0C00000\0Mm\0\0"), Ok(())),
+            (frame(b"SNOTICE\0Mm\0"), Ok(())),
+            (frame(b"SNOTICE\0D\0Mm\0\0"), Ok(())),
+            (frame(b"SNOTICE\0Zof a server to come\0Mm\0\0"), Ok(())),
+            (frame(b"SNOTICE\0Mm"), Err(Error::InvalidMessage)),
+            (frame(b"M"), Err(Error::InvalidMessage)),
+            (frame(b"SNOTICE\0\0tail\0"), Err(Error::InvalidMessage)),
+            (length_of_three.to_vec(), Err(Error::InvalidMessageLength)),
+            (longer_than_what_came.to_vec(), Err(Error::ShortRead)),
+        ];
+        for (frame, expected) in frames {
+            assert_eq!(skipped(&frame), expected, "skip of {frame:?}");
+            assert_eq!(decoded(&frame), expected, "decode of {frame:?}");
+        }
+    }
+
+    #[test]
+    fn the_fields_are_those_of_the_frame() {
+        let frame = frame(
+            b"SHINWEIS\0VNOTICE\0C01000\0Mthe message\0Dthe detail\0Hthe hint\0P7\0p3\0qthe query\0\
+              Wthe where\0sthe schema\0tthe table\0cthe column\0dthe type\0nthe constraint\0\
+              Ffile.c\0L42\0Rthe routine\0\0",
+        );
+        let (cursor, start) = (Cell::new(0), Cell::new(0));
+        let reader = NewReader::new(&frame, &cursor, &start);
+        let notice = NoticeResponse::decode(&reader).unwrap();
+        assert!(reader.peek().is_empty());
+        let fields = notice.fields;
+        assert_eq!(notice.message, b"the message");
+        assert_eq!(fields.code, b"");
+        assert_eq!(
+            [
+                fields.severity,
+                fields.errno,
+                fields.detail,
+                fields.hint,
+                fields.position,
+                fields.internal_position,
+                fields.internal_query,
+                fields.r#where,
+                fields.schema,
+                fields.table,
+                fields.column,
+                fields.data_type,
+                fields.constraint,
+                fields.file,
+                fields.line,
+                fields.routine,
+            ],
+            [
+                &b"NOTICE"[..],
+                b"01000",
+                b"the detail",
+                b"the hint",
+                b"7",
+                b"3",
+                b"the query",
+                b"the where",
+                b"the schema",
+                b"the table",
+                b"the column",
+                b"the type",
+                b"the constraint",
+                b"file.c",
+                b"42",
+                b"the routine",
+            ]
+            .map(Some)
+        );
+    }
+
+    #[test]
+    fn a_field_without_a_value_is_none_and_the_last_of_a_field_counts() {
+        let frame = frame(b"SNOTICE\0D\0Mfirst\0Msecond\0Zunknown\0Hthe hint\0H\0\0");
+        let (cursor, start) = (Cell::new(0), Cell::new(0));
+        let notice = NoticeResponse::decode(&NewReader::new(&frame, &cursor, &start)).unwrap();
+        assert_eq!(notice.message, b"second");
+        assert_eq!(notice.fields.severity, Some(&b"NOTICE"[..]));
+        assert_eq!(notice.fields.detail, None);
+        assert_eq!(notice.fields.hint, None);
+        assert_eq!(notice.fields.errno, None);
+    }
+}

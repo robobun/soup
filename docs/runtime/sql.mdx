@@ -940,6 +940,7 @@ You can configure the connection manually by passing options to the `SQL` constr
 | `foundRows`               | `false`                   | MySQL. Count the rows an `UPDATE` [matched](#working-with-mysql-result-sets) rather than the rows it changed      |
 | `transform`               |                           | [Column name transforms](#column-name-transforms), such as `SQL.camel`                                            |
 | `onconnect`, `onclose`    |                           | [Connection callbacks](#connection-callbacks)                                                                     |
+| `onnotice`                |                           | PostgreSQL. Called with each [notice](#notices-postgresql) of the server, such as a `RAISE NOTICE`                |
 
 `sql.options` holds the resolved settings. Treat it as output: its timeouts are in milliseconds and `sslMode` is a number, so `new SQL(sql.options)` does not make an equal client. `console.log(sql.options)` prints `[REDACTED]` for the password and the TLS key.
 
@@ -1038,6 +1039,10 @@ const sql = new SQL({
     // err.code is for example ERR_POSTGRES_CONNECTION_CLOSED or ERR_POSTGRES_IDLE_TIMEOUT
     console.log("PostgreSQL connection closed:", err);
   },
+  onnotice: notice => {
+    // RAISE NOTICE, RAISE WARNING, "does not exist, skipping" (see "Notices")
+    console.warn(`${notice.severity}: ${notice.message}`);
+  },
 });
 ```
 
@@ -1088,6 +1093,8 @@ const sql = new SQL({
 - `onclose` runs once for each connection that closes, and always gets an `Error`. After `sql.close()` its code is `ERR_POSTGRES_CONNECTION_CLOSED` or `ERR_MYSQL_CONNECTION_CLOSED`.
 - On PostgreSQL and MySQL, Bun reports a failed connection attempt to `onclose`, not to `onconnect`.
 - The callbacks also run for the connection that `sql.listen()` opens.
+
+PostgreSQL has a third callback, [`onnotice(notice)`](#notices-postgresql), for what the server says without failing a statement.
 
 ---
 
@@ -1471,6 +1478,8 @@ With `bun --hot`, a `new SQL()` with the same connection settings takes over the
 - When you edit the settings, the old connections stay open for one more reload. At the first query of a load, Bun closes the connections of clients from earlier loads that ran no query during the whole previous load: idle ones at once, busy ones when they finish.
 - A client that you keep on `globalThis` and use keeps its connections.
 - A `password` or `transform.column.from` function that the file defines is a new function in each load. Bun treats it as a changed setting and connects again, so the database sees up to twice `max` sessions. Presets such as `SQL.camel` stay the same.
+- An `onnotice` function is not such a setting. The function of the new load hears the connections that its client takes over, and the one before hears no more of them. To add `onnotice` to a client or to take it away is a changed setting.
+- Clients with the same settings share the connection that `sql.listen()` opens, also across loads. Its notices go to the `onnotice` of the newest load. Its `onconnect` and `onclose` stay with the client that opened it, until Bun opens it again.
 
 A [`sql.listen()`](#listen--notify-postgresql) subscription of an earlier load stays active, so a callback that you register at module level runs once for each load that registered it. Keep the subscription on `globalThis`, and remove it before you subscribe again:
 
@@ -1614,6 +1623,73 @@ await sql.begin(async tx => {
 The payload is optional: `sql.notify("cache-invalidated")` is PostgreSQL's bare `NOTIFY`. Reserved and transaction handles also have `listen()`; it always uses the client's shared listen connection.
 
 `LISTEN`/`NOTIFY` is PostgreSQL-only; on MySQL and SQLite these methods reject.
+
+---
+
+## Notices (PostgreSQL)
+
+A PostgreSQL server can say something about a statement without failing it: the `RAISE NOTICE` or `RAISE WARNING` of a function, the "does not exist, skipping" of a `DROP TABLE IF EXISTS`, a warning about a deprecated syntax. `psql` prints these lines. Bun drops them, unless the client has an `onnotice` callback:
+
+```ts
+import { SQL } from "bun";
+
+const sql = new SQL({
+  onnotice(notice) {
+    console.warn(`${notice.severity}: ${notice.message}`);
+  },
+});
+
+await sql`DROP TABLE IF EXISTS sessions`;
+// NOTICE: table "sessions" does not exist, skipping
+
+await sql`DO $$ BEGIN RAISE WARNING 'the disk is % full', '91%' USING HINT = 'Delete old sessions.'; END $$`;
+// WARNING: the disk is 91% full
+```
+
+A notice is not a [notification](#listen--notify-postgresql). A notification is a message that a session sends to a channel with `NOTIFY`. A notice is what the server says to a session, nearly always about a statement that the session runs.
+
+The callback gets one argument, a plain object. It is not an `Error`. Its fields have the names that a [`SQL.PostgresError`](#error-classes) has for them:
+
+| Field                                                 | Value                                                                                                                                                                                                                                                    |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `severity`                                            | `"NOTICE"`, `"WARNING"`, `"INFO"`, `"LOG"` or `"DEBUG"`                                                                                                                                                                                                  |
+| `message`                                             | The text of the notice                                                                                                                                                                                                                                   |
+| `errno`                                               | The SQLSTATE. `"00000"` for a `RAISE NOTICE` and `"01000"` for a `RAISE WARNING`, unless `USING ERRCODE` names another. The notices of the server have their own, such as `"42P07"` for the "already exists, skipping" of a `CREATE TABLE IF NOT EXISTS` |
+| `detail`, `hint`                                      | The `DETAIL` and the `HINT` of the notice                                                                                                                                                                                                                |
+| `where`                                               | The function and the line that raised it                                                                                                                                                                                                                 |
+| `position`                                            | The character of the statement that the notice is about, counted from 1                                                                                                                                                                                  |
+| `internalPosition`, `internalQuery`                   | The same for a statement that the server made itself, and that statement                                                                                                                                                                                 |
+| `schema`, `table`, `column`, `dataType`, `constraint` | The object that the notice is about                                                                                                                                                                                                                      |
+| `file`, `line`, `routine`                             | Where in the source of the server the notice comes from                                                                                                                                                                                                  |
+
+`severity` and `message` are always strings. Every other field is there only when the server sent it, and is a string too.
+
+Which notices arrive:
+
+- Bun calls `onnotice` once for each notice, on every connection of the client: those of the pool, of `sql.reserve()` and of transactions, and the one that `sql.listen()` opens.
+- The server decides what it sends. Its `client_min_messages` setting is `notice` by default: `connection: { client_min_messages: "warning" }` asks for less, and `"debug1"` for more.
+- The server sends an `INFO` whatever that setting is: a `RAISE INFO`, and the report of a statement such as `VACUUM (VERBOSE)` or `ANALYZE VERBOSE`. Such a report arrives only at `onnotice`. The statement itself resolves with no rows.
+- A server also speaks to a session that runs nothing. PostgreSQL sends a `WARNING` with the SQLSTATE `57P02` when another server process crashes, and with `57P01` at an immediate shutdown, each just before it closes the connection. So a callback must not count on a statement that is running.
+
+When the callback runs:
+
+- The call comes when the notice arrives. On one connection the notices come in the order of their statements, and each comes before its own statement resolves or rejects. A notice that the server sends while a connection starts comes before `onconnect`, and one that it sends before it closes a connection comes before `onclose`.
+- With several statements in flight on one connection, the notice of a later statement can come before the code that awaits an earlier statement goes on. The promise of the earlier statement is settled by then.
+- A statement that `cancel()` rejected can still run on the server, as the `hint` of its error says. Its notices then come after the rejection.
+- The callback gets the notice and nothing else. It is not told which statement raised the notice, or on which connection.
+- The callback runs in the async context that `new SQL()` was called in, and not in that of the code that ran the statement. An `AsyncLocalStorage` store of a request is not there. `this` is `sql.options`. `onconnect` and `onclose` run the same way, and [`debug`](#logging-queries) does not.
+- The callback only observes. If it throws, Bun reports the error as an uncaught exception, and the statement goes on.
+- The callback can use the client. A query that it starts on the connection of the notice runs behind the statement that raised it.
+
+`onnotice: false` and `onnotice: null` are the same as no `onnotice`. `Bun.sql` and the `sql` export of `bun` take no options: to hear notices, create a client with `new SQL({ onnotice })`.
+
+`onnotice` is PostgreSQL-only. The MySQL and SQLite adapters throw when it is a function.
+
+If you come from the [`postgres`](https://github.com/porsager/postgres) package, three things are different:
+
+- Without `onnotice`, that package prints each notice with `console.log`. Bun prints nothing, so an `onnotice: () => {}` that only keeps the package quiet is not needed.
+- The fields have other names there, such as `schema_name`, and `code` is the SQLSTATE. In Bun the SQLSTATE is `errno`, on a notice as on an error: `if (notice.code === "42P07") return;` becomes `if (notice.errno === "42P07") return;`.
+- In `postgres` 3, what the callback throws rejects the statement that is running. `postgres` 4 ignores it. In Bun it is an uncaught exception, and the statement goes on.
 
 ---
 

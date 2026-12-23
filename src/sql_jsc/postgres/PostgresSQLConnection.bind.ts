@@ -5,7 +5,16 @@ export const PostgresSQLConnection = b.class({
   refCounted: true,
   finalize: true,
   thisValue: "js_value",
-  internalFields: ["onconnect", "onclose", "onretire", "checkServerIdentity", "columnTransform", "onnotification"],
+  // `onnotice` has no setter: it is the `onNotice` of `createConnection`, or empty.
+  internalFields: [
+    "onconnect",
+    "onclose",
+    "onretire",
+    "checkServerIdentity",
+    "columnTransform",
+    "onnotification",
+    "onnotice",
+  ],
   proto: {
     close: { capability: "js", rustName: "do_close" },
     flush: {},

@@ -27,6 +27,7 @@ type DefinedPostgresOrMySQLOptions = Bun.SQL.__internal.Define<Bun.SQL.PostgresO
   foundRows: boolean;
   query: string;
   transform?: Transform;
+  onnotice?: NoticeCallback;
 };
 
 type DefinedOptions = DefinedSQLiteOptions | DefinedPostgresOrMySQLOptions;
@@ -253,6 +254,7 @@ const SERVER_OPTIONS = [
   "transform",
   "onconnect",
   "onclose",
+  "onnotice",
   "debug",
 ];
 
@@ -387,6 +389,26 @@ function parseDebugOption(debug: unknown): true | DebugCallback | undefined {
   return debug as DebugCallback;
 }
 
+type NoticeCallback = Extract<Bun.SQL.PostgresOrMySQLOptions["onnotice"], Function>;
+
+/// A function, or nothing: undefined, null and false ask for no notices. Only a PostgreSQL server sends any.
+function parseNoticeOption(adapter: Adapter, onnotice: unknown): NoticeCallback | undefined {
+  if (onnotice == null || onnotice === false) {
+    return undefined;
+  }
+  if (!$isCallable(onnotice)) {
+    throw $ERR_INVALID_ARG_TYPE("onnotice", "function", onnotice);
+  }
+  if (adapter !== "postgres") {
+    throw $ERR_INVALID_ARG_VALUE(
+      "onnotice",
+      onnotice,
+      `is not supported by the ${adapter} adapter: notices are a PostgreSQL feature`,
+    );
+  }
+  return onnotice as NoticeCallback;
+}
+
 function parseSQLiteOptions(target: string | URL | null, options: AnyOptions): DefinedSQLiteOptions {
   if ("readOnly" in options) throw new TypeError('Misspelled option "readOnly" should be "readonly"');
 
@@ -456,6 +478,9 @@ function parseSQLiteOptions(target: string | URL | null, options: AnyOptions): D
   } else {
     delete sqliteOptions.debug;
   }
+
+  parseNoticeOption("sqlite", options.onnotice);
+  delete (sqliteOptions as AnyOptions).onnotice;
 
   return sqliteOptions;
 }
@@ -845,6 +870,7 @@ function parseOptions(
   }
   const transform = transformOption != null ? parseTransform(transformOption) : undefined;
   const debug = parseDebugOption(options.debug);
+  const onnotice = parseNoticeOption(adapter, options.onnotice);
 
   // The name of a TLS_* URL variable asks for `require`, and PGSSLMODE can ask for more.
   let sslMode: SSLMode = requireTLS ? SSLMode.require : SSLMode.disable;
@@ -963,6 +989,10 @@ function parseOptions(
 
   if (onclose !== undefined) {
     ret.onclose = onclose;
+  }
+
+  if (onnotice !== undefined) {
+    ret.onnotice = onnotice;
   }
 
   if (transform !== undefined) {

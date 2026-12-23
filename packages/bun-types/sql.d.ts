@@ -218,6 +218,47 @@ declare module "bun" {
       );
     }
 
+    /**
+     * What a PostgreSQL server says without failing a statement: the
+     * `RAISE NOTICE` or `RAISE WARNING` of a function, or the "does not
+     * exist, skipping" of a `DROP TABLE IF EXISTS`. It is a plain object and
+     * not an `Error`. The fields have the names that {@link PostgresError}
+     * has for them, and only {@link severity} and {@link message} are always
+     * there.
+     *
+     * @see {@link PostgresOrMySQLOptions.onnotice}
+     */
+    interface PostgresNotice {
+      /**
+       * `"NOTICE"`, `"WARNING"`, `"INFO"`, `"LOG"` or `"DEBUG"`. The server's
+       * `client_min_messages` setting decides which of them it sends, but for
+       * `"INFO"`, which it sends always.
+       */
+      severity: string;
+      message: string;
+      /**
+       * The SQLSTATE, such as `"00000"` for a `RAISE NOTICE`, `"01000"` for a
+       * `RAISE WARNING`, or `"42P07"` for the "already exists, skipping" of a
+       * `CREATE TABLE IF NOT EXISTS`. A notice has no `code`: on a
+       * {@link PostgresError} that is Bun's own.
+       */
+      errno?: string;
+      detail?: string;
+      hint?: string;
+      position?: string;
+      internalPosition?: string;
+      internalQuery?: string;
+      where?: string;
+      schema?: string;
+      table?: string;
+      column?: string;
+      dataType?: string;
+      constraint?: string;
+      file?: string;
+      line?: string;
+      routine?: string;
+    }
+
     class MySQLError extends SQLError {
       /**
        * Bun's error code, such as `"ERR_MYSQL_SERVER_ERROR"` or
@@ -669,6 +710,33 @@ declare module "bun" {
        * for example `ERR_POSTGRES_CONNECTION_REFUSED`.
        */
       onclose?: ((err: Error | null) => void) | undefined;
+
+      /**
+       * PostgreSQL only. Called once for each notice that the server sends
+       * on a connection of this client: the `RAISE NOTICE` or
+       * `RAISE WARNING` of a function, the "does not exist, skipping" of a
+       * `DROP TABLE IF EXISTS`, the report of a `VACUUM (VERBOSE)`. Without
+       * it Bun drops them, and prints nothing.
+       *
+       * The call comes before the statement that raised the notice resolves
+       * or rejects. The function is not told which statement that is, and a
+       * server can send a notice while no statement runs. It runs in the
+       * async context that `new SQL()` was called in, with `sql.options` as
+       * `this`, like {@link onconnect}. If it throws, the error is reported
+       * as uncaught and the statement goes on. `false` and `null` are the
+       * same as not setting it. The MySQL and SQLite adapters refuse a
+       * function.
+       *
+       * @example
+       * ```ts
+       * const sql = new SQL({
+       *   onnotice: notice => console.warn(`${notice.severity}: ${notice.message}`),
+       * });
+       * await sql`DROP TABLE IF EXISTS sessions`;
+       * // NOTICE: table "sessions" does not exist, skipping
+       * ```
+       */
+      onnotice?: ((notice: PostgresNotice) => void) | false | null | undefined;
 
       /**
        * Log the queries this instance runs. `true` prints each query and its

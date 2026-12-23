@@ -211,6 +211,18 @@ export function pgErrorResponse(fields: { S: string; C: string; M: string; [k: s
   return buf;
 }
 
+// PostgreSQL FE/BE protocol §55.7 NoticeResponse: Byte1('N') Int32(len) (Byte1 field-code, String value)* Byte1(0)
+// The fields are pairs, so that a code can be there twice or not at all.
+export function pgNoticeResponse(fields: [code: string, value: string][]): Buffer {
+  return pgRaw(
+    "N",
+    Buffer.concat([
+      ...fields.map(([code, value]) => Buffer.concat([Buffer.from(code), pgCString(value)])),
+      pgCString(""),
+    ]),
+  );
+}
+
 // PostgreSQL FE/BE protocol §55.7 NotificationResponse: Byte1('A') Int32(len) Int32(pid) String(channel) String(payload)
 export function pgNotificationResponse(pid: number, channel: string, payload: string): Buffer {
   return pgRaw("A", Buffer.concat([pgInt32(pid), pgCString(channel), pgCString(payload)]));

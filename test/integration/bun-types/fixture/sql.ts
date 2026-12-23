@@ -47,6 +47,25 @@ new Bun.SQL("sqlite://:memory:", { debug: false });
 // @ts-expect-error - not a log level
 new Bun.SQL({ url: "postgres://localhost:5432/mydb", debug: "verbose" });
 
+// `onnotice` hears what a PostgreSQL server says without failing a statement
+new Bun.SQL("postgres://localhost:5432/mydb", {
+  onnotice(notice) {
+    expectType(notice).is<Bun.SQL.PostgresNotice>();
+    expectType(notice.severity).is<string>();
+    expectType(notice.message).is<string>();
+    expectType(notice.errno).is<string | undefined>();
+    expectType(notice.hint).is<string | undefined>();
+    // @ts-expect-error - `code` is Bun's own code, which only an error has
+    notice.code;
+  },
+});
+new Bun.SQL({ url: "postgres://localhost:5432/mydb", onnotice: false });
+new Bun.SQL({ url: "postgres://localhost:5432/mydb", onnotice: null });
+// @ts-expect-error - not a function
+new Bun.SQL({ url: "postgres://localhost:5432/mydb", onnotice: true });
+// @ts-expect-error - SQLite sends no notices
+new Bun.SQL({ adapter: "sqlite", filename: ":memory:", onnotice() {} });
+
 const query1 = sql1<string>`SELECT * FROM users WHERE id = ${1}`;
 const query2 = sql2({ foo: "bar" });
 
